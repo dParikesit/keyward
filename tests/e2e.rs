@@ -243,6 +243,27 @@ impl Machine<'_> {
         serde_json::from_str(&self.ok(&args)).unwrap()
     }
 
+    /// kw without a terminal, with `input` on stdin.
+    fn piped(&self, args: &[&str], input: &str) -> String {
+        use std::io::Write;
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", out_text(&out));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     /// kw in a terminal, in `dir`, answering prompts like a person;
     /// returns the exit code and what the terminal showed.
     fn session_in(
@@ -361,7 +382,17 @@ impl Drop for Machine<'_> {
 /// `answers`' prompts, it answers it (a prompt may come back, like the
 /// identity's passphrase); a menu answer picks the entry with that name.
 /// Returns the exit code and everything the terminal showed.
-fn terminal(mut cmd: Command, answers: &[(&str, Answer)]) -> (i32, String) {
+fn terminal(cmd: Command, answers: &[(&str, Answer)]) -> (i32, String) {
+    terminal_with(cmd, answers, &mut |_| {})
+}
+
+/// Like `terminal`; `before` runs just before each answer is typed, with
+/// the prompt it answers (to change the world while a command waits).
+fn terminal_with(
+    mut cmd: Command,
+    answers: &[(&str, Answer)],
+    before: &mut dyn FnMut(&str),
+) -> (i32, String) {
     let (mut master, mut slave) = (0, 0);
     let opened = unsafe {
         libc::openpty(
@@ -443,6 +474,7 @@ fn terminal(mut cmd: Command, answers: &[(&str, Answer)]) -> (i32, String) {
                 })
                 .unwrap_or_else(|| panic!("no menu entry {name:?} for {prompt:?} in:\n{fresh}")),
         };
+        before(prompt);
         // A hidden prompt turns echo off just after showing itself; like a
         // person, don't type ahead of it.
         if prompt.to_lowercase().contains("passphrase") {
@@ -720,6 +752,36 @@ fn two_machines_share_hosts_keys_and_signing_and_merge_concurrent_changes() {
         "both machines hold the same vault"
     );
 
+    step("A finishes the rotation: the old key leaves its agent; B's agent is locked meanwhile");
+    let old_vps = vps_key[0].clone();
+    a.done(
+        "rotate-finish",
+        &["key", "rotate", "vps", "--finish"],
+        &[IDENTITY, ("[y/N]", Type("y")), ("[Y/n]", Type("y"))],
+    );
+    assert!(
+        !a.agent_keys().contains(&old_vps),
+        "A's agent dropped the old key"
+    );
+    assert_eq!(a.agent()["identities"], 2);
+    a.done("push-finished", &["vault", "push", "--yes"], &[IDENTITY]);
+    b.ok(&["agent", "lock"]);
+    let shown = b.done("pull-locked", &["vault", "pull"], &[IDENTITY]);
+    shows(
+        &shown,
+        &[
+            "✓ Updated to v",
+            "Agent is locked: the change applies at the next `kw agent unlock`",
+        ],
+    );
+    b.done("unlock-again", &["agent", "unlock"], &[IDENTITY]);
+    assert_eq!(b.agent_keys(), a.agent_keys());
+    assert!(!b.agent_keys().contains(&old_vps));
+    println!(
+        "Both agents now: SSH {:?} (old vps key {old_vps} gone)",
+        a.agent_keys()
+    );
+
     step("Someone rolls the remote back to the first version: pulls refuse it");
     world.roll_back_to(&first_push);
     let (code, shown) = b.session("pull-rollback", &["vault", "pull"], &[IDENTITY]);
@@ -735,4 +797,90 @@ fn two_machines_share_hosts_keys_and_signing_and_merge_concurrent_changes() {
         "{shown}"
     );
     println!("\nPassed.");
+}
+
+#[test]
+fn an_unlock_never_leaves_the_agent_older_than_a_change_saved_meanwhile() {
+    let world = World::new();
+    let a = world.machine("a");
+    // A plaintext age key (nothing asks for it) and an OpenPGP key with a
+    // passphrase: kw agent unlock stops at its prompt.
+    let identity = age::x25519::Identity::generate();
+    let key = a.home.join("age.txt");
+    {
+        use age::secrecy::ExposeSecret;
+        fs::write(&key, identity.to_string().expose_secret()).unwrap();
+    }
+    a.ok(&["vault", "init", "--age-key-file", text(&key)]);
+    a.ok(&[
+        "host",
+        "add",
+        "one",
+        "--hostname",
+        "one.example",
+        "--new-key",
+        "ed25519",
+    ]);
+    a.piped(
+        &[
+            "gpg",
+            "new",
+            "work",
+            "--name",
+            "Ada Lovelace",
+            "--email",
+            "ada@example.invalid",
+            "--passphrase",
+            "--passphrase-stdin",
+        ],
+        &format!("{PHRASE}\n"),
+    );
+    a.ok(&["agent", "start"]);
+
+    step("While unlock waits for the OpenPGP passphrase, another command adds a host");
+    let mut asked = 0;
+    let mut cmd = a.command(&["agent", "unlock"]);
+    cmd.current_dir(&a.home);
+    let (code, shown) = terminal_with(
+        cmd,
+        &[("Passphrase for OpenPGP key work", Type(PHRASE))],
+        &mut |_| {
+            asked += 1;
+            if asked == 1 {
+                // The agent is still locked: this save's refresh does nothing.
+                let shown = a.ok(&[
+                    "host",
+                    "add",
+                    "two",
+                    "--hostname",
+                    "two.example",
+                    "--new-key",
+                    "ed25519",
+                ]);
+                assert!(shown.contains("Host two added"), "{shown}");
+            }
+        },
+    );
+    println!("A $ kw agent unlock  (exit {code})");
+    for line in shown.lines().filter(|l| !l.trim().is_empty()) {
+        println!("    {line}");
+    }
+    assert_eq!(code, 0, "{shown}");
+    shows(
+        &shown,
+        &[
+            "The vault changed while unlocking; reading it again.",
+            "agent unlocked (2 identities)",
+        ],
+    );
+    assert_eq!(asked, 1, "the unchanged OpenPGP key is not asked for again");
+    // The agent has the vault as it is now, with the host added meanwhile.
+    assert_eq!(a.agent()["identities"], 2);
+    assert!(a.managed().contains("Host two"), "{}", a.managed());
+    assert_eq!(a.signing_keys().len(), 1, "{}", a.agent());
+    println!(
+        "A agent: SSH {:?}, OpenPGP {:?}",
+        a.agent_keys(),
+        a.signing_keys()
+    );
 }

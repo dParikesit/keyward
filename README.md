@@ -212,9 +212,10 @@ refuse `--json` with exit code 2.
   in `host list`); `keys` (labels of linked keys); `text` (the block's source).
 * **Agent** (in results of commands that change the vault: hosts, keys,
   `vault pull`, `push`, `import` and `rekey`): what a running agent did with
-  the change: `updated` (it was unlocked and has it now), `locked`,
-  `not_running`, `failed` (a warning on stderr says why; `kw agent unlock`
-  loads it) or `unchanged` (nothing was saved).
+  the change: `updated` (it was unlocked and has it now; a warning on stderr
+  names keys kept in fnox it does not hold yet), `locked`, `not_running`,
+  `failed` (a warning on stderr says why; `kw agent unlock` loads it) or
+  `unchanged` (nothing was saved).
 * **GPG key**: `label`; `fingerprint` (primary, hex); `storage` (`vault`,
   `fnox` or `public`); `user_ids`; `signing_capable`; `problem` (why the
   certificate is unusable, or null); `expires` (RFC 3339 UTC, or null);
@@ -961,12 +962,19 @@ Keep:
 ```
 
 `edit` opens both versions of a configuration block in `$VISUAL` or
-`$EDITOR` (keys and GPG records offer only yours or theirs). Without a
+`$EDITOR` (keys and GPG records offer only yours or theirs; a GPG record is
+kept whole, so the version not kept loses its subkeys). Without a
 terminal, `--prefer mine` or `--prefer theirs` settles every conflict;
 without it the pull fails with exit code 4, lists the conflicts and changes
-nothing. A merge saves a new revision above both sides ("✓ Merged as v16.
-Run `kw vault push` to publish it."). Without local changes a pull simply
-installs the remote's version.
+nothing. Blank lines between entries are layout, not changes (`kw host add`
+puts one before the entry it adds). A merge that would hold one SSH or GPG
+key under two labels (imported on both machines), or two rotations of one
+key, fails with exit code 4 naming the labels: remove one, then pull again.
+Change lists name what changed in keys: a comment, a rotation in progress
+(`+ key web.new (rotation of web)`), the ★ subkey, the certificate. A merge
+saves a new revision above both sides ("✓ Merged as v16. Run `kw vault push`
+to publish it."). Without local changes a pull simply installs the remote's
+version.
 
 **Clone and keys.** A clone fetches and validates only the latest version,
 so a public repository clones over HTTPS without a login (the SSH keys stay
@@ -1018,26 +1026,36 @@ OpenPGP keys. Every change kw saves reaches it at once, with no new unlock:
 `kw git setup` with a new GitHub key, and `kw vault pull` (an update or a
 merge), `import`, `rekey` and a push that re-encrypts. kw hands the agent
 the vault it has just decrypted and written, so nothing is decrypted or
-asked again, over the agent's same-user control socket. The agent adds SSH
-keys it does not hold yet and drops keys the vault no longer has (keys kept
-in fnox are not resolved again: the agent keeps the ones it holds, and one
-it lacks waits for `kw agent unlock`), republishes `managed.conf`, and takes
-the vault's OpenPGP keys, keeping the signing keys it holds that can still
-sign. The idle timer and machine-lock state carry over (a change never
-extends an unlock), and a locked or stopped agent stays so; commands say
-what happened (`✓ Agent is unlocked and up to date`, JSON `agent`).
+asked again, over the agent's same-user control socket; a locked or stopped
+agent is only asked its state, and gets no key. The agent adds SSH keys it
+does not hold yet and drops keys the vault no longer has, republishes
+`managed.conf`, and takes the vault's OpenPGP keys: it keeps the signing
+keys it holds that can still sign and whose secret the vault still holds,
+and loads new ones the command has (a new key or subkey, or one without a
+passphrase). Keys kept in fnox are not resolved again: the agent keeps the
+ones it holds, and one it lacks (added on another machine and pulled) stays
+out of it and of `managed.conf` until `kw agent unlock`, with a warning; the
+rest of the change applies. The idle timer and machine-lock state carry
+over (a change never extends an unlock), and a locked or stopped agent stays
+so; commands say what happened (`✓ Agent is unlocked and up to date`, JSON
+`agent`).
 
 One lock orders all of this: the vault lock beside the repository
 (`vault.keyward.lock`). Every write of the working vault, the agent update
 and the OpenPGP certificate cache update that follow it happen while it is
-held, so two commands at once reach the agent in the order they saved.
-`kw agent unlock` asks its questions (passphrases) without the lock, then
-takes it and hands over its snapshot only if the vault is still the one it
-decrypted; if a change was saved meanwhile, it reads the vault again. A
-command that finds the lock busy (a push in progress, say) says it is
-waiting. Changes made outside kw (plain Git, another tool) reach the agent
-at the next `kw agent unlock`; until then `kw agent status` marks its
-OpenPGP keys `stale`.
+held, so two commands at once reach the agent in the order they saved. A
+command that finds the lock busy says it is waiting; some commands hold it
+while they ask you something (`vault push`, `pull` with a conflict,
+`import`, `rekey`) or use the network. `kw agent unlock` never takes it, so
+it never waits for them: it reads the vault and asks its questions, then
+hands its snapshot over and checks that the vault did not change
+meanwhile. If it did (a change saved meanwhile finds the agent still
+locked), it locks the agent again and reads the vault again; OpenPGP keys
+that did not change are not asked for again. `kw gpg sign` loading a key
+that unlock skipped waits for the lock 10 seconds at most. Changes made
+outside kw (plain Git, another tool) reach the agent at the next
+`kw agent unlock`; until then `kw agent status` marks its OpenPGP keys
+`stale`.
 
 An agent older than this kw cannot take these updates: kw says so ("the
 running agent is older than this kw; restart it") and the change applies
