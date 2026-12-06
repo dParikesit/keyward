@@ -1,0 +1,1677 @@
+//! `kw git`: git signs commits and tags with a vault key by calling `kw`
+//! (as gpg.program for OpenPGP, as gpg.ssh.program for SSH), and pushes to
+//! and pulls from GitHub with an SSH key from the vault.
+//!
+//! `kw git setup` records what it sets in the same git config file, under
+//! `[keyward]` (`set` and the earlier values in `was`), so `kw git reset`
+//! removes exactly that and restores what was there before.
+use super::{
+    Yes, compat,
+    gpg::{agent_ready, offer_unlock},
+    visible,
+};
+use crate::{
+    Paths, agent,
+    error::Exit,
+    gpg,
+    ui::{Choice, Ui},
+    vault::{self, KeyInfo},
+};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Subcommand};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+const GITHUB: &str = "github.com";
+const SIGNERS: &str = "allowed_signers";
+const SIGNERS_HEADER: &str =
+    "# Signers git accepts for SSH signatures; kw git setup adds yours (namespaces=\"git\").\n";
+
+#[derive(Subcommand)]
+pub enum GitCommand {
+    /// Make git sign commits (and tags) with a vault key through kw, and pick the key for GitHub
+    #[command(long_about = SETUP_ABOUT)]
+    Setup(SetupArgs),
+    /// Show how git signs, globally and in this repository, and whether it works
+    #[command(long_about = STATUS_ABOUT)]
+    Status,
+    /// Remove the git settings kw git setup made, restoring the values they replaced
+    #[command(long_about = RESET_ABOUT)]
+    Reset {
+        /// Reset the settings for all repositories (git config --global)
+        #[arg(long, conflicts_with = "repo")]
+        global: bool,
+        /// Reset the settings of the current repository only
+        #[arg(long)]
+        repo: bool,
+        #[command(flatten)]
+        yes: Yes,
+    },
+}
+
+const SETUP_ABOUT: &str = "\
+Make git sign commits (and tags) with a vault key through kw, and pick the SSH key git pushes \
+to and pulls from GitHub with.
+
+With an OpenPGP key, git runs kw as gpg.program and user.signingkey is the key's primary \
+fingerprint, so moving ★ to another subkey needs no git change. With an SSH key, git runs kw as \
+gpg.ssh.program, user.signingkey is the public key, and gpg.ssh.allowedSignersFile is \
+~/.config/keyward/allowed_signers with your git user.email. Secret keys stay in the vault and the \
+agent: signing needs an unlocked agent and never prompts.
+
+In a terminal kw asks where to apply the settings, which key signs, whether tags are signed too, \
+and which SSH key GitHub gets; then it shows every change, offers to add public keys to GitHub \
+with gh, and asks before applying. Afterwards it makes a test signature and, for a GitHub key, \
+checks ssh -T git@github.com. Without a terminal, pass --global or --repo, --sign and --yes.
+
+--sign takes gpg:LABEL (an OpenPGP key), ssh:KEY (an SSH key label or SHA256 fingerprint) or \
+none (commit.gpgsign and tag.gpgsign false). --auth links an SSH key to the host github.com in \
+the vault (other keys are unlinked from it); run kw agent unlock to load the change.";
+
+const STATUS_ABOUT: &str = "\
+Show how git signs, for all repositories and in the current one: the method and key, whether git \
+runs kw, whether the agent holds the key, whether git user.email matches it (GitHub shows \
+Verified only then) and, when gh is installed and logged in, whether GitHub has the public key. \
+Also shows the SSH key linked to github.com for pushing and pulling.";
+
+const RESET_ABOUT: &str = "\
+Remove the git settings kw git setup made, restoring the values they replaced. A setting changed \
+since setup is left as it is. The allowed-signers line setup added goes too. Vault links (such as \
+the key for github.com) stay; use kw host unlink for those.";
+
+/// The flags of `kw git setup`.
+#[derive(Args, Default)]
+pub struct SetupArgs {
+    /// Apply to all repositories (git config --global)
+    #[arg(long, conflicts_with = "repo")]
+    pub global: bool,
+    /// Apply to the current repository only (its .git/config)
+    #[arg(long)]
+    pub repo: bool,
+    /// Sign commits with gpg:LABEL, ssh:KEY or none
+    #[arg(long, value_name = "METHOD")]
+    pub sign: Option<String>,
+    /// Sign tags too (asked in a terminal)
+    #[arg(long)]
+    pub sign_tags: bool,
+    /// Push to and pull from GitHub with this SSH key (label or SHA256 fingerprint)
+    #[arg(long, value_name = "KEY")]
+    pub auth: Option<String>,
+    /// Add the public keys to your GitHub account with gh (asked in a terminal)
+    #[arg(long)]
+    pub upload: bool,
+    #[command(flatten)]
+    pub yes: Yes,
+}
+
+pub fn run(p: &Paths, ui: &Ui, command: GitCommand) -> Result<()> {
+    match command {
+        GitCommand::Setup(args) => setup(p, ui, args),
+        GitCommand::Status => status(p, ui),
+        GitCommand::Reset { global, repo, yes } => reset(ui, global, repo, yes),
+    }
+}
+
+/// Where git settings go.
+#[derive(Clone, Debug)]
+enum Scope {
+    Global,
+    Repo(PathBuf),
+}
+
+fn git() -> Command {
+    let mut command = Command::new("git");
+    command.stdin(Stdio::null());
+    command
+}
+
+fn output_text(bytes: Vec<u8>) -> String {
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
+impl Scope {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Repo(_) => "repository",
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Global => "all repositories (git config --global)".into(),
+            Self::Repo(dir) => format!("this repository only ({})", dir.display()),
+        }
+    }
+
+    fn config(&self) -> Command {
+        let mut command = git();
+        match self {
+            Self::Global => command.args(["config", "--global"]),
+            Self::Repo(dir) => command.arg("-C").arg(dir).args(["config", "--local"]),
+        };
+        command
+    }
+
+    fn run(&self, args: &[&str], ok: &[i32]) -> Result<Option<String>> {
+        let out = self
+            .config()
+            .args(args)
+            .output()
+            .context("could not run git")?;
+        match out.status.code() {
+            Some(0) => Ok(Some(output_text(out.stdout))),
+            Some(code) if ok.contains(&code) => Ok(None),
+            _ => bail!(
+                "git config {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        self.run(&["--get", key], &[1])
+    }
+
+    fn get_all(&self, key: &str) -> Result<Vec<String>> {
+        Ok(self
+            .run(&["--get-all", key], &[1])?
+            .map(|all| all.lines().map(str::to_owned).collect())
+            .unwrap_or_default())
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.run(&["--replace-all", key, value], &[]).map(drop)
+    }
+
+    fn add(&self, key: &str, value: &str) -> Result<()> {
+        self.run(&["--add", key, value], &[]).map(drop)
+    }
+
+    fn unset(&self, key: &str) -> Result<()> {
+        // 5: the key was not set.
+        self.run(&["--unset-all", key], &[5]).map(drop)
+    }
+}
+
+/// The top directory of the git repository around the current directory.
+fn repo_root() -> Option<PathBuf> {
+    let out = git()
+        .args(["rev-parse", "--show-toplevel"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| PathBuf::from(output_text(out.stdout)))
+}
+
+/// A setting as git sees it in `dir` (all config files merged).
+fn effective(dir: Option<&Path>, key: &str) -> Option<String> {
+    let mut command = git();
+    if let Some(dir) = dir {
+        command.arg("-C").arg(dir);
+    }
+    let out = command
+        .args(["config", "--get", key])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| output_text(out.stdout))
+}
+
+fn is_true(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
+}
+
+/// `kw` as git should run it: the first on PATH, else this executable.
+fn kw_program() -> Result<(PathBuf, Option<String>)> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    for dir in env::split_paths(&path).filter(|d| d.is_absolute()) {
+        let candidate = dir.join("kw");
+        if fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
+            return Ok((candidate, None));
+        }
+    }
+    let exe = env::current_exe()?;
+    let note = format!(
+        "kw is not on PATH; git will run {} (run kw git setup again after moving it)",
+        exe.display()
+    );
+    Ok((exe, Some(note)))
+}
+
+/// What `[keyward]` in a git config file says setup set.
+#[derive(Default)]
+struct Managed {
+    set: BTreeMap<String, String>,
+    was: BTreeMap<String, String>,
+    signers: Vec<String>,
+}
+
+fn pairs(values: Vec<String>) -> BTreeMap<String, String> {
+    values
+        .into_iter()
+        .filter_map(|v| v.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .collect()
+}
+
+fn managed(scope: &Scope) -> Result<Managed> {
+    Ok(Managed {
+        set: pairs(scope.get_all("keyward.set")?),
+        was: pairs(scope.get_all("keyward.was")?),
+        signers: scope.get_all("keyward.signer")?,
+    })
+}
+
+/// What resetting one managed key did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Undo {
+    Removed,
+    Restored,
+    /// Changed since setup: left alone.
+    Kept,
+}
+
+fn undo(scope: &Scope, key: &str, set: &str, was: Option<&String>) -> Result<Undo> {
+    if scope.get(key)?.as_deref() != Some(set) {
+        return Ok(Undo::Kept);
+    }
+    Ok(match was {
+        Some(old) => {
+            scope.set(key, old)?;
+            Undo::Restored
+        }
+        None => {
+            scope.unset(key)?;
+            Undo::Removed
+        }
+    })
+}
+
+fn signers_file() -> Result<PathBuf> {
+    Ok(gpg::config_dir()?.join(SIGNERS))
+}
+
+/// Adds and removes whole lines of the allowed-signers file.
+fn edit_signers(add: Option<&str>, remove: &[String]) -> Result<PathBuf> {
+    let path = signers_file()?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SIGNERS_HEADER.to_owned(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !remove.iter().any(|r| r == line))
+        .collect();
+    if let Some(add) = add
+        && !lines.contains(&add)
+    {
+        lines.push(add);
+    }
+    let mut new = lines.join("\n");
+    new.push('\n');
+    if new != text {
+        let dir = path.parent().context("invalid allowed-signers path")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(new.as_bytes())?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        tmp.persist(&path)?;
+    }
+    Ok(path)
+}
+
+/// Removes allowed-signers lines `scope` added that no other scope we can see
+/// still uses.
+fn drop_signers(scope: &Scope, lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut others = Vec::new();
+    match scope {
+        Scope::Global => {
+            if let Some(dir) = repo_root() {
+                others.extend(managed(&Scope::Repo(dir))?.signers);
+            }
+        }
+        Scope::Repo(_) => others.extend(managed(&Scope::Global)?.signers),
+    }
+    let unused: Vec<_> = lines
+        .iter()
+        .filter(|l| !others.contains(l))
+        .cloned()
+        .collect();
+    edit_signers(None, &unused).map(drop)
+}
+
+/// How commits are signed.
+#[derive(Clone)]
+enum Sign {
+    None,
+    Gpg(Box<gpg::Info>),
+    Ssh(KeyInfo),
+}
+
+/// The SSH key for github.com.
+enum Auth {
+    Keep,
+    Key(KeyInfo),
+    /// A new key, stored in the vault when the plan is applied.
+    New(String, Box<ssh_key::PrivateKey>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UploadKind {
+    Gpg,
+    SshSigning,
+    SshAuthentication,
+}
+
+struct Upload {
+    kind: UploadKind,
+    label: String,
+    /// Armored certificate or OpenSSH public key line.
+    key: String,
+}
+
+impl Upload {
+    fn describe(&self) -> String {
+        match self.kind {
+            UploadKind::Gpg => format!("GPG key {}", self.label),
+            UploadKind::SshSigning => format!("SSH signing key {}", self.label),
+            UploadKind::SshAuthentication => format!("SSH authentication key {}", self.label),
+        }
+    }
+}
+
+/// The keys on the GitHub account, through gh (read only).
+#[derive(Default)]
+struct GithubKeys {
+    gpg: Vec<String>,
+    signing: Vec<String>,
+    authentication: Vec<String>,
+}
+
+fn gh_available() -> bool {
+    Command::new("gh")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn gh_api(path: &str) -> Result<Vec<serde_json::Value>> {
+    let out = Command::new("gh")
+        .args(["api", "--paginate", path])
+        .stdin(Stdio::null())
+        .output()
+        .context("could not run gh")?;
+    ensure!(
+        out.status.success(),
+        "gh api {path} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    // --paginate prints one JSON array per page.
+    let mut items = Vec::new();
+    for page in serde_json::Deserializer::from_slice(&out.stdout).into_iter::<serde_json::Value>() {
+        match page.context("gh returned invalid JSON")? {
+            serde_json::Value::Array(list) => items.extend(list),
+            other => items.push(other),
+        }
+    }
+    Ok(items)
+}
+
+/// "type base64", without a comment.
+fn ssh_key_text(line: &str) -> String {
+    line.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn github_keys() -> Result<GithubKeys> {
+    let strings = |items: Vec<serde_json::Value>, field: &str| -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|i| i.get(field)?.as_str().map(str::to_owned))
+            .collect()
+    };
+    let mut gpg = Vec::new();
+    for key in gh_api("user/gpg_keys")? {
+        if let Some(id) = key.get("key_id").and_then(|v| v.as_str()) {
+            gpg.push(id.to_ascii_uppercase());
+        }
+        for sub in key
+            .get("subkeys")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = sub.get("key_id").and_then(|v| v.as_str()) {
+                gpg.push(id.to_ascii_uppercase());
+            }
+        }
+    }
+    Ok(GithubKeys {
+        gpg,
+        signing: strings(gh_api("user/ssh_signing_keys")?, "key")
+            .iter()
+            .map(|k| ssh_key_text(k))
+            .collect(),
+        authentication: strings(gh_api("user/keys")?, "key")
+            .iter()
+            .map(|k| ssh_key_text(k))
+            .collect(),
+    })
+}
+
+impl GithubKeys {
+    fn has(&self, upload: &Upload) -> bool {
+        match upload.kind {
+            UploadKind::Gpg => gpg::parse(upload.key.as_bytes()).is_ok_and(|cert| {
+                self.gpg
+                    .contains(&sequoia_openpgp::KeyID::from(cert.fingerprint()).to_hex())
+            }),
+            UploadKind::SshSigning => self.signing.contains(&ssh_key_text(&upload.key)),
+            UploadKind::SshAuthentication => {
+                self.authentication.contains(&ssh_key_text(&upload.key))
+            }
+        }
+    }
+}
+
+/// Adds a public key to the GitHub account with gh.
+fn upload(item: &Upload) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new()?;
+    file.write_all(item.key.as_bytes())?;
+    file.flush()?;
+    let title = format!("keyward {}", item.label);
+    let mut command = Command::new("gh");
+    match item.kind {
+        UploadKind::Gpg => command.args(["gpg-key", "add"]).arg(file.path()),
+        UploadKind::SshSigning => command
+            .args(["ssh-key", "add"])
+            .arg(file.path())
+            .args(["--type", "signing"]),
+        UploadKind::SshAuthentication => command
+            .args(["ssh-key", "add"])
+            .arg(file.path())
+            .args(["--type", "authentication"]),
+    };
+    let out = command
+        .args(["--title", &title])
+        .stdin(Stdio::null())
+        .output()
+        .context("could not run gh")?;
+    ensure!(
+        out.status.success(),
+        "gh could not add the {}: {}",
+        item.describe(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Adds an OpenPGP public certificate to GitHub (`kw gpg new`'s next step).
+pub(crate) fn upload_gpg(label: &str, armored: &str) -> Result<String> {
+    ensure!(
+        gh_available(),
+        "the GitHub CLI (gh) is not installed; add the output of kw gpg pub {label} at \
+         https://github.com/settings/keys"
+    );
+    let item = Upload {
+        kind: UploadKind::Gpg,
+        label: label.to_owned(),
+        key: armored.to_owned(),
+    };
+    if github_keys().is_ok_and(|keys| keys.has(&item)) {
+        return Ok(format!("GitHub already has GPG key {label}."));
+    }
+    upload(&item)?;
+    Ok(format!("Added GPG key {label} to GitHub."))
+}
+
+/// The result of a check after setup.
+#[derive(Serialize)]
+struct Check {
+    ok: bool,
+    message: String,
+}
+
+/// What `kw git setup` did, for `--json`.
+#[derive(Serialize)]
+struct Setup {
+    scope: &'static str,
+    repository: Option<PathBuf>,
+    set: BTreeMap<String, String>,
+    /// Settings an earlier setup made that this one no longer needs.
+    reset: Vec<String>,
+    sign: &'static str,
+    key: Option<String>,
+    fingerprint: Option<String>,
+    github_key: Option<String>,
+    allowed_signers: Option<PathBuf>,
+    email_matches: Option<bool>,
+    uploaded: Vec<UploadKind>,
+    test_signature: Option<Check>,
+    github_check: Option<Check>,
+}
+
+fn sign_choices(gpg_keys: &[gpg::Info], ssh_keys: &[KeyInfo]) -> Vec<Choice> {
+    let mut choices: Vec<_> = gpg_keys
+        .iter()
+        .filter(|k| k.storage != "public" && k.signing_capable)
+        .map(|k| {
+            Choice::new(
+                format!("gpg:{}", k.label),
+                format!("GPG key {} ({})", k.label, k.fingerprint),
+            )
+        })
+        .collect();
+    choices.extend(ssh_keys.iter().map(|k| {
+        Choice::new(
+            format!("ssh:{}", k.label),
+            format!("SSH key {} ({})", k.label, k.fingerprint),
+        )
+    }));
+    choices.push(Choice::new("none", "Don't sign"));
+    choices
+}
+
+fn find_sign(spec: &str, gpg_keys: &[gpg::Info], ssh: &vault::Vault) -> Result<Sign> {
+    if spec == "none" {
+        return Ok(Sign::None);
+    }
+    if let Some(label) = spec.strip_prefix("gpg:") {
+        let key = gpg_keys
+            .iter()
+            .find(|k| k.label == label || k.fingerprint == label.to_ascii_uppercase())
+            .ok_or_else(|| Exit::not_found(format!("no GPG key labelled {label}")))?;
+        ensure!(
+            key.storage != "public",
+            Exit::input(format!(
+                "GPG key {label} is a public certificate; it cannot sign"
+            ))
+        );
+        ensure!(
+            key.signing_key.is_some(),
+            Exit::input(format!(
+                "GPG key {label} has no current signing key ({}); add one with kw gpg subkey \
+                 new {label}",
+                key.usage_text()
+            ))
+        );
+        return Ok(Sign::Gpg(Box::new(key.clone())));
+    }
+    if let Some(name) = spec.strip_prefix("ssh:") {
+        return Ok(Sign::Ssh(ssh.key(name)?));
+    }
+    bail!(Exit::input(format!(
+        "invalid --sign {spec:?}: use gpg:LABEL, ssh:KEY or none"
+    )))
+}
+
+fn emails(user_ids: &[String]) -> Vec<String> {
+    user_ids
+        .iter()
+        .filter_map(|uid| {
+            let start = uid.rfind('<')?;
+            uid[start + 1..]
+                .strip_suffix('>')
+                .map(str::to_ascii_lowercase)
+        })
+        .collect()
+}
+
+pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
+    // Without a terminal every choice is a flag.
+    if !(args.global || args.repo) {
+        ui.require(None::<()>, "--global or --repo")?;
+    }
+    ui.require(args.sign.as_ref(), "--sign <METHOD>")?;
+    let root = repo_root();
+    let scope = if args.global {
+        Scope::Global
+    } else if args.repo {
+        Scope::Repo(
+            root.clone()
+                .ok_or_else(|| Exit::input("--repo needs to run inside a git repository"))?,
+        )
+    } else if let Some(root) = &root {
+        let all = Choice::new("global", "All repositories");
+        let here = Choice::new("repo", format!("This repository only ({})", root.display()));
+        match ui.prompt_select("Apply to", false, &[all, here])?.as_str() {
+            "repo" => Scope::Repo(root.clone()),
+            _ => Scope::Global,
+        }
+    } else {
+        eprintln!("Not in a git repository: the settings apply to all repositories.");
+        Scope::Global
+    };
+    let vault = vault::load(p)?;
+    let gpg_keys = gpg::list(p)?;
+    let ssh_keys = vault.keys();
+    let sign = match &args.sign {
+        Some(spec) => find_sign(spec, &gpg_keys, &vault)?,
+        None => {
+            let spec = ui.prompt_select(
+                "Sign commits with",
+                false,
+                &sign_choices(&gpg_keys, &ssh_keys),
+            )?;
+            find_sign(&spec, &gpg_keys, &vault)?
+        }
+    };
+    let tags = match sign {
+        Sign::None => false,
+        _ if args.sign_tags => true,
+        _ => ui.offer("Sign tags too?")?,
+    };
+    let linked: Vec<_> = ssh_keys
+        .iter()
+        .filter(|k| k.hosts.iter().any(|h| h.eq_ignore_ascii_case(GITHUB)))
+        .cloned()
+        .collect();
+    let auth = match &args.auth {
+        Some(name) => Auth::Key(vault.key(name)?),
+        None if ui.interactive() => {
+            let mut choices: Vec<_> = ssh_keys
+                .iter()
+                .map(|k| {
+                    let now = if linked.iter().any(|l| l.label == k.label) {
+                        ", linked now"
+                    } else {
+                        ""
+                    };
+                    Choice::new(
+                        format!("key:{}", k.label),
+                        format!("SSH key {} (host {GITHUB}{now})", k.label),
+                    )
+                })
+                .collect();
+            choices.push(Choice::new("new", "Create a new key"));
+            choices.push(Choice::new("keep", "Leave as is"));
+            match ui
+                .prompt_select("Push/pull GitHub with", false, &choices)?
+                .as_str()
+            {
+                "keep" => Auth::Keep,
+                "new" => {
+                    let taken: Vec<_> = ssh_keys.iter().map(|k| k.label.as_str()).collect();
+                    let default = ["github", "github-ssh", "github-auth"]
+                        .into_iter()
+                        .find(|l| !taken.contains(l));
+                    let label = ui.prompt_text("Label for the new SSH key", default)?;
+                    vault::check_label(&label, "key")?;
+                    ensure!(
+                        !taken.contains(&label.as_str()),
+                        Exit::input(format!("key label {label} already exists"))
+                    );
+                    let key = ssh_key::PrivateKey::random(
+                        &mut ssh_key::rand_core::OsRng,
+                        ssh_key::Algorithm::Ed25519,
+                    )
+                    .context("could not generate an SSH key")?;
+                    Auth::New(label, Box::new(key))
+                }
+                choice => Auth::Key(vault.key(choice.trim_start_matches("key:"))?),
+            }
+        }
+        None => Auth::Keep,
+    };
+    drop(vault);
+
+    // What to set.
+    let (program, program_note) = kw_program()?;
+    let program = program.to_string_lossy().into_owned();
+    let mut sets: Vec<(String, String)> = Vec::new();
+    let mut notes: Vec<String> = program_note.into_iter().collect();
+    let email = match &scope {
+        Scope::Global => scope.get("user.email")?,
+        Scope::Repo(dir) => effective(Some(dir), "user.email"),
+    };
+    let mut email_matches = None;
+    let mut signer_line = None;
+    let mut uploads = Vec::new();
+    let mut put = |key: &str, value: &str| sets.push((key.to_owned(), value.to_owned()));
+    match &sign {
+        Sign::None => {
+            put("commit.gpgsign", "false");
+            put("tag.gpgsign", "false");
+        }
+        Sign::Gpg(key) => {
+            put("gpg.format", "openpgp");
+            put("gpg.program", &program);
+            let dir = match &scope {
+                Scope::Repo(dir) => Some(dir.as_path()),
+                Scope::Global => None,
+            };
+            if effective(dir, "gpg.openpgp.program").is_some() {
+                put("gpg.openpgp.program", &program);
+            }
+            put("user.signingkey", &key.fingerprint);
+            put("commit.gpgsign", "true");
+            if tags {
+                put("tag.gpgsign", "true");
+            }
+            email_matches = email
+                .as_ref()
+                .map(|e| emails(&key.user_ids).contains(&e.to_ascii_lowercase()));
+            uploads.push(Upload {
+                kind: UploadKind::Gpg,
+                label: key.label.clone(),
+                key: gpg::public(p, &key.label)?,
+            });
+        }
+        Sign::Ssh(key) => {
+            put("gpg.format", "ssh");
+            put("gpg.ssh.program", &program);
+            put("user.signingkey", &format!("key::{}", key.public_key));
+            put(
+                "gpg.ssh.allowedSignersFile",
+                &signers_file()?.to_string_lossy(),
+            );
+            put("commit.gpgsign", "true");
+            if tags {
+                put("tag.gpgsign", "true");
+            }
+            match &email {
+                Some(email) => {
+                    signer_line = Some(format!("{email} namespaces=\"git\" {}", key.public_key));
+                    email_matches = Some(true);
+                }
+                None => notes.push(
+                    "git user.email is not set: set it, then run kw git setup again, so git can \
+                     check your SSH signatures"
+                        .into(),
+                ),
+            }
+            uploads.push(Upload {
+                kind: UploadKind::SshSigning,
+                label: key.label.clone(),
+                key: key.public_key.clone(),
+            });
+        }
+    }
+    let unlink: Vec<String> = match &auth {
+        Auth::Keep => Vec::new(),
+        Auth::Key(key) => linked
+            .iter()
+            .filter(|k| k.label != key.label)
+            .map(|k| k.label.clone())
+            .collect(),
+        Auth::New(..) => linked.iter().map(|k| k.label.clone()).collect(),
+    };
+    let link_changes = match &auth {
+        Auth::Keep => false,
+        Auth::Key(key) => !unlink.is_empty() || !linked.iter().any(|l| l.label == key.label),
+        Auth::New(..) => true,
+    };
+    match &auth {
+        Auth::Keep => {}
+        Auth::Key(key) => uploads.push(Upload {
+            kind: UploadKind::SshAuthentication,
+            label: key.label.clone(),
+            key: key.public_key.clone(),
+        }),
+        Auth::New(label, key) => uploads.push(Upload {
+            kind: UploadKind::SshAuthentication,
+            label: label.clone(),
+            key: key.public_key().to_openssh()?,
+        }),
+    }
+
+    // The decrypted vault stayed cached for the reads above (one prompt for a
+    // protected identity); vault changes below decrypt again.
+    vault::forget();
+
+    // Show the plan.
+    let before = managed(&scope)?;
+    let reset: Vec<String> = before
+        .set
+        .keys()
+        .filter(|k| !sets.iter().any(|(s, _)| s == *k))
+        .cloned()
+        .collect();
+    if !ui.json() || ui.interactive() {
+        let mut err = std::io::stderr().lock();
+        writeln!(err, "kw git setup will change, for {}:", scope.describe())?;
+        for (key, value) in &sets {
+            writeln!(err, "  {key} = {}", visible(value))?;
+        }
+        for key in &reset {
+            writeln!(err, "  {key}: back to its value before kw git setup")?;
+        }
+        if let Some(line) = &signer_line {
+            writeln!(err, "  allowed signers: {}", visible(line))?;
+        }
+        match &auth {
+            Auth::Keep => {}
+            Auth::Key(key) => writeln!(err, "  vault: SSH key {} for {GITHUB}", key.label)?,
+            Auth::New(label, _) => {
+                writeln!(err, "  vault: a new Ed25519 SSH key {label} for {GITHUB}")?
+            }
+        }
+        for label in &unlink {
+            writeln!(err, "  vault: unlink SSH key {label} from {GITHUB}")?;
+        }
+        match (&sign, &email, email_matches) {
+            (Sign::Gpg(key), Some(email), Some(true)) => writeln!(
+                err,
+                "Email: git user.email {email} is a user ID of {}; GitHub can show Verified.",
+                key.label
+            )?,
+            (Sign::Gpg(key), Some(email), _) => writeln!(
+                err,
+                "Warning: git user.email {email} is not a user ID of {} ({}); GitHub will not \
+                 show Verified.",
+                key.label,
+                visible(&key.user_ids.join(", "))
+            )?,
+            (Sign::Gpg(_), None, _) => writeln!(
+                err,
+                "Warning: git user.email is not set; GitHub shows Verified only for a commit \
+                 email that is a user ID of the key."
+            )?,
+            _ => {}
+        }
+        for note in &notes {
+            writeln!(err, "Note: {note}")?;
+        }
+    }
+
+    // Uploads to GitHub.
+    let gh = gh_available();
+    if args.upload {
+        ensure!(
+            gh,
+            Exit::input("--upload needs the GitHub CLI (gh) on PATH")
+        );
+    }
+    let on_github = if gh && (args.upload || ui.interactive()) && !uploads.is_empty() {
+        match github_keys() {
+            Ok(keys) => Some(keys),
+            Err(e) => {
+                eprintln!("Note: could not read your GitHub keys with gh ({e:#}).");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut wanted = Vec::new();
+    for item in uploads {
+        if on_github.as_ref().is_some_and(|keys| keys.has(&item)) {
+            eprintln!("GitHub already has the {}.", item.describe());
+            continue;
+        }
+        if args.upload
+            || (gh && ui.offer(&format!("Add the {} to GitHub with gh?", item.describe()))?)
+        {
+            wanted.push(item);
+        }
+    }
+
+    // Confirm.
+    if !args.yes.yes {
+        if !ui.interactive() {
+            bail!(Exit::input(
+                "refusing to change git settings without confirmation; pass --yes"
+            ));
+        }
+        if !ui.offer("Apply?")? {
+            bail!(Exit::failed("cancelled; nothing was changed"));
+        }
+    }
+
+    // Apply: the vault, git config, allowed signers, uploads.
+    let github_key = match auth {
+        Auth::Keep => None,
+        Auth::Key(key) => Some(key),
+        Auth::New(label, key) => Some(vault::add_key(p, &label, &key, vault::Storage::Age)?),
+    };
+    if let Some(key) = &github_key
+        && link_changes
+    {
+        for label in &unlink {
+            vault::link_hosts(p, label, &[GITHUB.to_owned()], false)?;
+        }
+        vault::link_hosts(p, &key.label, &[GITHUB.to_owned()], true)?;
+    }
+    let mut was = before.was.clone();
+    for key in &reset {
+        undo(&scope, key, &before.set[key], before.was.get(key))?;
+        was.remove(key);
+    }
+    for (key, value) in &sets {
+        if !before.set.contains_key(key)
+            && let Some(old) = scope.get(key)?
+            && old != *value
+        {
+            was.insert(key.clone(), old);
+        }
+        scope.set(key, value)?;
+    }
+    scope.unset("keyward.set")?;
+    scope.unset("keyward.was")?;
+    scope.unset("keyward.signer")?;
+    for (key, value) in &sets {
+        scope.add("keyward.set", &format!("{key}={value}"))?;
+    }
+    for (key, value) in was
+        .iter()
+        .filter(|(k, _)| sets.iter().any(|(s, _)| s == *k))
+    {
+        scope.add("keyward.was", &format!("{key}={value}"))?;
+    }
+    let stale: Vec<String> = before
+        .signers
+        .iter()
+        .filter(|line| signer_line.as_ref() != Some(*line))
+        .cloned()
+        .collect();
+    let allowed_signers = match &signer_line {
+        Some(line) => {
+            scope.add("keyward.signer", line)?;
+            let path = edit_signers(Some(line), &[])?;
+            drop_signers(&scope, &stale)?;
+            Some(path)
+        }
+        None => {
+            drop_signers(&scope, &stale)?;
+            None
+        }
+    };
+    let mut uploaded = Vec::new();
+    for item in &wanted {
+        match upload(item) {
+            Ok(()) => {
+                eprintln!("Added the {} to GitHub.", item.describe());
+                uploaded.push(item.kind);
+            }
+            Err(e) => eprintln!("Warning: {e:#}"),
+        }
+    }
+
+    // Check that it works.
+    let test_signature = match &sign {
+        Sign::None => None,
+        sign => Some(test_signature(p, ui, &program, sign, email.as_deref())),
+    };
+    let github_check = github_key.as_ref().map(|key| {
+        if link_changes {
+            eprintln!(
+                "Note: the agent uses SSH key {} for {GITHUB} after the next kw agent unlock.",
+                key.label
+            );
+        }
+        ssh_github()
+    });
+    let result = Setup {
+        scope: scope.name(),
+        repository: match &scope {
+            Scope::Repo(dir) => Some(dir.clone()),
+            Scope::Global => None,
+        },
+        set: sets.into_iter().collect(),
+        reset,
+        sign: match &sign {
+            Sign::None => "none",
+            Sign::Gpg(_) => "gpg",
+            Sign::Ssh(_) => "ssh",
+        },
+        key: match &sign {
+            Sign::None => None,
+            Sign::Gpg(key) => Some(key.label.clone()),
+            Sign::Ssh(key) => Some(key.label.clone()),
+        },
+        fingerprint: match &sign {
+            Sign::None => None,
+            Sign::Gpg(key) => Some(key.fingerprint.clone()),
+            Sign::Ssh(key) => Some(key.fingerprint.clone()),
+        },
+        github_key: github_key.map(|k| k.label),
+        allowed_signers,
+        email_matches,
+        uploaded,
+        test_signature,
+        github_check,
+    };
+    ui.emit(&result, |out| {
+        writeln!(out, "Git settings applied for {}.", scope.describe())?;
+        if let Some(check) = &result.test_signature {
+            let word = if check.ok { "good" } else { "FAILED" };
+            writeln!(out, "Test signature: {word}: {}", check.message)?;
+        }
+        if let Some(check) = &result.github_check {
+            let word = if check.ok { "ok" } else { "FAILED" };
+            writeln!(out, "ssh -T git@{GITHUB}: {word}: {}", check.message)?;
+        }
+        Ok(())
+    })?;
+    if let Some(check) = result
+        .test_signature
+        .filter(|c| !c.ok && !c.message.contains("locked"))
+    {
+        bail!(Exit::failed(format!(
+            "git settings applied, but the test signature failed: {}",
+            check.message
+        )));
+    }
+    Ok(())
+}
+
+/// Signs and verifies a test message the way git does.
+fn test_signature(p: &Paths, ui: &Ui, program: &str, sign: &Sign, email: Option<&str>) -> Check {
+    if let Err(e) = agent_ready(p) {
+        match offer_unlock(p, ui, &e) {
+            Ok(true) => {}
+            _ => {
+                return Check {
+                    ok: false,
+                    message: format!("skipped: {e:#}"),
+                };
+            }
+        }
+    }
+    let result = match sign {
+        Sign::Gpg(key) => test_gpg(program, &key.fingerprint),
+        Sign::Ssh(key) => test_ssh(program, &key.public_key, email),
+        Sign::None => Ok(String::new()),
+    };
+    match result {
+        Ok(message) => Check { ok: true, message },
+        Err(e) => Check {
+            ok: false,
+            message: format!("{e:#}"),
+        },
+    }
+}
+
+const TEST_PAYLOAD: &[u8] = b"keyward test signature\n";
+
+fn run_with_input(command: &mut Command, input: &[u8]) -> Result<std::process::Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run the signing program")?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output()?;
+    let _ = writer.join();
+    Ok(out)
+}
+
+fn test_gpg(program: &str, key: &str) -> Result<String> {
+    let signed = run_with_input(
+        Command::new(program).args(["--status-fd=2", "-bsau", key]),
+        TEST_PAYLOAD,
+    )?;
+    let status = String::from_utf8_lossy(&signed.stderr);
+    ensure!(
+        signed.status.success() && status.contains("[GNUPG:] SIG_CREATED "),
+        "{}",
+        status.trim()
+    );
+    let mut sig = tempfile::NamedTempFile::new()?;
+    sig.write_all(&signed.stdout)?;
+    let checked = run_with_input(
+        Command::new(program)
+            .args(["--keyid-format=long", "--status-fd=1", "--verify"])
+            .arg(sig.path())
+            .arg("-"),
+        TEST_PAYLOAD,
+    )?;
+    let status = String::from_utf8_lossy(&checked.stdout);
+    ensure!(
+        checked.status.success() && status.contains("\n[GNUPG:] GOODSIG "),
+        "verification failed: {}",
+        String::from_utf8_lossy(&checked.stderr).trim()
+    );
+    let signer = status
+        .lines()
+        .find_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or_default();
+    Ok(format!("signed and verified with subkey {signer}"))
+}
+
+fn test_ssh(program: &str, public_key: &str, email: Option<&str>) -> Result<String> {
+    let dir = tempfile::tempdir()?;
+    let key = dir.path().join("key.pub");
+    fs::write(&key, format!("{public_key}\n"))?;
+    let data = dir.path().join("payload");
+    fs::write(&data, TEST_PAYLOAD)?;
+    let signed = Command::new(program)
+        .args(["-Y", "sign", "-n", "git", "-f"])
+        .arg(&key)
+        .arg("-U")
+        .arg(&data)
+        .stdin(Stdio::null())
+        .output()?;
+    ensure!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr).trim()
+    );
+    let sig = dir.path().join("payload.sig");
+    let Some(email) = email else {
+        return Ok("signed (not verified: git user.email is not set)".into());
+    };
+    let checked = run_with_input(
+        Command::new(program)
+            .args(["-Y", "verify", "-n", "git", "-f"])
+            .arg(signers_file()?)
+            .args(["-I", email, "-s"])
+            .arg(&sig),
+        TEST_PAYLOAD,
+    )?;
+    ensure!(
+        checked.status.success(),
+        "verification failed: {}",
+        String::from_utf8_lossy(&checked.stderr).trim()
+    );
+    Ok(format!("signed and verified for {email}"))
+}
+
+/// `ssh -T git@github.com`: GitHub greets an authenticated key and exits 1.
+fn ssh_github() -> Check {
+    let out = Command::new("ssh")
+        .args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            &format!("git@{GITHUB}"),
+        ])
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Check {
+                ok: text.contains("successfully authenticated"),
+                message: text,
+            }
+        }
+        Err(e) => Check {
+            ok: false,
+            message: format!("could not run ssh: {e}"),
+        },
+    }
+}
+
+/// How git signs in one place.
+#[derive(Serialize)]
+struct Signing {
+    /// gpg, ssh or x509; none when git signs neither commits nor tags.
+    method: &'static str,
+    commits: bool,
+    tags: bool,
+    /// user.signingkey as configured.
+    signing_key: Option<String>,
+    /// The vault key it names.
+    key: Option<String>,
+    /// Its primary fingerprint (OpenPGP) or SHA256 fingerprint (SSH).
+    fingerprint: Option<String>,
+    /// The program git runs to sign.
+    program: Option<String>,
+    /// The program is kw.
+    keyward: bool,
+    /// kw git setup made these settings here.
+    managed: bool,
+    /// The agent holds the signing key; null when it is locked or stopped.
+    loaded: Option<bool>,
+    email: Option<String>,
+    /// git user.email is a user ID of the OpenPGP key, or an allowed signer
+    /// of the SSH key.
+    email_matches: Option<bool>,
+    /// GitHub has the public key; null without gh.
+    on_github: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct Repository {
+    path: PathBuf,
+    /// As git signs in this repository (repository and global settings).
+    signing: Signing,
+}
+
+#[derive(Serialize)]
+struct GithubKey {
+    key: String,
+    fingerprint: String,
+    loaded: Option<bool>,
+    on_github: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct AgentState {
+    running: bool,
+    locked: bool,
+}
+
+#[derive(Serialize)]
+struct Status {
+    agent: AgentState,
+    global: Signing,
+    repository: Option<Repository>,
+    /// The SSH key linked to github.com in the vault.
+    github: Option<GithubKey>,
+}
+
+struct Facts<'a> {
+    agent: &'a agent::Status,
+    identities: Option<Vec<Vec<u8>>>,
+    ssh_keys: &'a [KeyInfo],
+    github: Option<GithubKeys>,
+}
+
+fn signing(get: &dyn Fn(&str) -> Option<String>, managed: bool, cx: &Facts) -> Signing {
+    let format = get("gpg.format").unwrap_or_else(|| "openpgp".into());
+    let commits = is_true(get("commit.gpgsign").as_deref());
+    let tags = is_true(get("tag.gpgsign").as_deref());
+    let method = match format.as_str() {
+        _ if !commits && !tags => "none",
+        "ssh" => "ssh",
+        "x509" => "x509",
+        _ => "gpg",
+    };
+    let program = match format.as_str() {
+        "ssh" => get("gpg.ssh.program"),
+        "x509" => get("gpg.x509.program"),
+        _ => get("gpg.openpgp.program").or_else(|| get("gpg.program")),
+    };
+    let keyward = program
+        .as_deref()
+        .is_some_and(|p| Path::new(p).file_name().is_some_and(|n| n == "kw"));
+    let signing_key = get("user.signingkey");
+    let email = get("user.email");
+    let mut status = Signing {
+        method,
+        commits,
+        tags,
+        signing_key: signing_key.clone(),
+        key: None,
+        fingerprint: None,
+        program,
+        keyward,
+        managed,
+        loaded: None,
+        email: email.clone(),
+        email_matches: None,
+        on_github: None,
+    };
+    let unlocked = cx.agent.running && !cx.agent.locked;
+    match (format.as_str(), signing_key) {
+        ("ssh", Some(spec)) => {
+            let public = match spec.strip_prefix("key::") {
+                Some(literal) => ssh_key::PublicKey::from_openssh(literal).ok(),
+                None => {
+                    let path = crate::ui::expand_home(&spec).ok();
+                    path.and_then(|p| compat::ssh_public_key(&p))
+                }
+            };
+            if let Some(public) = public {
+                let key_text = public
+                    .to_openssh()
+                    .map(|t| ssh_key_text(&t))
+                    .unwrap_or_default();
+                let fingerprint = public.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+                status.key = cx
+                    .ssh_keys
+                    .iter()
+                    .find(|k| k.fingerprint == fingerprint)
+                    .map(|k| k.label.clone());
+                status.fingerprint = Some(fingerprint);
+                if unlocked {
+                    status.loaded = Some(public.to_bytes().is_ok_and(|blob| {
+                        cx.identities
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains(&blob))
+                    }));
+                }
+                let signers = get("gpg.ssh.allowedSignersFile")
+                    .and_then(|f| crate::ui::expand_home(&f).ok())
+                    .and_then(|f| fs::read_to_string(f).ok());
+                status.email_matches = email.as_ref().map(|email| {
+                    signers.as_deref().is_some_and(|file| {
+                        file.lines().any(|line| {
+                            let principals = line.split_whitespace().next().unwrap_or_default();
+                            principals.split(',').any(|p| p.eq_ignore_ascii_case(email))
+                                && line.contains(&key_text)
+                        })
+                    })
+                });
+                status.on_github = cx.github.as_ref().map(|g| g.signing.contains(&key_text));
+            }
+        }
+        ("openpgp", Some(spec)) => {
+            if let Ok(chosen) = gpg::choose(Some(&spec)) {
+                status.key = Some(chosen.label.clone());
+                status.fingerprint = Some(chosen.cert.fingerprint().to_hex());
+                if unlocked {
+                    let signer = chosen.signer.to_hex();
+                    status.loaded = Some(
+                        cx.agent
+                            .signers
+                            .iter()
+                            .any(|s| s.label == chosen.label && s.signing_key == signer),
+                    );
+                }
+                status.email_matches = email.as_ref().map(|email| {
+                    let user_ids: Vec<_> = chosen
+                        .cert
+                        .userids()
+                        .map(|u| String::from_utf8_lossy(u.userid().value()).into_owned())
+                        .collect();
+                    emails(&user_ids).contains(&email.to_ascii_lowercase())
+                });
+                status.on_github = cx.github.as_ref().map(|g| {
+                    chosen.cert.keys().any(|k| {
+                        g.gpg
+                            .contains(&sequoia_openpgp::KeyID::from(k.key().fingerprint()).to_hex())
+                    })
+                });
+            }
+        }
+        _ => {}
+    }
+    status
+}
+
+fn status(p: &Paths, ui: &Ui) -> Result<()> {
+    let agent_status = agent::status(p)?;
+    let identities = if agent_status.running && !agent_status.locked {
+        compat::agent_identities(&agent::socket(p))?
+    } else {
+        None
+    };
+    // Without a vault there is still git's side to show.
+    let ssh_keys = match vault::load(p) {
+        Ok(vault) => vault.keys(),
+        Err(e) if crate::error::code(&e) == crate::error::Code::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    vault::forget();
+    let github = if gh_available() {
+        github_keys().ok()
+    } else {
+        None
+    };
+    let cx = Facts {
+        agent: &agent_status,
+        identities,
+        ssh_keys: &ssh_keys,
+        github,
+    };
+    let global_scope = Scope::Global;
+    let global = signing(
+        &|key| global_scope.get(key).ok().flatten(),
+        !managed(&global_scope)?.set.is_empty(),
+        &cx,
+    );
+    let repository = match repo_root() {
+        Some(dir) => {
+            let local = Scope::Repo(dir.clone());
+            let managed = !managed(&local)?.set.is_empty();
+            let signing = signing(&|key| effective(Some(&dir), key), managed, &cx);
+            Some(Repository { path: dir, signing })
+        }
+        None => None,
+    };
+    let github = ssh_keys
+        .iter()
+        .find(|k| k.hosts.iter().any(|h| h.eq_ignore_ascii_case(GITHUB)))
+        .map(|k| {
+            let blob = ssh_key::PublicKey::from_openssh(&k.public_key)
+                .ok()
+                .and_then(|key| key.to_bytes().ok());
+            GithubKey {
+                key: k.label.clone(),
+                fingerprint: k.fingerprint.clone(),
+                loaded: cx
+                    .identities
+                    .as_ref()
+                    .map(|ids| blob.as_ref().is_some_and(|b| ids.contains(b))),
+                on_github: cx
+                    .github
+                    .as_ref()
+                    .map(|g| g.authentication.contains(&ssh_key_text(&k.public_key))),
+            }
+        });
+    let shown = Status {
+        agent: AgentState {
+            running: agent_status.running,
+            locked: agent_status.locked,
+        },
+        global,
+        repository,
+        github,
+    };
+    ui.emit(&shown, |out| {
+        let agent = match (shown.agent.running, shown.agent.locked) {
+            (false, _) => "not running",
+            (true, true) => "locked",
+            (true, false) => "unlocked",
+        };
+        writeln!(out, "Agent:       {agent}")?;
+        describe(out, "Global:     ", &shown.global)?;
+        if let Some(repo) = &shown.repository {
+            writeln!(out, "Repository:  {}", repo.path.display())?;
+            describe(out, "  signs:    ", &repo.signing)?;
+        }
+        match &shown.github {
+            Some(key) => writeln!(
+                out,
+                "GitHub:      SSH key {} ({}) for {GITHUB}; agent: {}; on GitHub: {}",
+                key.key,
+                key.fingerprint,
+                yes_no(key.loaded),
+                yes_no(key.on_github)
+            ),
+            None => writeln!(out, "GitHub:      no vault SSH key is linked to {GITHUB}"),
+        }
+    })
+}
+
+fn yes_no(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
+fn describe(out: &mut dyn Write, title: &str, s: &Signing) -> std::io::Result<()> {
+    if s.method == "none" {
+        return writeln!(out, "{title} does not sign");
+    }
+    let what = match (s.commits, s.tags) {
+        (true, true) => "commits and tags",
+        (true, false) => "commits",
+        _ => "tags",
+    };
+    let key = match (&s.key, &s.fingerprint) {
+        (Some(label), Some(fp)) => format!("{label} ({fp})"),
+        (None, Some(fp)) => format!("{fp} (not in the vault)"),
+        _ => s
+            .signing_key
+            .as_deref()
+            .map_or_else(|| "(no user.signingkey)".into(), visible),
+    };
+    let via = match (&s.program, s.keyward) {
+        (Some(p), true) => format!("through kw ({})", visible(p)),
+        (Some(p), false) => format!("through {}", visible(p)),
+        (None, _) => "through the default program".into(),
+    };
+    writeln!(
+        out,
+        "{title} {} key {key} signs {what}, {via}{}",
+        s.method.to_uppercase(),
+        if s.managed { " (kw git setup)" } else { "" }
+    )?;
+    let email = match (&s.email, s.email_matches) {
+        (Some(e), Some(true)) => format!("{} matches", visible(e)),
+        (Some(e), _) => format!("{} does NOT match", visible(e)),
+        (None, _) => "not set".into(),
+    };
+    writeln!(
+        out,
+        "             agent: {}; email: {email}; on GitHub: {}",
+        match s.loaded {
+            Some(true) => "loaded",
+            Some(false) => "NOT loaded",
+            None => "locked or not running",
+        },
+        yes_no(s.on_github)
+    )
+}
+
+fn reset(ui: &Ui, global: bool, repo: bool, yes: Yes) -> Result<()> {
+    if !(global || repo) {
+        ui.require(None::<()>, "--global or --repo")?;
+    }
+    let root = repo_root();
+    let scope = if global {
+        Scope::Global
+    } else if repo {
+        Scope::Repo(root.ok_or_else(|| Exit::input("--repo needs to run inside a git repository"))?)
+    } else {
+        match &root {
+            Some(root) => {
+                let all = Choice::new("global", "All repositories");
+                let here =
+                    Choice::new("repo", format!("This repository only ({})", root.display()));
+                match ui.prompt_select("Reset", false, &[all, here])?.as_str() {
+                    "repo" => Scope::Repo(root.clone()),
+                    _ => Scope::Global,
+                }
+            }
+            None => Scope::Global,
+        }
+    };
+    let before = managed(&scope)?;
+    ensure!(
+        !before.set.is_empty() || !before.signers.is_empty(),
+        Exit::not_found(format!(
+            "kw git setup made no settings for {}",
+            scope.describe()
+        ))
+    );
+    ui.confirm(
+        yes.yes,
+        &format!(
+            "remove the settings kw git setup made for {} ({})",
+            scope.describe(),
+            before.set.keys().cloned().collect::<Vec<_>>().join(", ")
+        ),
+    )?;
+    let mut removed = Vec::new();
+    let mut restored = Vec::new();
+    let mut kept = Vec::new();
+    for (key, value) in &before.set {
+        match undo(&scope, key, value, before.was.get(key))? {
+            Undo::Removed => removed.push(key.clone()),
+            Undo::Restored => restored.push(key.clone()),
+            Undo::Kept => kept.push(key.clone()),
+        }
+    }
+    scope.unset("keyward.set")?;
+    scope.unset("keyward.was")?;
+    scope.unset("keyward.signer")?;
+    // An empty [keyward] section may stay behind; remove it if it is.
+    let _ = scope.run(&["--remove-section", "keyward"], &[128, 1, 3]);
+    drop_signers(&scope, &before.signers)?;
+    #[derive(Serialize)]
+    struct Reset {
+        scope: &'static str,
+        removed: Vec<String>,
+        restored: Vec<String>,
+        kept: Vec<String>,
+    }
+    let result = Reset {
+        scope: scope.name(),
+        removed,
+        restored,
+        kept,
+    };
+    ui.emit(&result, |out| {
+        for key in &result.removed {
+            writeln!(out, "Removed {key}")?;
+        }
+        for key in &result.restored {
+            writeln!(out, "Restored {key} to its value before kw git setup")?;
+        }
+        for key in &result.kept {
+            writeln!(out, "Kept {key}: it changed after kw git setup")?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emails_come_from_user_ids() {
+        assert_eq!(
+            emails(&["Ada <Ada@Example.invalid>".into(), "no email".into()]),
+            ["ada@example.invalid"]
+        );
+    }
+
+    #[test]
+    fn ssh_keys_compare_without_comments() {
+        assert_eq!(
+            ssh_key_text("ssh-ed25519 AAAA comment here"),
+            "ssh-ed25519 AAAA"
+        );
+    }
+
+    #[test]
+    fn managed_pairs_split_at_the_first_equals_sign() {
+        let map = pairs(vec![
+            "user.signingkey=key::ssh-ed25519 AAA=".into(),
+            "junk".into(),
+        ]);
+        assert_eq!(map["user.signingkey"], "key::ssh-ed25519 AAA=");
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn git_booleans() {
+        for yes in ["true", "TRUE", "yes", "on", "1"] {
+            assert!(is_true(Some(yes)));
+        }
+        for no in ["false", "0", "off", ""] {
+            assert!(!is_true(Some(no)));
+        }
+        assert!(!is_true(None));
+    }
+}

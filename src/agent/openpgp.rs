@@ -1,22 +1,24 @@
 //! OpenPGP signing over the private control socket.
 //!
-//! A request is GPG_SIGN || mode || revision || label, where the revision is
-//! the SHA-256 of the vault ciphertext the client works from. In SIGN mode the
-//! agent answers READY if it holds a signer for that label and revision, or
-//! NEED and closes. The client then resolves the key (fnox and passphrase
-//! prompts) with no connection open, and reconnects in LOAD mode followed by
-//! one frame holding only the unlocked signing key. The agent accepts that key
-//! only if its primary fingerprint is the one the vault pinned for the label
-//! when the agent was unlocked. After READY the client streams 0x01 data
-//! frames and a 0x00 terminator, and receives the detached signature. Any
-//! failure is a FAILURE frame with the reason, after which the agent closes.
+//! `kw agent unlock` sends, after the SSH part of its snapshot, one entry per
+//! vault key that can sign: the label, the pinned certificate carrying the
+//! signing keys the client unlocked, and why any are missing (a passphrase
+//! that was not given, an unreachable fnox secret). Commands that add or
+//! change keys send entries for those keys (GPG_UPDATE), so an unlocked agent
+//! follows them without another unlock. The agent never reads the vault and
+//! never sees a passphrase or fnox.
+//!
+//! A signature request is GPG_SIGN || label || signing key fingerprint. The
+//! agent answers READY if it holds exactly that key for the label, then reads
+//! 0x01 data frames and a 0x00 terminator and returns the detached signature.
+//! Any failure is a FAILURE frame with the reason, after which it closes.
 //!
 //! No private key or state guard is held by a streaming worker. Only the final
-//! cryptographic operation borrows the current generation's cached signer.
+//! cryptographic operation borrows the current generation's signer.
 use super::*;
 use crate::{
-    error::{Code, Exit},
-    gpg,
+    error::Exit,
+    gpg::{self, Update},
 };
 use pgp::{
     Cert, Fingerprint,
@@ -29,16 +31,17 @@ use sequoia_openpgp as pgp;
 
 const CHUNK: usize = 64 * 1024;
 const READY: u8 = 0;
-const NEED: u8 = 1;
-const MODE_SIGN: u8 = 1;
-const MODE_LOAD: u8 = 2;
 const DATA: u8 = 1;
 const END: u8 = 0;
+// Marks the OpenPGP section of an unlock request; agents from before
+// GPG_UPDATE reject it as an invalid section.
+const SECTION: u32 = 0x4B57_4732;
+const REMOVE: u8 = 0;
+const MERGE: u8 = 1;
+const MAX_NOTE: usize = 1024;
 // Leave control worker slots available for lock/stop, even if several signers
 // are waiting on a slow input pipe.
 const MAX_SIGNERS: usize = 3;
-// How long a signature waits for a vault edit or sync to finish.
-const REPO_WAIT: Duration = Duration::from_secs(10);
 type Public = Key<key::PublicParts, key::UnspecifiedRole>;
 
 /// Limits shared by all signing connections of one agent.
@@ -63,96 +66,188 @@ impl Service {
     }
 }
 
-/// OpenPGP state of one unlock generation: the primary fingerprint the vault
-/// pinned for each signing label at unlock, and the signers loaded since.
-#[derive(Default)]
-pub(super) struct Keys {
-    pins: HashMap<String, Fingerprint>,
-    cache: HashMap<String, Cached>,
-}
-
-impl Keys {
-    pub(super) fn pin(&mut self, label: &str, fingerprint: &str) -> Result<()> {
-        ensure!(
-            vault::valid_label(label),
-            "invalid GPG label in unlock request"
-        );
-        let fp = Fingerprint::from_hex(fingerprint)
-            .ok()
-            .filter(|fp| !matches!(fp, Fingerprint::Unknown { .. }) && fp.to_hex() == fingerprint)
-            .context("invalid pinned OpenPGP fingerprint")?;
-        ensure!(
-            self.pins.insert(label.to_owned(), fp).is_none(),
-            "duplicate GPG label in unlock request"
-        );
-        Ok(())
-    }
-
-    /// Public description of the loaded signers, for `agent status`.
-    pub(super) fn describe(&self, revision: Option<[u8; 32]>) -> String {
-        let mut labels: Vec<_> = self.cache.iter().collect();
-        labels.sort_by_key(|(label, _)| *label);
-        labels
-            .into_iter()
-            .map(|(label, cached)| {
-                format!(
-                    "\nOpenPGP signer {label}: signing key {} (primary {}){}",
-                    cached.signing,
-                    cached.public.fingerprint(),
-                    if revision == Some(cached.revision) {
-                        ""
-                    } else {
-                        "; vault changed, reloads on next use"
-                    }
-                )
-            })
-            .collect()
-    }
-}
-
-pub(super) struct Cached {
-    revision: [u8; 32],
-    signing: Fingerprint,
+/// One key: its pinned certificate and the signing keys loaded for it.
+struct Entry {
     public: Cert,
+    signers: Vec<Loaded>,
+    /// Why signing keys are missing, from the client.
+    note: String,
+}
+
+struct Loaded {
+    fingerprint: Fingerprint,
     pair: Mutex<KeyPair>,
 }
 
-impl Cached {
-    fn parse(data: &[u8], revision: [u8; 32], pin: &Fingerprint) -> Result<Self> {
-        let cert = gpg::parse(data)?;
-        ensure!(
-            cert.fingerprint() == *pin,
-            "offered OpenPGP key {} is not {pin}, the key the vault pinned for this label at \
-             unlock; run kw agent unlock after changing GPG keys",
-            cert.fingerprint()
-        );
-        ensure!(
-            cert.keys().secret().count() == 1,
-            "expected only the selected signing key"
-        );
-        let key = cert
-            .keys()
-            .unencrypted_secret()
-            .next()
-            .context("expected unlocked OpenPGP signing key")?
-            .key()
-            .clone();
+impl Entry {
+    /// A certificate whose secret keys, if any, are all unlocked signing
+    /// keys that can sign now.
+    fn parse(cert: &[u8], note: &str) -> Result<Self> {
+        let cert = gpg::parse(cert)?;
+        let mut keys = Vec::new();
+        for ka in cert.keys().secret() {
+            let key = ka.key();
+            ensure!(
+                !key.secret().is_encrypted(),
+                "expected only unlocked OpenPGP signing keys"
+            );
+            keys.push(key.clone());
+        }
         let public = cert.strip_secret_key_material();
-        gpg::usable_signer(&public, &key.fingerprint())?;
+        let mut signers = Vec::new();
+        for key in keys {
+            let fingerprint = key.fingerprint();
+            gpg::usable_signer(&public, &fingerprint)
+                .with_context(|| format!("refused OpenPGP signing key {fingerprint}"))?;
+            signers.push(Loaded {
+                fingerprint,
+                pair: Mutex::new(key.into_keypair()?),
+            });
+        }
+        ensure!(note.len() <= MAX_NOTE, "OpenPGP note is too long");
         Ok(Self {
-            revision,
-            signing: key.fingerprint(),
             public,
-            pair: Mutex::new(key.into_keypair()?),
+            signers,
+            note: crate::cli::visible(note),
         })
+    }
+
+    /// `self` updated by `new`: its certificate and note, the signing keys
+    /// `new` carries, and the loaded ones that can still sign under it.
+    fn merge(self, mut new: Entry) -> Entry {
+        if self.public.fingerprint() != new.public.fingerprint() {
+            return new;
+        }
+        for kept in self.signers {
+            if !new
+                .signers
+                .iter()
+                .any(|s| s.fingerprint == kept.fingerprint)
+                && gpg::usable_signer(&new.public, &kept.fingerprint).is_ok()
+            {
+                new.signers.push(kept);
+            }
+        }
+        new
+    }
+}
+
+/// The OpenPGP keys of one unlock generation.
+#[derive(Default)]
+pub(super) struct Keys {
+    /// The vault revision they come from (the unlock or the last update).
+    revision: Option<[u8; 32]>,
+    entries: BTreeMap<String, Entry>,
+}
+
+fn take_revision(data: &mut &[u8]) -> Result<[u8; 32]> {
+    let (revision, rest) = data
+        .split_at_checked(32)
+        .context("truncated OpenPGP request")?;
+    *data = rest;
+    Ok(revision.try_into()?)
+}
+
+fn take_label<'a>(data: &mut &'a [u8]) -> Result<&'a str> {
+    let label = take_str(data)?;
+    ensure!(vault::valid_label(label), "invalid GPG label");
+    Ok(label)
+}
+
+impl Keys {
+    /// The OpenPGP section of an unlock request, if `data` has one.
+    pub(super) fn parse_section(data: &mut &[u8]) -> Result<Self> {
+        let mut keys = Self::default();
+        if data.is_empty() {
+            return Ok(keys);
+        }
+        ensure!(
+            take_u32(data)? == SECTION as usize,
+            "invalid OpenPGP section in unlock request"
+        );
+        keys.revision = Some(take_revision(data)?);
+        let count = take_u32(data)?;
+        ensure!(
+            count <= MAX_IDENTITIES,
+            "too many OpenPGP keys in unlock request"
+        );
+        for _ in 0..count {
+            let label = take_label(data)?;
+            let entry = Entry::parse(take_string(data)?, take_str(data)?)
+                .with_context(|| format!("OpenPGP key {label}"))?;
+            ensure!(
+                keys.entries.insert(label.to_owned(), entry).is_none(),
+                "duplicate GPG label in unlock request"
+            );
+        }
+        Ok(keys)
+    }
+
+    /// Public description of the keys, for `agent status`.
+    pub(super) fn describe(&self, revision: Option<[u8; 32]>) -> String {
+        let stale = if self.revision.is_some() && revision != self.revision {
+            "; vault changed since unlock"
+        } else {
+            ""
+        };
+        let mut text = String::new();
+        for (label, entry) in &self.entries {
+            let primary = entry.public.fingerprint();
+            for signer in &entry.signers {
+                text.push_str(&format!(
+                    "\nOpenPGP signer {label}: signing key {} (primary {primary}){stale}",
+                    signer.fingerprint
+                ));
+            }
+            if entry.signers.is_empty() {
+                let note = if entry.note.is_empty() {
+                    "no signing key"
+                } else {
+                    &entry.note
+                };
+                text.push_str(&format!(
+                    "\nOpenPGP key {label} not loaded (primary {primary}): {note}"
+                ));
+            }
+        }
+        text
+    }
+}
+
+/// The size of the OpenPGP section `put_section` writes.
+pub(super) fn section_size(snapshot: &gpg::Snapshot) -> usize {
+    snapshot.entries.iter().fold(40usize, |size, e| {
+        size.saturating_add(12)
+            .saturating_add(e.label.len())
+            .saturating_add(e.cert.len())
+            .saturating_add(e.note.len())
+    })
+}
+
+/// Writes the OpenPGP section of an unlock request.
+pub(super) fn put_section(out: &mut Vec<u8>, snapshot: &gpg::Snapshot) {
+    out.extend(SECTION.to_be_bytes());
+    out.extend(snapshot.revision);
+    out.extend((snapshot.entries.len() as u32).to_be_bytes());
+    for entry in &snapshot.entries {
+        put_string(out, entry.label.as_bytes());
+        put_string(out, &entry.cert);
+        put_string(out, entry.note.as_bytes());
     }
 }
 
 /// The agent's reason for a refusal; exit code 3 when it is locked.
 fn refusal(reason: &[u8]) -> anyhow::Error {
     let reason = String::from_utf8_lossy(reason).into_owned();
-    if reason.starts_with("agent is locked") || reason.starts_with("agent locked or restarted") {
+    if reason.starts_with("keyward agent is locked")
+        || reason.starts_with("agent locked or restarted")
+    {
         Exit::locked(reason).into()
+    } else if reason == "unsupported control request" {
+        anyhow::anyhow!(
+            "the running agent is older than this kw; restart it (kw agent stop, then kw agent \
+             start)"
+        )
     } else {
         anyhow::anyhow!(reason)
     }
@@ -180,62 +275,28 @@ fn send(s: &mut UnixStream, frame: &[u8]) -> Result<()> {
     }
 }
 
-/// Opens a signing connection. `None` means the agent needs the key first.
-fn request(
-    p: &Paths,
-    mode: u8,
-    revision: &[u8; 32],
-    label: &str,
-    key: Option<&[u8]>,
-) -> Result<Option<UnixStream>> {
-    let mut s = connect(&p.runtime.join(CONTROL_SOCKET))?.ok_or_else(|| {
-        Exit::locked("agent is not running; run `kw agent start`, then `kw agent unlock`")
-    })?;
-    deadlines(&s, CLIENT_TIMEOUT)?;
-    let mut request = vec![GPG_SIGN, mode];
-    request.extend(revision);
-    request.extend(label.as_bytes());
-    send(&mut s, &request)?;
-    if let Some(key) = key {
-        send(&mut s, key)?;
-    }
-    match response(&mut s)?.as_slice() {
-        [READY] => Ok(Some(s)),
-        [NEED] if key.is_none() => Ok(None),
-        _ => bail!("unexpected OpenPGP reply"),
-    }
+fn not_running() -> Exit {
+    Exit::locked("keyward agent is not running; run kw agent start, then kw agent unlock")
 }
 
-/// Signs `input` with the agent's signer for `label` at vault `revision`. If
-/// the agent has none, `load` runs with no control connection open (it may
-/// prompt for as long as it likes) and returns the unlocked signer and the
-/// vault revision it came from. If the agent is locked or not running before
-/// any input is read, `locked` may fix that (by unlocking it) and asks for
-/// one more try. Returns the signature and its revision.
+/// Signs `input` with the agent's signing key `signer` of `label`.
 pub(crate) fn gpg_sign(
     p: &Paths,
     label: &str,
-    revision: [u8; 32],
+    signer: &Fingerprint,
     input: &mut dyn Read,
-    load: impl FnOnce() -> Result<([u8; 32], Zeroizing<Vec<u8>>)>,
-    locked: &mut dyn FnMut(&anyhow::Error) -> Result<bool>,
-) -> Result<(Vec<u8>, [u8; 32])> {
+) -> Result<Vec<u8>> {
     disable_core_dumps()?;
-    let first = match request(p, MODE_SIGN, &revision, label, None) {
-        Err(e) if crate::error::code(&e) == Code::Locked && locked(&e)? => {
-            request(p, MODE_SIGN, &revision, label, None)
-        }
-        first => first,
-    };
-    let (mut s, revision) = match first? {
-        Some(s) => (s, revision),
-        None => {
-            let (revision, key) = load()?;
-            let s = request(p, MODE_LOAD, &revision, label, Some(&key))?
-                .context("unexpected OpenPGP reply")?;
-            (s, revision)
-        }
-    };
+    let mut s = connect(&p.runtime.join(CONTROL_SOCKET))?.ok_or_else(not_running)?;
+    deadlines(&s, CLIENT_TIMEOUT)?;
+    let mut request = vec![GPG_SIGN];
+    put_string(&mut request, label.as_bytes());
+    put_string(&mut request, signer.to_hex().as_bytes());
+    send(&mut s, &request)?;
+    match response(&mut s)?.as_slice() {
+        [READY] => (),
+        _ => bail!("unexpected OpenPGP reply"),
+    }
     let mut chunk = vec![DATA; CHUNK + 1];
     loop {
         let n = match input.read(&mut chunk[1..]) {
@@ -249,13 +310,110 @@ pub(crate) fn gpg_sign(
         send(&mut s, &chunk[..=n])?;
     }
     send(&mut s, &[END])?;
-    Ok((response(&mut s)?, revision))
+    response(&mut s)
+}
+
+/// Gives a running, unlocked agent `updates` from vault `revision`. `None`
+/// when the agent is not running or locked: it gets all keys at the next
+/// unlock anyway.
+pub(crate) fn gpg_update(
+    p: &Paths,
+    revision: &[u8; 32],
+    updates: &[Update],
+) -> Result<Option<String>> {
+    if updates.is_empty() {
+        return Ok(None);
+    }
+    disable_core_dumps()?;
+    let Some(mut s) = connect(&p.runtime.join(CONTROL_SOCKET))? else {
+        return Ok(None);
+    };
+    let mut request = Zeroizing::new(vec![GPG_UPDATE]);
+    request.extend(revision);
+    request.extend((updates.len() as u32).to_be_bytes());
+    for update in updates {
+        match update {
+            Update::Remove(label) => {
+                request.push(REMOVE);
+                put_string(&mut request, label.as_bytes());
+            }
+            Update::Merge(entry) => {
+                request.push(MERGE);
+                put_string(&mut request, entry.label.as_bytes());
+                put_string(&mut request, &entry.cert);
+                put_string(&mut request, entry.note.as_bytes());
+            }
+        }
+    }
+    ensure!(request.len() <= MAX_CONTROL, "OpenPGP update is too large");
+    deadlines(&s, UNLOCK_TIMEOUT)?;
+    send_frame(&mut s, &request)?;
+    match response(&mut s) {
+        Ok(reply) => Ok(Some(String::from_utf8_lossy(&reply).into_owned())),
+        Err(e) if crate::error::code(&e) == crate::error::Code::Locked => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Applies a GPG_UPDATE request to an unlocked agent.
+pub(super) fn serve_update(server: &Server, mut data: &[u8]) -> Result<String> {
+    let revision = take_revision(&mut data)?;
+    let count = take_u32(&mut data)?;
+    ensure!(count <= MAX_IDENTITIES, "too many OpenPGP updates");
+    // Parse (and check every key) before taking the state lock.
+    let mut updates = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (&kind, rest) = data.split_first().context("truncated OpenPGP update")?;
+        data = rest;
+        let label = take_label(&mut data)?.to_owned();
+        let entry = match kind {
+            REMOVE => None,
+            MERGE => Some(
+                Entry::parse(take_string(&mut data)?, take_str(&mut data)?)
+                    .with_context(|| format!("OpenPGP key {label}"))?,
+            ),
+            _ => bail!("invalid OpenPGP update"),
+        };
+        updates.push((label, entry));
+    }
+    ensure!(data.is_empty(), "trailing data in OpenPGP update");
+    let mut state = server.state.write().unwrap();
+    ensure!(
+        !server.closing.load(Ordering::Acquire) && !server.stopping.load(Ordering::Acquire),
+        "agent is stopping"
+    );
+    let unlocked = state
+        .unlocked
+        .as_mut()
+        .filter(|u| !server.policy.expired(u))
+        .context("keyward agent is locked; run kw agent unlock")?;
+    let keys = &mut unlocked.gpg;
+    for (label, entry) in updates {
+        match entry {
+            None => {
+                keys.entries.remove(&label);
+            }
+            Some(entry) => {
+                let merged = match keys.entries.remove(&label) {
+                    Some(old) => old.merge(entry),
+                    None => entry,
+                };
+                keys.entries.insert(label, merged);
+            }
+        }
+    }
+    ensure!(
+        keys.entries.len() <= MAX_IDENTITIES,
+        "too many OpenPGP keys"
+    );
+    keys.revision = Some(revision);
+    Ok("OpenPGP keys updated".into())
 }
 
 struct Operation<'a> {
     server: &'a Server,
     label: &'a str,
-    revision: [u8; 32],
+    signer: Fingerprint,
     epoch: u64,
 }
 
@@ -271,13 +429,34 @@ impl Operation<'_> {
             .unlocked
             .as_ref()
             .filter(|u| !self.server.policy.expired(u))
-            .context("agent is locked; run kw agent unlock")
+            .context("keyward agent is locked; run kw agent unlock")
     }
-    fn key<'a>(&self, u: &'a Unlocked) -> Option<&'a Cached> {
-        u.gpg
-            .cache
-            .get(self.label)
-            .filter(|k| k.revision == self.revision)
+
+    fn key<'a>(&self, u: &'a Unlocked) -> Result<(&'a Entry, &'a Loaded)> {
+        let entry = u.gpg.entries.get(self.label).with_context(|| {
+            format!(
+                "the agent has no OpenPGP key {}: it is new, public only, or gone; run kw agent \
+                 unlock",
+                self.label
+            )
+        })?;
+        let loaded = entry
+            .signers
+            .iter()
+            .find(|s| s.fingerprint == self.signer)
+            .with_context(|| {
+                format!(
+                    "OpenPGP key {}: signing key {} is not loaded ({})",
+                    self.label,
+                    self.signer,
+                    if entry.note.is_empty() {
+                        "not a current signing key"
+                    } else {
+                        &entry.note
+                    }
+                )
+            })?;
+        Ok((entry, loaded))
     }
 }
 
@@ -285,32 +464,24 @@ struct Guarded<'a> {
     op: &'a Operation<'a>,
     public: Public,
 }
+
 impl Signer for Guarded<'_> {
     fn public(&self) -> &Public {
         &self.public
     }
     fn sign(&mut self, hash: HashAlgorithm, digest: &[u8]) -> pgp::Result<mpi::Signature> {
-        // Serialize the final decision with refresh/delete/pull, but never hold
-        // the agent state lock while waiting on a repository operation, and
-        // don't wait out a long sync. Only ciphertext is hashed here; fnox and
-        // passphrases stay in the client.
-        let server = self.op.server;
-        let _repo = server
-            .paths
-            .lock_repo_within(server.gpg.timeout.min(REPO_WAIT))?;
-        ensure!(
-            vault::revision(&self.op.server.paths)? == self.op.revision,
-            "vault changed while signing; retry"
-        );
+        // The key must still be loaded, in the same unlock generation, and
+        // able to sign under the certificate the agent holds now: a key
+        // change (GPG_UPDATE) or lock takes the state lock exclusively.
         let state = self.op.server.state.read().unwrap();
         let u = self.op.unlocked(&state)?;
-        let cached = self.op.key(u).context("signing key changed; retry")?;
-        let mut pair = cached.pair.lock().unwrap();
+        let (entry, loaded) = self.op.key(u)?;
+        let mut pair = loaded.pair.lock().unwrap();
         ensure!(
             pair.public().fingerprint() == self.public.fingerprint(),
             "signing key changed"
         );
-        gpg::usable_signer(&cached.public, &self.public.fingerprint())?;
+        gpg::usable_signer(&entry.public, &self.public.fingerprint())?;
         let signature = pair.sign(hash, digest)?;
         self.op.unlocked(&state)?;
         *u.activity.lock().unwrap() = Instant::now();
@@ -325,70 +496,33 @@ pub(super) fn serve_sign(socket: &mut UnixStream, server: &Server, data: &[u8]) 
             self.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    // Ok(None): the agent asked for the key and the exchange is over.
-    let result = (|| -> Result<Option<Vec<u8>>> {
+    let result = (|| -> Result<Vec<u8>> {
         let count = server.gpg.active.fetch_add(1, Ordering::Relaxed);
         let _slot = Slot(&server.gpg.active);
         ensure!(
             count < MAX_SIGNERS,
             "too many concurrent OpenPGP signing requests"
         );
-        let (&mode, request) = data.split_first().context("invalid signing request")?;
-        let (revision, label) = request
-            .split_at_checked(32)
-            .context("invalid signing request")?;
-        let label = std::str::from_utf8(label)?;
-        ensure!(vault::valid_label(label), "invalid GPG label");
+        let mut request = data;
+        let label = take_label(&mut request).context("invalid signing request")?;
+        let fingerprint = take_str(&mut request).context("invalid signing request")?;
+        ensure!(request.is_empty(), "invalid signing request");
+        let signer = Fingerprint::from_hex(fingerprint)
+            .ok()
+            .filter(|fp| !matches!(fp, Fingerprint::Unknown { .. }) && fp.to_hex() == fingerprint)
+            .context("invalid signing key fingerprint")?;
         let op = Operation {
             server,
             label,
-            revision: revision.try_into()?,
+            signer,
             epoch: server.state.read().unwrap().epoch,
         };
         deadlines(socket, server.gpg.timeout)?;
-        let (pin, cached) = {
-            let state = server.state.read().unwrap();
-            let u = op.unlocked(&state)?;
-            let pin = u.gpg.pins.get(label).cloned().with_context(|| {
-                format!(
-                    "no OpenPGP signing key was pinned for {label} at unlock: the label is \
-                     unknown, public only, or new (then run kw agent unlock)"
-                )
-            })?;
-            (pin, op.key(u).is_some())
-        };
-        match mode {
-            MODE_SIGN if !cached => {
-                send_frame(socket, &[SUCCESS, NEED])?;
-                return Ok(None);
-            }
-            MODE_SIGN => (),
-            MODE_LOAD => {
-                let key = read_frame(socket, gpg::MAX_CERT)?;
-                let loaded = Cached::parse(&key, op.revision, &pin)
-                    .with_context(|| format!("refused signing key for {label}"))?;
-                drop(key);
-                let mut state = server.state.write().unwrap();
-                op.unlocked(&state)?;
-                let cache = &mut state.unlocked.as_mut().unwrap().gpg.cache;
-                cache.retain(|_, k| k.revision == op.revision);
-                ensure!(
-                    cache.len() < MAX_IDENTITIES || cache.contains_key(label),
-                    "too many loaded GPG keys"
-                );
-                cache.insert(label.to_owned(), loaded);
-            }
-            _ => bail!("invalid signing request"),
-        }
         let public = {
             let state = server.state.read().unwrap();
-            op.key(op.unlocked(&state)?)
-                .context("signing key changed")?
-                .pair
-                .lock()
-                .unwrap()
-                .public()
-                .clone()
+            let (entry, loaded) = op.key(op.unlocked(&state)?)?;
+            gpg::usable_signer(&entry.public, &op.signer)?;
+            loaded.pair.lock().unwrap().public().clone()
         };
         let mut reply = vec![SUCCESS];
         let mut signer = stream::Signer::new(
@@ -408,11 +542,10 @@ pub(super) fn serve_sign(socket: &mut UnixStream, server: &Server, data: &[u8]) 
             }
         }
         signer.finalize()?;
-        Ok(Some(reply))
+        Ok(reply)
     })();
     let reply = match result {
-        Ok(None) => return Ok(()),
-        Ok(Some(reply)) => reply,
+        Ok(reply) => reply,
         Err(e) => {
             let mut msg = vec![FAILURE];
             msg.extend(format!("{e:#}").as_bytes());
@@ -425,7 +558,14 @@ pub(super) fn serve_sign(socket: &mut UnixStream, server: &Server, data: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgp::cert::CertBuilder;
+    use crate::{
+        error::Code,
+        gpg::{AgentEntry, Snapshot},
+    };
+    use pgp::{
+        cert::prelude::*, policy::StandardPolicy, serialize::Serialize as _,
+        types::ReasonForRevocation,
+    };
     use std::io::Cursor;
 
     const LABEL: &str = "release";
@@ -436,7 +576,6 @@ mod tests {
         _temp: tempfile::TempDir,
         paths: Paths,
         server: Arc<Server>,
-        revision: [u8; 32],
         done: Arc<AtomicBool>,
     }
 
@@ -477,9 +616,8 @@ mod tests {
         };
         paths.prepare_runtime()?;
         fs::create_dir(&paths.repo)?;
-        // The agent only hashes the ciphertext; any regular file will do.
+        // The agent only hashes the ciphertext for status; any file will do.
         fs::write(paths.repo.join("vault.toml"), b"fixture ciphertext")?;
-        let revision = vault::revision(&paths)?;
         let done = Arc::new(AtomicBool::new(false));
         let backend = paths.runtime.join("backend.sock");
         serve_each(UnixListener::bind(&backend)?, done.clone(), |mut s| {
@@ -506,17 +644,42 @@ mod tests {
             _temp: temp,
             paths,
             server,
-            revision,
             done,
         })
     }
 
+    /// What a client sends for `cert`: its current signing keys, unlocked.
+    fn entry(label: &str, cert: &Cert) -> Result<AgentEntry> {
+        let pinned = cert.clone().strip_secret_key_material();
+        let unlocked = gpg::unlock_signers(cert.clone(), &pinned, &mut |_| {
+            bail!("fixture key is not protected")
+        })?;
+        Ok(AgentEntry {
+            label: label.into(),
+            cert: unlocked.cert,
+            note: unlocked.note.unwrap_or_default(),
+        })
+    }
+
+    fn section(entries: Vec<AgentEntry>) -> Vec<u8> {
+        let snapshot = Snapshot {
+            revision: [7; 32],
+            entries,
+        };
+        let mut out = Vec::new();
+        put_section(&mut out, &snapshot);
+        assert!(out.len() <= section_size(&snapshot));
+        out
+    }
+
     impl Fixture {
-        fn unlock(&self, pins: &[(&str, &Cert)]) -> Result<()> {
-            let mut gpg = Keys::default();
-            for (label, cert) in pins {
-                gpg.pin(label, &cert.fingerprint().to_hex())?;
-            }
+        fn unlock(&self, keys: &[(&str, &Cert)]) -> Result<()> {
+            let entries = keys
+                .iter()
+                .map(|(label, cert)| entry(label, cert))
+                .collect::<Result<_>>()?;
+            let bytes = section(entries);
+            let gpg = Keys::parse_section(&mut bytes.as_slice())?;
             let mut state = self.server.state.write().unwrap();
             state.epoch += 1;
             state.unlocked = Some(Unlocked {
@@ -533,40 +696,31 @@ mod tests {
             self.server.lock(&mut self.server.state.write().unwrap())
         }
 
-        fn cached(&self) -> Vec<String> {
+        fn loaded(&self) -> Vec<String> {
             let state = self.server.state.read().unwrap();
-            let mut labels: Vec<_> = state
+            let mut loaded: Vec<_> = state
                 .unlocked
-                .as_ref()
-                .map(|u| u.gpg.cache.keys().cloned().collect())
-                .unwrap_or_default();
-            labels.sort();
-            labels
+                .iter()
+                .flat_map(|u| u.gpg.entries.iter())
+                .flat_map(|(label, e)| {
+                    e.signers
+                        .iter()
+                        .map(move |s| format!("{label} {}", s.fingerprint))
+                })
+                .collect();
+            loaded.sort();
+            loaded
         }
 
-        /// Signs through the real client. `key` is uploaded if the agent asks.
-        fn sign(&self, data: &[u8], key: Option<&Cert>) -> Result<Vec<u8>> {
-            let load = || match key {
-                Some(cert) => Ok((self.revision, upload(cert)?)),
-                None => bail!("test expected a cached signer"),
-            };
-            let (sig, revision) = gpg_sign(
-                &self.paths,
-                LABEL,
-                self.revision,
-                &mut Cursor::new(data),
-                load,
-                &mut |_| Ok(false),
-            )?;
-            assert_eq!(revision, self.revision);
-            Ok(sig)
+        fn sign(&self, label: &str, signer: &Fingerprint, data: &[u8]) -> Result<Vec<u8>> {
+            gpg_sign(&self.paths, label, signer, &mut Cursor::new(data))
         }
 
-        fn raw(&self, mode: u8, label: &str) -> Result<UnixStream> {
+        fn raw(&self, label: &str, signer: &str) -> Result<UnixStream> {
             let mut s = connect(&self.paths.runtime.join(CONTROL_SOCKET))?.unwrap();
-            let mut request = vec![GPG_SIGN, mode];
-            request.extend(self.revision);
-            request.extend(label.as_bytes());
+            let mut request = vec![GPG_SIGN];
+            put_string(&mut request, label.as_bytes());
+            put_string(&mut request, signer.as_bytes());
             send_frame(&mut s, &request)?;
             Ok(s)
         }
@@ -574,14 +728,15 @@ mod tests {
 
     fn cert() -> Result<Cert> {
         Ok(CertBuilder::new()
+            .set_creation_time(std::time::SystemTime::now() - Duration::from_secs(3600))
             .add_userid("Fixture <fixture@example.invalid>")
             .add_signing_subkey()
             .generate()?
             .0)
     }
 
-    fn upload(cert: &Cert) -> Result<Zeroizing<Vec<u8>>> {
-        gpg::signer(cert.clone(), cert, || bail!("fixture key is not protected"))
+    fn signing(cert: &Cert) -> Fingerprint {
+        cert.keys().subkeys().next().unwrap().key().fingerprint()
     }
 
     fn verify(cert: &Cert, sig: &[u8], data: &[u8]) -> Result<Fingerprint> {
@@ -599,21 +754,19 @@ mod tests {
     }
 
     #[test]
-    fn need_then_ready_and_streamed_signature_verifies() -> Result<()> {
+    fn keys_from_unlock_sign_a_streamed_input() -> Result<()> {
         let f = fixture(IO_TIMEOUT)?;
         let release = cert()?;
         f.unlock(&[(LABEL, &release)])?;
+        let subkey = signing(&release);
         // Several frames, with a partial final chunk.
         let data: Vec<u8> = (0..CHUNK * 3 + 17).map(|i| i as u8).collect();
-        let sig = f.sign(&data, Some(&release))?;
-        let signer = verify(&release, &sig, &data)?;
-        assert_ne!(signer, release.fingerprint(), "prefers the signing subkey");
+        let sig = f.sign(LABEL, &subkey, &data)?;
+        assert_eq!(verify(&release, &sig, &data)?, subkey);
         assert!(verify(&release, &sig, b"other data").is_err());
-        // Cached now: the client must not be asked for the key again.
-        assert!(verify(&release, &f.sign(b"", None)?, b"").is_ok());
         let status = f.server.status()?;
         assert!(status.contains(&format!(
-            "OpenPGP signer {LABEL}: signing key {signer} (primary {})",
+            "OpenPGP signer {LABEL}: signing key {subkey} (primary {})",
             release.fingerprint()
         )));
         assert!(!status.contains("PRIVATE"));
@@ -625,110 +778,188 @@ mod tests {
         let f = fixture(IO_TIMEOUT)?;
         let release = cert()?;
         f.unlock(&[(LABEL, &release)])?;
-        f.sign(b"load", Some(&release))?;
-        let cases: [(u8, &str, &[u8], &str); 5] = [
-            (MODE_SIGN, LABEL, &[DATA], "invalid OpenPGP stream frame"),
-            (MODE_SIGN, LABEL, &[2, 1], "invalid OpenPGP stream frame"),
-            (MODE_SIGN, LABEL, &[END, 0], "invalid OpenPGP stream frame"),
-            (3, LABEL, &[], "invalid signing request"),
-            (MODE_SIGN, "bad label!", &[], "invalid GPG label"),
+        let subkey = signing(&release).to_hex();
+        let cases: [(&str, &str, &[u8], &str); 4] = [
+            (LABEL, &subkey, &[DATA], "invalid OpenPGP stream frame"),
+            (LABEL, &subkey, &[2, 1], "invalid OpenPGP stream frame"),
+            (LABEL, &subkey, &[END, 0], "invalid OpenPGP stream frame"),
+            ("bad label!", &subkey, &[], "invalid GPG label"),
         ];
-        for (mode, label, frame, error) in cases {
-            let mut s = f.raw(mode, label)?;
-            if mode == MODE_SIGN && label == LABEL {
+        for (label, signer, frame, error) in cases {
+            let mut s = f.raw(label, signer)?;
+            if label == LABEL {
                 assert_eq!(response(&mut s)?, [READY]);
                 send_frame(&mut s, frame)?;
             }
             assert!(failure(&mut s).contains(error), "{error}");
         }
+        let lower = subkey.to_lowercase();
+        assert!(failure(&mut f.raw(LABEL, &lower)?).contains("invalid signing key fingerprint"));
         let mut s = connect(&f.paths.runtime.join(CONTROL_SOCKET))?.unwrap();
-        send_frame(&mut s, &[GPG_SIGN, MODE_SIGN, 0])?;
+        send_frame(&mut s, &[GPG_SIGN, 0])?;
         assert!(failure(&mut s).contains("invalid signing request"));
         Ok(())
     }
 
     #[test]
-    fn a_prompt_longer_than_the_agent_timeout_still_signs() -> Result<()> {
-        let timeout = Duration::from_secs(1);
-        let f = fixture(timeout)?;
-        let release = cert()?;
-        f.unlock(&[(LABEL, &release)])?;
-        // The agent drops a connection that waits longer than its deadline,
-        // which is why the client must not hold one while prompting.
-        let mut held = f.raw(MODE_LOAD, LABEL)?;
-        thread::sleep(timeout * 2);
-        assert!(failure(&mut held).contains("Resource temporarily unavailable"));
-        let mut prompted = false;
-        let (sig, _) = gpg_sign(
-            &f.paths,
-            LABEL,
-            f.revision,
-            &mut Cursor::new(b"slow typist"),
-            || {
-                prompted = true;
-                thread::sleep(timeout * 3);
-                Ok((f.revision, upload(&release)?))
-            },
-            &mut |_| Ok(false),
-        )?;
-        assert!(prompted);
-        verify(&release, &sig, b"slow typist")?;
-        Ok(())
-    }
-
-    #[test]
-    fn keys_not_pinned_at_unlock_are_refused() -> Result<()> {
+    fn only_loaded_signing_keys_of_the_named_key_sign() -> Result<()> {
         let f = fixture(IO_TIMEOUT)?;
         let (release, other) = (cert()?, cert()?);
         f.unlock(&[(LABEL, &release)])?;
-        // A different key offered under the pinned label: never cached.
-        let err = f.sign(b"x", Some(&other)).unwrap_err().to_string();
-        assert!(err.contains("refused signing key for release"), "{err}");
+        // Another key's signing key under the label: refused.
+        let err = f.sign(LABEL, &signing(&other), b"x").unwrap_err();
+        assert!(format!("{err:#}").contains("is not loaded"), "{err:#}");
+        // The certify-only primary key is never loaded.
+        let err = f.sign(LABEL, &release.fingerprint(), b"x").unwrap_err();
+        assert!(format!("{err:#}").contains("is not loaded"), "{err:#}");
+        // A label the agent does not have.
+        let err = f.sign("other", &signing(&other), b"x").unwrap_err();
         assert!(
-            err.contains(&format!("not {}", release.fingerprint())),
-            "{err}"
+            format!("{err:#}").contains("no OpenPGP key other"),
+            "{err:#}"
         );
-        assert!(f.cached().is_empty());
-        // Even when the client skips asking first.
-        let mut s = f.raw(MODE_LOAD, LABEL)?;
-        send_frame(&mut s, &upload(&other)?)?;
-        assert!(failure(&mut s).contains("pinned for this label"));
-        assert!(f.cached().is_empty());
-        // A label the vault did not pin is refused before any key is requested.
-        let err = gpg_sign(
-            &f.paths,
-            "other",
-            f.revision,
-            &mut Cursor::new(b"x"),
-            || panic!("must fail before loading a key"),
-            &mut |_| Ok(false),
-        )
-        .unwrap_err()
-        .to_string();
+        // Neither protected nor non-signing secrets are accepted at unlock.
+        let (protected, _) = CertBuilder::new()
+            .add_userid("P")
+            .add_signing_subkey()
+            .set_password(Some("pw".into()))
+            .generate()?;
+        let mut tsk = Vec::new();
+        protected.as_tsk().serialize(&mut tsk)?;
+        let bad = section(vec![AgentEntry {
+            label: "p".into(),
+            cert: Zeroizing::new(tsk),
+            note: String::new(),
+        }]);
+        let err = Keys::parse_section(&mut bad.as_slice()).err().unwrap();
+        assert!(format!("{err:#}").contains("only unlocked"), "{err:#}");
+        let mut whole = Vec::new();
+        release.as_tsk().serialize(&mut whole)?;
+        let bad = section(vec![AgentEntry {
+            label: "w".into(),
+            cert: Zeroizing::new(whole),
+            note: String::new(),
+        }]);
+        let err = Keys::parse_section(&mut bad.as_slice()).err().unwrap();
         assert!(
-            err.contains("no OpenPGP signing key was pinned for other"),
-            "{err}"
+            format!("{err:#}").contains("refused OpenPGP signing key"),
+            "{err:#}"
         );
         Ok(())
     }
 
     #[test]
-    fn lock_drops_cached_signers() -> Result<()> {
+    fn unlock_sections_are_strict() -> Result<()> {
+        let release = cert()?;
+        let good = section(vec![entry(LABEL, &release)?]);
+        assert!(Keys::parse_section(&mut good.as_slice()).is_ok());
+        let twice = section(vec![entry(LABEL, &release)?, entry(LABEL, &release)?]);
+        assert!(Keys::parse_section(&mut twice.as_slice()).is_err());
+        let bad_label = section(vec![entry("bad label", &release)?]);
+        assert!(Keys::parse_section(&mut bad_label.as_slice()).is_err());
+        let mut marker = good.clone();
+        marker[0] ^= 1;
+        assert!(Keys::parse_section(&mut marker.as_slice()).is_err());
+        assert!(Keys::parse_section(&mut &good[..good.len() - 1]).is_err());
+        Ok(())
+    }
+
+    fn public(cert: &Cert) -> Result<Zeroizing<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        cert.clone()
+            .strip_secret_key_material()
+            .serialize(&mut bytes)?;
+        Ok(Zeroizing::new(bytes))
+    }
+
+    fn merge(label: &str, cert: Zeroizing<Vec<u8>>) -> Update {
+        Update::Merge(AgentEntry {
+            label: label.into(),
+            cert,
+            note: String::new(),
+        })
+    }
+
+    #[test]
+    fn updates_add_remove_and_drop_keys_that_can_no_longer_sign() -> Result<()> {
         let f = fixture(IO_TIMEOUT)?;
         let release = cert()?;
         f.unlock(&[(LABEL, &release)])?;
-        f.sign(b"x", Some(&release))?;
-        assert_eq!(f.cached(), [LABEL]);
+        let first = signing(&release);
+        let policy = StandardPolicy::new();
+        let grown = KeyBuilder::new(pgp::types::KeyFlags::signing())
+            .subkey(release.with_policy(&policy, None)?)?
+            .attach_cert()?;
+        let second = grown
+            .keys()
+            .subkeys()
+            .map(|k| k.key().fingerprint())
+            .find(|fp| *fp != first)
+            .unwrap();
+        // A public update (a ★ move, a fnox key) keeps the loaded key.
+        assert!(gpg_update(&f.paths, &[1; 32], &[merge(LABEL, public(&grown)?)])?.is_some());
+        assert_eq!(f.loaded(), [format!("{LABEL} {first}")]);
+        // An update with secrets adds them.
+        gpg_update(&f.paths, &[1; 32], &[Update::Merge(entry(LABEL, &grown)?)])?;
+        let mut both = vec![format!("{LABEL} {first}"), format!("{LABEL} {second}")];
+        both.sort();
+        assert_eq!(f.loaded(), both);
+        verify(&grown, &f.sign(LABEL, &second, b"x")?, b"x")?;
+        // Revoking the first subkey drops it from the agent.
+        let mut signer = grown
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()?
+            .into_keypair()?;
+        let first_key = grown
+            .keys()
+            .subkeys()
+            .find(|k| k.key().fingerprint() == first)
+            .unwrap()
+            .key()
+            .clone();
+        let revocation = SubkeyRevocationBuilder::new()
+            .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"")?
+            .build(&mut signer, &grown, &first_key, None)?;
+        let revoked = grown.clone().insert_packets(revocation)?.0;
+        gpg_update(&f.paths, &[2; 32], &[merge(LABEL, public(&revoked)?)])?;
+        assert_eq!(f.loaded(), [format!("{LABEL} {second}")]);
+        assert!(f.sign(LABEL, &first, b"x").is_err());
+        // A different key under the label replaces it.
+        let other = cert()?;
+        gpg_update(&f.paths, &[3; 32], &[merge(LABEL, public(&other)?)])?;
+        assert!(f.loaded().is_empty());
+        // Removal, and an update on a locked agent changes nothing.
+        gpg_update(
+            &f.paths,
+            &[3; 32],
+            &[Update::Merge(entry(LABEL, &release)?)],
+        )?;
+        assert_eq!(f.loaded(), [format!("{LABEL} {first}")]);
+        gpg_update(&f.paths, &[3; 32], &[Update::Remove(LABEL.into())])?;
+        assert!(f.loaded().is_empty());
+        f.lock()?;
+        let update = Update::Merge(entry(LABEL, &release)?);
+        assert!(gpg_update(&f.paths, &[4; 32], &[update])?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn lock_drops_loaded_signers() -> Result<()> {
+        let f = fixture(IO_TIMEOUT)?;
+        let release = cert()?;
+        f.unlock(&[(LABEL, &release)])?;
+        let subkey = signing(&release);
+        f.sign(LABEL, &subkey, b"x")?;
         f.lock()?;
         assert!(f.server.state.read().unwrap().unlocked.is_none());
         assert!(!f.server.status()?.contains("OpenPGP signer"));
-        let err = f.sign(b"x", Some(&release)).unwrap_err().to_string();
-        assert!(err.contains("agent is locked"), "{err}");
-        // A new generation starts empty and must load the key again.
+        let err = f.sign(LABEL, &subkey, b"x").unwrap_err();
+        assert!(err.to_string().contains("keyward agent is locked"), "{err}");
+        assert_eq!(crate::error::code(&err), Code::Locked);
         f.unlock(&[(LABEL, &release)])?;
-        assert!(f.cached().is_empty());
-        assert!(f.sign(b"x", None).is_err());
-        f.sign(b"x", Some(&release))?;
+        f.sign(LABEL, &subkey, b"x")?;
         Ok(())
     }
 
@@ -757,20 +988,11 @@ mod tests {
         let f = fixture(IO_TIMEOUT)?;
         let release = cert()?;
         f.unlock(&[(LABEL, &release)])?;
-        f.sign(b"x", Some(&release))?;
         let mut input = LockAfterFirstChunk {
             fixture: &f,
             sent: 0,
         };
-        let err = gpg_sign(
-            &f.paths,
-            LABEL,
-            f.revision,
-            &mut input,
-            || bail!("signer is cached"),
-            &mut |_| panic!("input was already read; never retry"),
-        )
-        .unwrap_err();
+        let err = gpg_sign(&f.paths, LABEL, &signing(&release), &mut input).unwrap_err();
         assert_eq!(
             format!("{err:#}"),
             "agent locked or restarted during signing"
@@ -784,14 +1006,14 @@ mod tests {
         let f = fixture(Duration::from_secs(30))?;
         let release = cert()?;
         f.unlock(&[(LABEL, &release)])?;
-        f.sign(b"x", Some(&release))?;
+        let subkey = signing(&release).to_hex();
         let mut open = Vec::new();
         for _ in 0..MAX_SIGNERS {
-            let mut s = f.raw(MODE_SIGN, LABEL)?;
+            let mut s = f.raw(LABEL, &subkey)?;
             assert_eq!(response(&mut s)?, [READY]);
             open.push(s);
         }
-        let mut refused = f.raw(MODE_SIGN, LABEL)?;
+        let mut refused = f.raw(LABEL, &subkey)?;
         assert!(failure(&mut refused).contains("too many concurrent"));
         // Finishing one stream frees its slot.
         let mut s = open.pop().unwrap();
@@ -802,7 +1024,7 @@ mod tests {
         drop(s);
         let start = Instant::now();
         loop {
-            let mut s = f.raw(MODE_SIGN, LABEL)?;
+            let mut s = f.raw(LABEL, &subkey)?;
             match response(&mut s) {
                 Ok(reply) => {
                     assert_eq!(reply, [READY]);
@@ -819,35 +1041,32 @@ mod tests {
     }
 
     #[test]
-    fn a_long_vault_operation_fails_the_signature_instead_of_hanging() -> Result<()> {
-        let f = fixture(Duration::from_secs(1))?;
+    fn status_marks_keys_that_are_not_loaded_and_a_changed_vault() -> Result<()> {
+        let f = fixture(IO_TIMEOUT)?;
         let release = cert()?;
-        f.unlock(&[(LABEL, &release)])?;
-        f.sign(b"x", Some(&release))?;
-        let sync = f.paths.lock_repo()?;
-        let err = f.sign(b"x", None).unwrap_err().to_string();
-        assert!(err.contains("the vault is busy"), "{err}");
-        drop(sync);
-        f.sign(b"x", None)?;
-        Ok(())
-    }
-
-    #[test]
-    fn unlock_pins_are_validated() {
-        let mut keys = Keys::default();
-        let fp = "0123456789ABCDEF0123456789ABCDEF01234567";
-        assert!(keys.pin("ok", fp).is_ok());
-        assert!(keys.pin("ok", fp).is_err(), "duplicate label");
-        assert!(keys.pin("bad label", fp).is_err());
-        assert!(keys.pin("lower", &fp.to_lowercase()).is_err());
-        assert!(keys.pin("short", "0123").is_err());
+        let pinned = release.clone().strip_secret_key_material();
+        let mut public = Vec::new();
+        pinned.serialize(&mut public)?;
+        let bytes = section(vec![
+            entry(LABEL, &release)?,
+            AgentEntry {
+                label: "guarded".into(),
+                cert: Zeroizing::new(public),
+                note: "it has a passphrase; run kw agent unlock in a terminal".into(),
+            },
+        ]);
+        let keys = Keys::parse_section(&mut bytes.as_slice())?;
+        let text = keys.describe(Some([7; 32]));
+        assert!(text.contains(&format!(
+            "OpenPGP key guarded not loaded (primary {}): it has a passphrase",
+            release.fingerprint()
+        )));
+        assert!(!text.contains("vault changed"));
         assert!(
-            keys.pin(
-                "spaced",
-                "0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567"
-            )
-            .is_err()
+            keys.describe(Some([8; 32]))
+                .contains("; vault changed since unlock")
         );
-        assert_eq!(keys.pins.len(), 1);
+        drop(f);
+        Ok(())
     }
 }

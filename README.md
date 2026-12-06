@@ -114,7 +114,8 @@ every argument and flag.
 | --- | --- |
 | `host` | `list`, `show`, `link`, `unlink`, `import`, `export` |
 | `key` | `list`, `show`, `pub`, `import`, `rm` |
-| `gpg` | `list`, `show`, `import`, `rm`, `pub`, `sign`, `verify` |
+| `gpg` | `list`, `show`, `new`, `import`, `rm`, `pub`, `use`, `revoke`, `subkey list\|new\|use\|revoke`, `sign`, `verify` |
+| `git` | `setup`, `status`, `reset` |
 | `vault` | `init`, `clone`, `status`, `push`, `pull`, `export`, `import` |
 | `agent` | `start`, `stop`, `status`, `unlock`, `lock` (also `kw-agent VERB`) |
 | `settings` | `show` (the default), `set`, `include` |
@@ -126,6 +127,9 @@ New read-only views: `host show HOST` (its Host blocks and linked keys),
 `key show KEY`, `key pub KEY` (only the public key line, for
 `authorized_keys`) and `gpg show LABEL`.
 
+Called with GnuPG's options or ssh-keygen's `-Y`, `kw` is git's signing
+program instead; see [Git signing](#git-signing).
+
 ## Prompts, scripts and JSON
 
 keyward asks for a missing argument, and asks before it replaces or deletes
@@ -136,8 +140,9 @@ turn prompts off even then. Without prompts:
 * a missing required argument fails with exit code 2 and names it;
 * replacing or deleting data needs `--yes`: `host import` over a different
   configuration, `vault import` over an existing vault,
-  `key import --replace`, `key rm` and `gpg rm`. Without it the command fails
-  with exit code 2 and changes nothing;
+  `key import --replace`, `key rm`, `gpg rm`, `gpg revoke`,
+  `gpg subkey revoke`, `git setup` and `git reset`. Without it the command
+  fails with exit code 2 and changes nothing;
 * a key passphrase is the first line of piped stdin (`--passphrase-stdin`)
   or of a descriptor (`--passphrase-fd 3 3<passphrase-file`). A passphrase-protected
   age identity is fnox's prompt: it appears whenever stdin and stderr are a
@@ -169,16 +174,23 @@ and the editor refuse `--json` with exit code 2.
   Never a secret or a fnox secret name.
 * **GPG key**: `label`; `fingerprint` (primary, hex); `storage` (`vault`,
   `fnox` or `public`); `user_ids`; `signing_capable`; `problem` (why the
-  certificate is unusable, or null); `expires` (RFC 3339 UTC, or null).
-  `gpg show` adds `subkeys`, each with `fingerprint`, `valid`, `signing`,
-  `revoked`, `created` and `expires`.
+  certificate is unusable, or null); `expires` (RFC 3339 UTC, or null);
+  `signing_key` (the subkey that signs when none is named: the ★ subkey,
+  else the newest current signing subkey; null if none); `default` (this
+  machine's default key, `gpg use`); `revocation_certificate` (the vault
+  keeps one for `gpg revoke`). `gpg show` adds `subkeys`, each with
+  `fingerprint`, `valid`, `signing`, `revoked`, `created`, `expires` and
+  `star`.
 * **Entry**: `entry` (the number `host export --entry` takes); `kind`
   (`global`, `host` or `match`); `label`; `patterns` (the Host arguments as
   written); `shared` (applies to more than one host); `keys` (labels of keys
   linked to one of the patterns). `host show` adds `text`, the entry's source.
 * **Agent status**: `running`; `locked`; `identities` (null when locked);
   `auto_lock` (the running policy, e.g. `900s idle`); `socket`; `signers`
-  (loaded OpenPGP keys: `label`, `signing_key`, `primary`, `stale`).
+  (loaded OpenPGP signing keys: `label`, `signing_key`, `primary`, `stale`,
+  true when the vault changed since the agent got its keys); `not_loaded`
+  (OpenPGP keys without a loaded signing key: `label`, `primary`,
+  `reason`).
 
 | Command | JSON |
 | --- | --- |
@@ -191,10 +203,17 @@ and the editor refuse `--json` with exit code 2.
 | `key show`, `key import` | Key |
 | `key rm` | `{"removed": Key}` |
 | `gpg list` | `{"keys": [GPG key]}` |
-| `gpg show`, `gpg import` | GPG key |
+| `gpg show`, `gpg import`, `gpg new` | GPG key (`gpg new` with `subkeys`) |
 | `gpg rm` | `{"removed": GPG key}` |
-| `gpg sign` (to a file) | `{"file", "signer", "armor"}` |
+| `gpg use` | `{"default", "fingerprint"}` (both null after `--clear`) |
+| `gpg revoke` | `{"revoked": GPG key, "certificate"}` (the armored public certificate) |
+| `gpg subkey list` | `{"label", "fingerprint", "subkeys"}` |
+| `gpg subkey new`, `use`, `revoke` | GPG key, with `subkeys` |
+| `gpg sign` (to a file) | `{"file", "signer", "armor", "label", "primary"}` |
 | `gpg verify` | `{"signer", "primary"}` |
+| `git setup` | see [Git signing](#git-signing) |
+| `git status` | `{"agent", "global", "repository", "github"}` |
+| `git reset` | `{"scope", "removed", "restored", "kept"}` |
 | `vault init` | `{"repository", "recipient", "remote"}` (`remote` only if given) |
 | `vault clone` | `{"repository", "remote", "age_key_file"}` |
 | `vault status` | `{"repository", "branch", "commit", "upstream", "ahead", "behind", "clean", "changes": [{"path", "status"}]}` |
@@ -237,7 +256,8 @@ commands, binary streams, signals, exit status and pseudo-terminal handling.
 
 ## Local settings
 
-`kw settings` prints the current machine's identity path and lock policy.
+`kw settings` prints the current machine's identity path and lock policy
+(and the default OpenPGP key, once `kw gpg use` chose one).
 Settings are kept in `$XDG_CONFIG_HOME/keyward/settings.toml` (normally
 `~/.config/keyward/settings.toml`), outside the encrypted vault and its Git history.
 Set them before or after cloning. `age-key-file` stores only the path; supply
@@ -282,7 +302,11 @@ the persistent Include then matches no file. A locked vault doesn't turn
 its aliases into a denylist: normal user config and DNS still apply.
 Choose an in-memory or login-scoped runtime directory if you don't want
 runtime config included in backups. Deliberate plaintext exports are separate
-and are **not** revoked by agent lock.
+and are **not** revoked by agent lock. Two derived public files stay after a
+lock, in `$XDG_CONFIG_HOME/keyward`: `openpgp-certs.json` (the vault's
+OpenPGP labels and public certificates, written at unlock and by key
+changes, for signing and verification without the vault) and
+`allowed_signers` (written by `kw git setup` for SSH signing).
 
 Associations tell OpenSSH which public key to offer, using `IdentityAgent`,
 `IdentityFile` and `IdentitiesOnly yes`. They are **not destination restrictions**:
@@ -411,33 +435,120 @@ of its contents. The public recipient, ciphertext size, Git author and history
 are not secret; host names, labels, public fingerprints, references and keys
 are inside the encrypted payload. The portable vault itself always uses age.
 
-## OpenPGP: import, sign and verify
+## OpenPGP keys and signatures
 
-`kw gpg` produces standard detached signatures. It does not require a GnuPG
-keyring or `gpg-agent`; the `gpg` commands below show how to interchange keys
-with an existing GnuPG installation.
+`kw gpg` makes and keeps OpenPGP keys and produces standard detached
+signatures. It does not require a GnuPG keyring or `gpg-agent`. Secret keys
+never leave the vault and the agent: there is no export of secret key
+material. Programs such as git sign by calling `kw` (see
+[Git signing](#git-signing)).
 
 ```sh
-# Select the full fingerprint from gpg --list-secret-keys --with-subkey-fingerprint.
-# In Bash or zsh, pass a signing-subkey export directly; stdin stays available
-# for a passphrase-protected age identity, and no secret export file is needed.
-kw gpg import release <(gpg --armor --export-secret-subkeys "$FINGERPRINT")
-kw gpg list
-kw gpg show release
+kw gpg new work --name "Ada Lovelace" --email ada@example.org   # or just kw gpg new, in a terminal
 kw agent start
 kw agent unlock
-kw gpg sign --key release --armor artifact.tar       # creates artifact.tar.asc
-kw gpg verify --signer release artifact.tar.asc      # FILE defaults to artifact.tar
-kw gpg pub release > release-public.asc
+kw gpg sign --key work --armor artifact.tar        # creates artifact.tar.asc
+kw gpg verify --signer work artifact.tar.asc       # FILE defaults to artifact.tar
+kw gpg pub work > work-public.asc                  # for GitHub, keyservers, other machines
 ```
 
 On another machine, verify with an independently authenticated public
 certificate; no vault, age identity, fnox or running agent is needed:
 
 ```sh
-kw gpg verify --cert release-public.asc artifact.tar.asc artifact.tar
+kw gpg verify --cert work-public.asc artifact.tar.asc artifact.tar
 # Or, with that public certificate already imported in GnuPG:
 gpg --verify artifact.tar.asc artifact.tar
+```
+
+### New keys, subkeys and ★
+
+`kw gpg new` creates a certify-only primary key and one signing subkey,
+Ed25519 by default (`--algo rsa4096` for RSA), valid for 2 years by default
+(`--expire 1y`, `2y`, `5y` or `never`). In a terminal it asks for the name
+and email (defaults from `git config user.name` and `user.email`), the label,
+the expiry and whether to add an extra passphrase, then offers the next
+steps: set up git signing (`kw git setup`), add the public key to GitHub
+(`gh gpg-key add`), or done. Without a terminal, give `LABEL`, `--name` and
+`--email`.
+
+The signing subkey is marked ★: it signs for the key. The primary key only
+certifies (new subkeys, revocations) and never signs. A revocation
+certificate is stored in the vault. Without an extra passphrase (the
+default) the vault's age encryption and the agent protect the key; with one
+(`--passphrase`, from `--passphrase-stdin` or `--passphrase-fd` without a
+terminal) `kw agent unlock` asks for it.
+
+```sh
+kw gpg subkey list work            # ★ marks the subkey that signs
+kw gpg subkey new work             # a new signing subkey, now ★ (--no-use keeps ★)
+kw gpg subkey use work SUBKEY      # move ★ (fingerprint or long key ID)
+kw gpg subkey revoke work SUBKEY   # retire a subkey; its earlier signatures stay valid
+kw gpg use work                    # this machine's default key, for programs that name none
+kw gpg revoke work > revoked.asc   # revoke the whole key; publish the printed certificate
+```
+
+Subkeys can only be added or revoked for a key whose primary secret key is
+in the vault (made by `kw gpg new`, or imported in full). `gpg revoke` uses
+the stored revocation certificate (or makes one from the vault's primary
+key); it cannot be undone. The default key (`gpg use`) is kept in this
+machine's `settings.toml` as `default-gpg-key`.
+
+### Which key signs
+
+When a program asks `kw` to sign (`-u` for gpg, `--key` for `kw gpg sign`):
+
+1. The key it names: a kw label, a primary or subkey fingerprint, a long key
+   ID, or an email address or user ID (`Name <email>`, as git passes it when
+   `user.signingkey` is not set). A fingerprint or key ID ending in `!`
+   means exactly that subkey.
+2. If it names none: this machine's default (`kw gpg use`), else the only
+   signing key there is.
+3. Inside the chosen key: the ★ subkey, else the newest valid signing
+   subkey. The certify-only primary key of a key made by `kw gpg new` never
+   signs.
+4. More than one match: kw refuses (exit code 2) and lists the candidates;
+   it never guesses.
+
+### How signing works
+
+* **Unlock loads the keys.** `kw agent unlock` loads the current signing
+  subkeys of every vault key into the agent. A key with a passphrase asks for
+  it when unlocking in a terminal (Enter skips it); without a terminal it is
+  skipped with a notice, and `kw gpg sign` in a terminal (or with
+  `--passphrase-fd`) can load it later. A fnox secret that cannot be resolved
+  is skipped too: GPG problems never block SSH. `kw agent status` lists the
+  loaded signing keys and, under `not_loaded`, why others are missing.
+* **No prompts, no vault.** Signing needs only the unlocked agent: it never
+  decrypts the vault and never prompts, so git can sign. A locked agent fails
+  with `keyward agent is locked; run kw agent unlock` (exit code 3).
+* **Certificates cached at unlock.** Unlock also writes the public
+  certificates of all vault keys to
+  `$XDG_CONFIG_HOME/keyward/openpgp-certs.json` (labels and public keys only,
+  readable only by you). `kw` chooses the signing key from it, checks every
+  signature the agent returns against it before writing anything, and
+  verifies signatures with it (for `git log --show-signature`, also while the
+  agent is locked).
+* **Changes.** `gpg new`, `import`, `rm`, `revoke` and `subkey new|use|revoke`
+  update the cache and an unlocked agent at once, without asking again. A
+  vault changed elsewhere (`kw vault pull`, `kw vault import`) reaches the
+  agent and the cache at the next `kw agent unlock`.
+* **Output:** to check the signature, a regular file is read twice; stdin or
+  pipe input is buffered in memory, beyond 8 MiB in an unnamed temporary
+  file. For binary output omit `--armor`; use `-o PATH` to choose a new
+  destination. Input `-` reads stdin and defaults to signature output on
+  stdout. A signature file is created atomically with your umask's
+  permissions (usually 0644); an existing file is never overwritten. All
+  agent lock policies apply, including to an in-progress file stream, and an
+  interrupted signature reports the agent's reason.
+
+### Importing keys
+
+```sh
+# Select the full fingerprint from gpg --list-secret-keys --with-subkey-fingerprint.
+# In Bash or zsh, pass a signing-subkey export directly; stdin stays available
+# for a passphrase-protected age identity, and no secret export file is needed.
+kw gpg import release <(gpg --armor --export-secret-subkeys "$FINGERPRINT")
 ```
 
 * **Storage:** `gpg import LABEL FILE` accepts one binary or armored secret
@@ -447,43 +558,99 @@ gpg --verify artifact.tar.asc artifact.tar
   signing subkey or explicitly choose to import the full secret key. To keep
   signing material outside Git, store an armored transferable secret key in a
   fnox provider and use `kw gpg import release --fnox-secret RELEASE_GPG_KEY`.
-  Restore provider access separately on each machine.
-* **Signing:** `agent unlock` records the primary fingerprint the vault pins
-  for each signing label, without resolving the key: SSH unlock doesn't
-  require the GPG provider or GPG passphrase. On first use the CLI loads only
-  the selected signing key into the agent; a protected key prompts in the
-  management client's terminal (three attempts), or comes from
-  `--passphrase-fd N` (one attempt). No prompt holds a connection
-  to the agent open, so take as long as you need. The agent refuses a key whose
-  primary fingerprint differs from the one pinned at unlock: after adding or
-  replacing a GPG key, run `kw agent unlock` again. Subsequent signatures
-  reuse the loaded key until lock, agent restart, or a vault change;
-  `kw agent status` lists the loaded signers by fingerprint. All agent lock
-  policies apply, including to an in-progress file stream, and an interrupted
-  signature reports the agent's reason. A signature fails, rather than
-  waiting, if a vault edit or sync holds the repository for over 10 seconds.
-* **Output:** before writing anything, the CLI opens the vault and checks the
-  agent's signature against the certificate the vault pins for the label (a
-  passphrase-protected age identity therefore prompts for each signature). To
-  check it, a regular file is read twice; stdin or pipe input is buffered in
-  memory, beyond 8 MiB in an unnamed temporary file. For binary output omit
-  `--armor`; use `-o PATH` to choose a new destination. Input `-` reads stdin
-  and defaults to signature output on stdout. A signature file is created
-  atomically with your umask's permissions (usually 0644); an existing file is
-  never overwritten. `kw gpg list` shows each primary key's expiry in UTC.
-* **Verification and updates:** verification requires exactly one valid
+  Restore provider access separately on each machine. A public certificate
+  (someone else's key) is used for verification only.
+* **Verification and updates:** `kw gpg verify` requires exactly one valid
   signature from the specified certificate or its authorized signing subkey.
   Both must still be valid under current policy. Success reports both
   fingerprints; failure returns nonzero. There is no keyserver lookup.
   `kw gpg import LABEL updated-public.asc --refresh` merges current subkeys
   and revocations without changing the pinned primary fingerprint.
   `kw gpg rm LABEL` removes the record, not an external item or older
-  encrypted Git history.
+  encrypted Git history. `kw gpg list` shows each primary key's expiry in UTC.
 * **Compatibility:** SSH-only vaults remain compatible. The first OpenPGP
   record uses schema v3; upgrade other clients before syncing that history.
-  `kw vault push`, `clone`, `pull`, `export` and `import` carry GPG
-  records alongside SSH identities. After upgrading, restart a running agent
-  (`kw agent stop`, then `start`) before unlocking a vault with GPG keys.
+  A record with a ★ subkey or a stored revocation certificate (keys made or
+  changed by this version) cannot be read by older clients. `kw vault push`,
+  `clone`, `pull`, `export` and `import` carry GPG records alongside SSH
+  identities. After upgrading, restart a running agent (`kw agent stop`, then
+  `start`).
+
+## Git signing
+
+Git signs commits and tags by running a signing program. `kw` is that
+program: git runs it as `gpg.program` for OpenPGP keys and as
+`gpg.ssh.program` for SSH keys, and the keys stay in the vault and the agent.
+
+```sh
+kw git setup                 # in a terminal: asks, shows every change, asks before applying
+kw git setup --global --sign gpg:work --sign-tags --yes      # without a terminal
+kw git setup --repo --sign ssh:laptop --auth laptop --upload --yes
+kw git status                # how git signs here and globally, and whether it works
+kw git reset --global --yes  # remove what setup set, restoring earlier values
+```
+
+In a terminal, `kw git setup` asks: Apply to (all repositories, or this
+repository only); Sign commits with (a GPG key, an SSH key, or don't sign);
+Sign tags too; Push/pull GitHub with (an SSH key linked to the host
+`github.com`, a new Ed25519 key, or leave as is). It then shows exactly what
+it will set, checks that `git user.email` is a user ID of the GPG key
+(GitHub shows Verified only then), offers to add the public keys to GitHub
+with `gh` (`gpg-key add`, `ssh-key add --type signing` or
+`--type authentication`), and asks `Apply? [Y/n]`. Afterwards it makes a
+test signature the way git does and, for a GitHub key, runs
+`ssh -T git@github.com`. Without a terminal, pass `--global` or `--repo`,
+`--sign gpg:LABEL|ssh:KEY|none` and `--yes`; `--sign-tags`, `--auth KEY`
+and `--upload` are optional. With the agent locked, the settings apply and
+the test signature is skipped.
+
+| Setting | OpenPGP | SSH |
+| --- | --- | --- |
+| `gpg.format` | `openpgp` | `ssh` |
+| program | `gpg.program` = `kw` as found on `PATH` (absolute) | `gpg.ssh.program` = the same |
+| `user.signingkey` | the primary fingerprint: moving ★ needs no git change | `key::` and the public key |
+| `gpg.ssh.allowedSignersFile` | | `$XDG_CONFIG_HOME/keyward/allowed_signers` |
+| `commit.gpgsign`, `tag.gpgsign` | `true` (tags if chosen) | `true` (tags if chosen) |
+
+`--sign none` sets `commit.gpgsign` and `tag.gpgsign` to `false`. `--auth`
+links the SSH key to `github.com` in the vault and unlinks other keys from
+it; `kw agent unlock` loads the change. Setup records what it set in the
+same git config file under `[keyward]`, so `kw git reset` removes exactly
+that, puts back the values it replaced, and leaves settings you changed
+since. Vault links stay (`kw host unlink`).
+
+* **As gpg:** `kw --status-fd=2 -bsau KEY` signs stdin to an armored detached
+  signature on stdout with GnuPG's `SIG_CREATED` status line;
+  `kw --status-fd=1 --keyid-format=long --verify SIG -` verifies with
+  `GOODSIG`, `VALIDSIG` and `TRUST_ULTIMATE` (your keys) or `TRUST_FULLY`
+  (public certificates in the vault), or `BADSIG`, `EXPKEYSIG`, `REVKEYSIG`,
+  `ERRSIG` and `NO_PUBKEY`. `-u`/`--local-user`, `-b`/`--detach-sign`,
+  `-s`, `-a`/`--armor` and `-o` are understood; encryption and other gpg
+  operations are refused (exit code 2). Verification uses the certificates
+  cached at unlock, so `git log --show-signature` works while the agent is
+  locked. Errors are printed as `kw: …` with keyward's exit codes.
+* **As ssh-keygen:** `kw -Y sign` checks that the agent is unlocked and holds
+  the key, then runs ssh-keygen with `SSH_AUTH_SOCK` set to the keyward
+  agent; `-Y verify`, `find-principals` and `check-novalidate` run
+  ssh-keygen unchanged. Setup adds `EMAIL namespaces="git" KEY` to the
+  allowed-signers file for your `git user.email`; reset removes it.
+* **Status:** `kw git status` shows, globally and for the current repository,
+  the method and key, whether git runs `kw`, whether the agent holds the key,
+  whether `git user.email` matches, and, when `gh` is installed and logged
+  in, whether GitHub has the public keys; and the SSH key linked to
+  `github.com`. With `--json`: `{"agent": {"running", "locked"}, "global":
+  Signing, "repository": {"path", "signing": Signing} or null, "github":
+  {"key", "fingerprint", "loaded", "on_github"} or null}`, where Signing is
+  `{"method" (gpg, ssh, x509 or none), "commits", "tags", "signing_key",
+  "key", "fingerprint", "program", "keyward", "managed", "loaded", "email",
+  "email_matches", "on_github"}` (`loaded` is null while the agent is locked,
+  `on_github` without gh).
+* **Setup's JSON:** `{"scope" (global or repository), "repository", "set"
+  (each setting and value), "reset" (settings an earlier setup made that this
+  one no longer needs), "sign" (gpg, ssh or none), "key", "fingerprint",
+  "github_key", "allowed_signers", "email_matches", "uploaded" (gpg,
+  ssh_signing, ssh_authentication), "test_signature" and "github_check"
+  ({"ok", "message"} or null)}`.
 
 ## Synchronization and recovery
 
@@ -643,6 +810,12 @@ python3 tests/openpgp.py     # requires gpg and gpgconf; uses throwaway keyrings
 ```
 
 `tests/migrate.rs` runs `kw migrate` on an sshp layout in a throwaway home.
+`tests/gpg_git.rs` drives `kw gpg new`, subkeys, key choice, `kw git setup`,
+`status` and `reset` in a pseudo-terminal and with flags, and signs and
+verifies real git commits and tags with OpenPGP and SSH keys, in a throwaway
+home with stub `gh` and `ssh` (it needs a real fnox binary: set
+`KEYWARD_TEST_FNOX` for a shim). With `KEYWARD_TEST_TRANSCRIPTS=DIR` it saves
+each terminal session there.
 
 The acceptance runner uses throwaway keys, repositories, client homes and a
 loopback-only `sshd` on a high port. It uses `-F` with the temporary users'

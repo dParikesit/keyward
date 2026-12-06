@@ -1,11 +1,9 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     env,
-    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
+    fs::{self, DirBuilder, File, OpenOptions},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -85,27 +83,6 @@ impl Paths {
     /// releases flock; never unlink a live lock (that would split the lock domain).
     pub fn lock_repo(&self) -> Result<File> {
         lock_file(&self.repo_lock()?)
-    }
-
-    /// Like `lock_repo`, but gives up after `timeout`: the agent must not wait
-    /// indefinitely on a sync that holds the lock across network operations.
-    pub(crate) fn lock_repo_within(&self, timeout: Duration) -> Result<File> {
-        let file = open_lock(&self.repo_lock()?)?;
-        let start = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
-                    thread::sleep(Duration::from_millis(25))
-                }
-                Err(TryLockError::WouldBlock) => {
-                    bail!("the vault is busy (an edit or sync is in progress); retry")
-                }
-                Err(TryLockError::Error(e)) => {
-                    return Err(e).context("acquire exclusive lock");
-                }
-            }
-        }
     }
 
     fn repo_lock(&self) -> Result<PathBuf> {

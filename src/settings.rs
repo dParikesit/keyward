@@ -42,6 +42,8 @@ pub enum AgentLock {
 pub struct Settings {
     pub age_key_file: Option<PathBuf>,
     pub agent_lock: AgentLock,
+    /// The OpenPGP key that signs when a program names none (`kw gpg use`).
+    pub default_gpg_key: Option<String>,
 }
 
 pub(crate) fn config_home() -> Result<PathBuf> {
@@ -139,6 +141,11 @@ pub fn set_identity(p: &crate::Paths, path: &Path) -> Result<()> {
 /// Saves the auto-lock policy (used from the next agent start).
 pub fn set_agent_lock(p: &crate::Paths, policy: AgentLock) -> Result<()> {
     update(p, |settings| settings.agent_lock = policy)
+}
+
+/// Saves (or clears) this machine's default OpenPGP signing key label.
+pub fn set_default_gpg_key(p: &crate::Paths, label: Option<String>) -> Result<()> {
+    update(p, |settings| settings.default_gpg_key = label)
 }
 
 fn update(p: &crate::Paths, change: impl FnOnce(&mut Settings)) -> Result<()> {

@@ -1096,12 +1096,24 @@ fn normalized_pem(mut key: PrivateKey) -> Result<Zeroizing<String>> {
         .map_err(|_| anyhow!("could not encode SSH private key"))
 }
 
-/// SSH configuration and keys, plus the primary fingerprint pinned for each
-/// OpenPGP signing label. GPG secrets stay unresolved until first use.
-pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<String, String>)> {
-    let Vault {
-        config, keys, gpg, ..
-    } = load(p)?;
+/// SSH configuration and keys, the OpenPGP records (resolved by the caller:
+/// a missing GPG secret never blocks SSH), and the revision of the vault
+/// ciphertext they come from.
+#[allow(clippy::type_complexity)]
+pub(crate) fn unlock_material(
+    p: &Paths,
+) -> Result<(
+    String,
+    Vec<Identity>,
+    BTreeMap<String, crate::gpg::Record>,
+    [u8; 32],
+)> {
+    let (
+        Vault {
+            config, keys, gpg, ..
+        },
+        revision,
+    ) = load_revision(p)?;
     forget();
     let keys = keys
         .into_iter()
@@ -1110,12 +1122,7 @@ pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<Str
                 .with_context(|| format!("could not unlock key {name}"))
         })
         .collect::<Result<_>>()?;
-    let pins = gpg
-        .into_iter()
-        .filter(|(_, record)| record.can_sign())
-        .map(|(label, record)| (label, record.fingerprint))
-        .collect();
-    Ok((config, keys, pins))
+    Ok((config, keys, gpg, revision))
 }
 
 /// Writes an encrypted, validated copy of the working vault; `-` is stdout.
