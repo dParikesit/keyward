@@ -11,12 +11,14 @@ mod openpgp;
 mod screen;
 use crate::{
     Identity, Paths,
+    error::Exit,
     settings::{self, AgentLock},
     vault,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 pub(crate) use openpgp::gpg_sign;
+use serde::Serialize;
 use ssh_key::{PrivateKey, PublicKey, private::KeypairData};
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
@@ -77,21 +79,21 @@ const GPG_SIGN: u8 = 7;
 
 #[derive(Subcommand)]
 pub enum AgentCommand {
-    /// Start the agent, initially locked
+    /// Start the agent in the background, initially locked
     Start {
-        /// Remain attached to the terminal
+        /// Stay attached to the terminal instead (for a terminal or service supervisor)
         #[arg(long, short = 'f')]
         foreground: bool,
-        /// Override the saved lock policy for this run with an idle timeout
+        /// Lock after this many idle seconds, for this run only (overrides the agent-lock setting)
         #[arg(long, value_name = "SECONDS",
             value_parser = clap::value_parser!(u64).range(1..))]
         idle_timeout: Option<u64>,
     },
-    /// Show the agent's run and lock state
-    Status,
     /// Stop the agent and discard unlocked keys and configuration
     Stop,
-    /// Decrypt the vault and load its keys and configuration
+    /// Show whether the agent runs, whether it is locked, and its lock policy
+    Status,
+    /// Decrypt the vault and load its keys and SSH configuration into the agent
     Unlock,
     /// Discard unlocked keys and configuration without stopping the agent
     Lock,
@@ -99,16 +101,17 @@ pub enum AgentCommand {
     Watchdog,
 }
 
-pub fn agent_cmd(p: &Paths, command: AgentCommand) -> Result<()> {
-    dispatch(p, command, &["agent"])
-}
+/// The arguments `sshp` re-runs itself with to start the agent.
+pub const CLI_PREFIX: &[&str] = &["agent"];
 
 /// Entry point for the standalone binary, whose commands are not nested.
 pub fn standalone_cmd(p: &Paths, command: AgentCommand) -> Result<()> {
     dispatch(p, command, &[])
 }
 
-fn dispatch(p: &Paths, command: AgentCommand, prefix: &[&str]) -> Result<()> {
+/// Runs an agent command with plain-text output. `prefix` is how this
+/// executable names the agent commands (empty for sshp-agent).
+pub fn dispatch(p: &Paths, command: AgentCommand, prefix: &[&str]) -> Result<()> {
     p.prepare_runtime()?;
     match command {
         AgentCommand::Start {
@@ -118,63 +121,184 @@ fn dispatch(p: &Paths, command: AgentCommand, prefix: &[&str]) -> Result<()> {
         AgentCommand::Start {
             foreground: false,
             idle_timeout,
-        } => start_background(p, prefix, idle_timeout),
-        AgentCommand::Watchdog => watchdog(p),
-        AgentCommand::Unlock => {
-            disable_core_dumps()?;
-            let control = p.runtime.join(CONTROL_SOCKET);
-            ensure!(
-                connect(&control)?.is_some(),
-                "agent is not running; run start first"
-            );
-            // Never give passphrases to the daemon. Only the decrypted snapshot
-            // travels over the authenticated local socket. Provider resolution
-            // can prompt indefinitely, so do not hold a connection during it.
-            let (config, keys, pins) = vault::unlock_material(p)?;
-            let payload = encode_unlock(&config, &keys, &pins)?;
-            drop(keys);
-            let mut socket = connect(&control)?.context("agent stopped while unlocking")?;
-            deadlines(&socket, UNLOCK_TIMEOUT)?;
-            send_frame(&mut socket, &payload)?;
-            drop(payload);
-            // Matches parse_unlock's error text exactly as an older agent
-            // sends it; keep that error free of added context.
-            let reply = control_reply(&mut socket).map_err(|e| {
-                if !pins.is_empty() && e.to_string() == "trailing data in unlock request" {
-                    e.context(
-                        "the running agent predates OpenPGP signing keys; restart it \
-                         (sshp agent stop, then sshp agent start)",
-                    )
-                } else {
-                    e
+        } => {
+            match start(p, prefix, idle_timeout)? {
+                None => println!("agent already running"),
+                Some(status) => {
+                    println!("{status}");
+                    println!("SSH_AUTH_SOCK={}", socket(p).display());
                 }
-            })?;
-            println!("{reply}");
-            Ok(())
-        }
-        command => {
-            let op = match command {
-                AgentCommand::Status => STATUS,
-                AgentCommand::Stop => STOP,
-                AgentCommand::Lock => LOCK,
-                _ => unreachable!(),
-            };
-            if let Some(mut socket) = connect(&p.runtime.join(CONTROL_SOCKET))? {
-                send_frame(&mut socket, &[op])?;
-                let reply = control_reply(&mut socket)?;
-                if op == STOP {
-                    // Do not report a successful stop until the watchdog has
-                    // reaped the backend and removed the old socket names.
-                    wait_for_cleanup(p)?;
-                }
-                println!("{reply}");
-            } else {
-                recover_stale(p)?;
-                println!("agent not running");
             }
             Ok(())
         }
+        AgentCommand::Watchdog => watchdog(p),
+        AgentCommand::Unlock => {
+            println!("{}", unlock(p)?);
+            Ok(())
+        }
+        AgentCommand::Status => {
+            println!(
+                "{}",
+                control(p, STATUS)?.unwrap_or("agent not running".into())
+            );
+            Ok(())
+        }
+        AgentCommand::Stop => {
+            println!(
+                "{}",
+                control(p, STOP)?.unwrap_or("agent not running".into())
+            );
+            Ok(())
+        }
+        AgentCommand::Lock => {
+            println!(
+                "{}",
+                control(p, LOCK)?.unwrap_or("agent not running".into())
+            );
+            Ok(())
+        }
     }
+}
+
+/// The public agent socket for SSH_AUTH_SOCK.
+pub fn socket(p: &Paths) -> PathBuf {
+    p.runtime.join(AGENT_SOCKET)
+}
+
+/// Decrypts the vault and loads it into the running agent; returns its reply.
+pub fn unlock(p: &Paths) -> Result<String> {
+    p.prepare_runtime()?;
+    disable_core_dumps()?;
+    let control = p.runtime.join(CONTROL_SOCKET);
+    ensure!(
+        connect(&control)?.is_some(),
+        Exit::locked("agent is not running; start it first")
+    );
+    // Never give passphrases to the daemon. Only the decrypted snapshot
+    // travels over the authenticated local socket. Provider resolution
+    // can prompt indefinitely, so do not hold a connection during it.
+    let (config, keys, pins) = vault::unlock_material(p)?;
+    let payload = encode_unlock(&config, &keys, &pins)?;
+    drop(keys);
+    let mut socket =
+        connect(&control)?.ok_or_else(|| Exit::locked("agent stopped while unlocking"))?;
+    deadlines(&socket, UNLOCK_TIMEOUT)?;
+    send_frame(&mut socket, &payload)?;
+    drop(payload);
+    // Matches parse_unlock's error text exactly as an older agent
+    // sends it; keep that error free of added context.
+    control_reply(&mut socket).map_err(|e| {
+        if !pins.is_empty() && e.to_string() == "trailing data in unlock request" {
+            e.context(
+                "the running agent predates OpenPGP signing keys; restart it \
+                 (sshp agent stop, then sshp agent start)",
+            )
+        } else {
+            e
+        }
+    })
+}
+
+/// Sends a status, stop or lock request; `None` when the agent is not
+/// running (stale runtime files are then removed).
+fn control(p: &Paths, op: u8) -> Result<Option<String>> {
+    p.prepare_runtime()?;
+    if let Some(mut socket) = connect(&p.runtime.join(CONTROL_SOCKET))? {
+        send_frame(&mut socket, &[op])?;
+        let reply = control_reply(&mut socket)?;
+        if op == STOP {
+            // Do not report a successful stop until the watchdog has
+            // reaped the backend and removed the old socket names.
+            wait_for_cleanup(p)?;
+        }
+        Ok(Some(reply))
+    } else {
+        recover_stale(p)?;
+        Ok(None)
+    }
+}
+
+/// Locks the agent; `None` if it is not running.
+pub fn lock(p: &Paths) -> Result<Option<String>> {
+    control(p, LOCK)
+}
+
+/// Stops the agent; `None` if it is not running.
+pub fn stop(p: &Paths) -> Result<Option<String>> {
+    control(p, STOP)
+}
+
+/// The agent's state, as `agent status --json` reports it.
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub running: bool,
+    /// True when no keys are loaded (always true when not running).
+    pub locked: bool,
+    /// Loaded SSH identities; null when locked.
+    pub identities: Option<usize>,
+    /// The lock policy of the running agent, e.g. "900s idle", "machine-lock".
+    pub auto_lock: Option<String>,
+    /// The agent socket for SSH_AUTH_SOCK.
+    pub socket: PathBuf,
+    /// OpenPGP signing keys loaded since unlock.
+    pub signers: Vec<Signer>,
+    /// The agent's own description.
+    #[serde(skip)]
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Signer {
+    pub label: String,
+    pub signing_key: String,
+    pub primary: String,
+    /// The vault changed since it was loaded; it reloads on next use.
+    pub stale: bool,
+}
+
+pub fn status(p: &Paths) -> Result<Status> {
+    let Some(text) = control(p, STATUS)? else {
+        return Ok(Status {
+            running: false,
+            locked: true,
+            identities: None,
+            auto_lock: None,
+            socket: socket(p),
+            signers: Vec::new(),
+            text: "agent not running".into(),
+        });
+    };
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default();
+    let (state, policy) = first.split_once("; auto-lock: ").unwrap_or((first, ""));
+    let identities = state
+        .strip_prefix("agent running (unlocked, ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse().ok());
+    let signers = lines
+        .filter_map(|line| {
+            let (label, rest) = line
+                .strip_prefix("OpenPGP signer ")?
+                .split_once(": signing key ")?;
+            let (signing_key, rest) = rest.split_once(" (primary ")?;
+            let (primary, rest) = rest.split_once(')')?;
+            Some(Signer {
+                label: label.to_owned(),
+                signing_key: signing_key.to_owned(),
+                primary: primary.to_owned(),
+                stale: !rest.is_empty(),
+            })
+        })
+        .collect();
+    Ok(Status {
+        running: true,
+        locked: identities.is_none(),
+        identities,
+        auto_lock: (!policy.is_empty()).then(|| policy.to_owned()),
+        socket: socket(p),
+        signers,
+        text,
+    })
 }
 
 fn child_command(p: &Paths, prefix: &[&str]) -> Result<Command> {
@@ -207,11 +331,13 @@ fn detach(command: &mut Command) {
     }
 }
 
-fn start_background(p: &Paths, prefix: &[&str], idle: Option<u64>) -> Result<()> {
+/// Starts the agent in the background. `None` if it was already running,
+/// else the new agent's status line.
+pub fn start(p: &Paths, prefix: &[&str], idle: Option<u64>) -> Result<Option<String>> {
+    p.prepare_runtime()?;
     let control = p.runtime.join(CONTROL_SOCKET);
     if connect(&control)?.is_some() {
-        println!("agent already running");
-        return Ok(());
+        return Ok(None);
     }
     let mut log = tempfile::tempfile()?;
     let mut command = child_command(p, prefix)?;
@@ -238,9 +364,7 @@ fn start_background(p: &Paths, prefix: &[&str], idle: Option<u64>) -> Result<()>
     while started.elapsed() < STARTUP {
         if let Some(mut socket) = connect(&control)? {
             send_frame(&mut socket, &[STATUS])?;
-            println!("{}", control_reply(&mut socket)?);
-            println!("SSH_AUTH_SOCK={}", p.runtime.join(AGENT_SOCKET).display());
-            return Ok(());
+            return Ok(Some(control_reply(&mut socket)?));
         }
         if let Some(exit) = child.try_wait()? {
             use std::io::Seek;

@@ -15,7 +15,7 @@ fn native_include_preserves_user_bytes_and_openssh_precedence() {
             .env("HOME", home.path())
             .env("SSHP_RUNTIME_DIR", &runtime)
             .env("SSHP_REPO", home.path().join("vault"))
-            .args(["install-config", "--apply"])
+            .args(["settings", "include", "--apply"])
             .output()
             .unwrap();
         assert!(r.status.success(), "{r:?}");

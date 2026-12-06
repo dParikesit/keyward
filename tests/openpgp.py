@@ -115,7 +115,7 @@ def main():
         remote = d / "remote.git"
         run("git", "init", "-q", "--bare", remote, env=env)
         cli("settings", "set", "age-key-file", identity)
-        cli("init", "--recipient", recipient, "--remote", remote)
+        cli("vault", "init", "--recipient", recipient, "--remote", remote)
         cli("gpg", "import", "release", "-", data=sub)
         cli("gpg", "import", "vendor", "-", data=otherpub)
         listed = cli("gpg", "list").stdout
@@ -124,11 +124,11 @@ def main():
         expires = time.strftime("expires %Y-", time.gmtime(time.time() + 365 * 86400)).encode()
         assert expires in listed and b" UTC" in listed, listed
         pubfile = d / "release.asc"
-        pubfile.write_bytes(cli("gpg", "export-public", "release").stdout)
+        pubfile.write_bytes(cli("gpg", "pub", "release").stdout)
         packets = gpg("--list-packets", pubfile).stdout
         assert b":public key packet:" in packets and b":secret" not in packets
-        assert cli("gpg", "refresh", "release", "-", data=otherpub, code=None).returncode
-        cli("gpg", "refresh", "release", "-", data=public)
+        assert cli("gpg", "import", "release", "-", "--refresh", data=otherpub, code=None).returncode
+        cli("gpg", "import", "release", "-", "--refresh", data=public)
         cli("agent", "start")
         cleanup.callback(cli, "agent", "stop", code=None)
         sign = [CLI, "gpg", "sign", "--key", "release", "--armor", payload]
@@ -230,15 +230,15 @@ def main():
         # The agent signs only with the key the vault pinned for a label at
         # unlock, even if the vault now has a different key under that label.
         intruder = generate("Intruder <intruder@example.invalid>")
-        cli("gpg", "delete", "release")
+        cli("gpg", "rm", "release", "--yes")
         cli("gpg", "import", "release", "-", data=gpg("--armor", "--export-secret-subkeys", intruder).stdout)
         swapped = d / "swapped.sig"
         refused = cli("gpg", "sign", "--key", "release", "-o", swapped, payload, code=None)
         assert refused.returncode and b"pinned for this label at unlock" in refused.stderr, refused.stderr
         assert not swapped.exists()
-        cli("gpg", "delete", "release")
+        cli("gpg", "rm", "release", "--yes")
         cli("gpg", "import", "release", "-", data=sub)
-        cli("gpg", "refresh", "release", "-", data=public)
+        cli("gpg", "import", "release", "-", "--refresh", data=public)
 
         # And the CLI checks each signature against the vault's pinned record
         # before writing anything, whatever the agent returns.
@@ -255,7 +255,7 @@ def main():
             assert not target.exists()
         impostor_done()
 
-        cli("gpg", "delete", "vendor")
+        cli("gpg", "rm", "vendor", "--yes")
         cfg = d / "fnox.toml"
         cfg.write_text(f'[providers.store]\ntype="age"\nrecipients=["{recipient}"]\n')
         env["SSHP_FNOX_CONFIG"] = str(cfg)
@@ -266,7 +266,7 @@ def main():
                 "--provider", "store", "--from-file", ext, env=env)
         store()
         # The agent pins keys at unlock; a label added later needs a new unlock.
-        cli("gpg", "add", "external", "--fnox-secret", "SIGNER")
+        cli("gpg", "import", "external", "--fnox-secret", "SIGNER")
         def sign_external(**kwargs):
             return cli("gpg", "sign", "--key", "external", "-", data=b"fixture", **kwargs)
         assert b"run sshp agent unlock" in sign_external(code=None).stderr
@@ -282,10 +282,10 @@ def main():
         ext.write_bytes(sub)
         store()
         assert b"pinned" in sign_external(code=None).stderr
-        cli("push")
+        cli("vault", "push")
         assert b"PGP PRIVATE" not in vf.read_bytes() and release.encode() not in vf.read_bytes()
         second = client_env(d / "second", tools, d / "r2")
-        run(CLI, "clone", remote, "--age-key-file", identity, env=second)
+        run(CLI, "vault", "clone", remote, "--age-key-file", identity, env=second)
         run(CLI, "agent", "start", env=second)
         cleanup.callback(run, CLI, "agent", "stop", env=second, code=None)
         run(CLI, "agent", "unlock", env=second)
@@ -298,8 +298,8 @@ def main():
         rev = revfile.read_bytes().split(b":-----BEGIN PGP PUBLIC KEY BLOCK-----", 1)[1]
         gpg("--import", data=b"-----BEGIN PGP PUBLIC KEY BLOCK-----" + rev)
         revoked = gpg("--armor", "--export", release).stdout
-        run(CLI, "gpg", "refresh", "release", "-", data=revoked, env=second)
-        run(CLI, "gpg", "refresh", "release", "-", data=public, env=second)
+        run(CLI, "gpg", "import", "release", "-", "--refresh", data=revoked, env=second)
+        run(CLI, "gpg", "import", "release", "-", "--refresh", data=public, env=second)
         refused = run(CLI, "gpg", "sign", "--key", "release", "-", data=b"x", env=second, code=None)
         assert refused.returncode and b"revoked" in refused.stderr, refused.stderr
         refused = run(CLI, "gpg", "verify", "--signer", "release", restored, payload, env=second, code=None)

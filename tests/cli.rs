@@ -1,0 +1,766 @@
+#![cfg(unix)]
+//! The command-line contract: noun commands only, prompts only in a
+//! terminal, confirmation for destructive steps, `--json` schemas and exit
+//! codes. Needs fnox (like sync_git.rs) and OpenSSH's ssh-agent.
+
+use age::secrecy::ExposeSecret;
+use sequoia_openpgp::{
+    self as pgp,
+    cert::CertBuilder,
+    policy::StandardPolicy,
+    serialize::{
+        Serialize as _,
+        stream::{Message, Signer},
+    },
+};
+use serde_json::Value;
+use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, rand_core::OsRng};
+use std::{
+    fs,
+    io::{self, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant, SystemTime},
+};
+
+struct Env {
+    dir: tempfile::TempDir,
+    repo: PathBuf,
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().expect("exited normally")
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The sorted keys of a JSON object: the schema contract.
+fn fields(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<_> = value
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {value}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn sorted(mut keys: Vec<&str>) -> Vec<&str> {
+    keys.sort_unstable();
+    keys
+}
+
+const KEY_FIELDS: [&str; 7] = [
+    "label",
+    "algorithm",
+    "bits",
+    "fingerprint",
+    "hosts",
+    "storage",
+    "public_key",
+];
+const GPG_FIELDS: [&str; 7] = [
+    "label",
+    "fingerprint",
+    "storage",
+    "user_ids",
+    "signing_capable",
+    "problem",
+    "expires",
+];
+
+impl Env {
+    fn new() -> Self {
+        // Socket paths must stay short (104 bytes on macOS).
+        let dir = tempfile::Builder::new()
+            .prefix("sshp-cli")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::create_dir(dir.path().join("config")).unwrap();
+        Self {
+            repo: dir.path().join("vault"),
+            dir,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sshp"));
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("SSHP_REPO", &self.repo)
+            .env("SSHP_RUNTIME_DIR", self.path("run"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .args(args)
+            .stdin(Stdio::null());
+        // Tool shims (such as mise) may need HOME to find fnox.
+        for key in ["HOME", "USER", "SSHP_FNOX_BIN"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        if let Some(value) = std::env::var_os("SSHP_TEST_FNOX") {
+            cmd.env("SSHP_FNOX_BIN", value);
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?} failed ({}): {}",
+            code(&out),
+            stderr(&out)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let mut args = args.to_vec();
+        args.push("--json");
+        let text = self.ok(&args);
+        assert_eq!(text.lines().count(), 1, "one JSON document: {text}");
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}"))
+    }
+
+    /// Fails with `expected` and names `needle` on stderr.
+    fn fails(&self, args: &[&str], expected: i32, needle: &str) -> Output {
+        let out = self.run(args);
+        assert_eq!(code(&out), expected, "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains(needle),
+            "{args:?}: expected {needle:?} in {}",
+            stderr(&out)
+        );
+        out
+    }
+
+    fn vault_bytes(&self) -> Vec<u8> {
+        fs::read(self.repo.join("vault.toml")).unwrap()
+    }
+
+    /// A vault with an SSH config, an SSH key linked to `work`, and an
+    /// OpenPGP signing key. Returns the key and the certificate.
+    fn vault(&self) -> (PrivateKey, pgp::Cert) {
+        let identity = age::x25519::Identity::generate();
+        let id = self.path("age.txt");
+        fs::write(&id, identity.to_string().expose_secret()).unwrap();
+        self.ok(&["settings", "set", "age-key-file", text(&id)]);
+        let recipient = identity.to_public().to_string();
+        self.ok(&["vault", "init", "--recipient", &recipient]);
+        let config = self.path("ssh_config");
+        fs::write(
+            &config,
+            "User me\nHost work\n    HostName work.example\nHost *.test !x.test\n    Port 2\n",
+        )
+        .unwrap();
+        self.ok(&["host", "import", text(&config)]);
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let file = self.path("work_ed25519");
+        fs::write(&file, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+        self.ok(&["key", "import", "work", text(&file)]);
+        self.ok(&["host", "link", "work", "--key", "work"]);
+        let cert = signing_cert();
+        let tsk = self.path("release.asc");
+        let mut armored = Vec::new();
+        cert.as_tsk().armored().serialize(&mut armored).unwrap();
+        fs::write(&tsk, armored).unwrap();
+        self.ok(&["gpg", "import", "release", text(&tsk)]);
+        (key, cert)
+    }
+}
+
+fn signing_cert() -> pgp::Cert {
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    CertBuilder::new()
+        .set_creation_time(hour_ago)
+        .add_userid("Fixture <fixture@example.invalid>")
+        .add_signing_subkey()
+        .generate()
+        .unwrap()
+        .0
+}
+
+fn detached_signature(cert: &pgp::Cert, data: &[u8]) -> Vec<u8> {
+    let policy = StandardPolicy::new();
+    let keypair = cert
+        .keys()
+        .with_policy(&policy, None)
+        .supported()
+        .alive()
+        .revoked(false)
+        .for_signing()
+        .secret()
+        .next()
+        .unwrap()
+        .key()
+        .clone()
+        .into_keypair()
+        .unwrap();
+    let mut signature = Vec::new();
+    let mut signer = Signer::new(Message::new(&mut signature), keypair)
+        .unwrap()
+        .detached()
+        .build()
+        .unwrap();
+    signer.write_all(data).unwrap();
+    signer.finalize().unwrap();
+    signature
+}
+
+#[test]
+fn removed_command_names_are_unknown() {
+    let env = Env::new();
+    for old in [
+        &["init", "--recipient", "age1x"][..],
+        &["clone", "file:///x"],
+        &["status"],
+        &["pull"],
+        &["push"],
+        &["tui"],
+        &["install-config"],
+        &["config", "list"],
+        &["config", "import", "f"],
+        &["config", "export"],
+        &["key", "associate", "k", "h"],
+        &["key", "disassociate", "k", "h"],
+        &["key", "add", "k", "--fnox-secret", "S"],
+        &["key", "relink", "k", "--fnox-secret", "S"],
+        &["key", "delete", "k"],
+        &["key", "remove", "k"],
+        &["gpg", "add", "g", "--fnox-secret", "S"],
+        &["gpg", "refresh", "g", "f"],
+        &["gpg", "delete", "g"],
+        &["gpg", "export-public", "g"],
+    ] {
+        env.fails(old, 2, "unrecognized subcommand");
+    }
+}
+
+#[test]
+fn missing_arguments_exit_2_and_name_the_argument_without_a_terminal() {
+    let env = Env::new();
+    let cert = env.path("cert.asc");
+    let cases: &[(&[&str], &str)] = &[
+        (&["host", "show"], "<HOST>"),
+        (&["host", "link"], "<HOST>"),
+        (&["host", "link", "work"], "--key <KEY>"),
+        (&["host", "unlink"], "<HOST>"),
+        (&["host", "unlink", "work"], "--key <KEY>"),
+        (&["key", "show"], "<KEY>"),
+        (&["key", "pub"], "<KEY>"),
+        (&["key", "import"], "<LABEL>"),
+        (
+            &["key", "import", "work"],
+            "<FILE> or --fnox-secret <SECRET>",
+        ),
+        (&["key", "rm"], "<KEY>"),
+        (&["gpg", "show"], "<LABEL>"),
+        (&["gpg", "pub"], "<LABEL>"),
+        (&["gpg", "import"], "<LABEL>"),
+        (
+            &["gpg", "import", "release"],
+            "<FILE> or --fnox-secret <SECRET>",
+        ),
+        (&["gpg", "rm"], "<LABEL>"),
+        (&["gpg", "sign"], "--key <LABEL>"),
+        (&["gpg", "sign", "--key", "release"], "<FILE>"),
+        (&["gpg", "verify"], "--signer <LABEL> or --cert <FILE>"),
+        (&["gpg", "verify", "--cert", text(&cert)], "<SIGNATURE>"),
+        (
+            &["gpg", "verify", "--signer", "release", "sig.bin"],
+            "<FILE>",
+        ),
+        (&["vault", "init"], "--recipient <AGE_RECIPIENT>"),
+        (&["vault", "clone"], "<URL>"),
+        (
+            &["vault", "clone", "file:///nowhere"],
+            "--age-key-file <PATH>",
+        ),
+        (&["vault", "export"], "<FILE>"),
+        (&["vault", "import"], "<FILE>"),
+        (&["settings", "set", "age-key-file"], "<PATH>"),
+        (&["settings", "set", "agent-lock"], "<POLICY>"),
+    ];
+    for (args, arg) in cases {
+        let mut with_flag = args.to_vec();
+        with_flag.push("--no-input");
+        let out = env.fails(&with_flag, 2, arg);
+        assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
+    }
+    // The environment rules out prompts the same way, even before any vault exists.
+    for (name, value) in [("SSHP_NO_INPUT", "1"), ("CI", "true")] {
+        let out = env
+            .command(&["key", "rm"])
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 2, "{name}: {}", stderr(&out));
+        assert!(stderr(&out).contains("<KEY>"));
+    }
+    assert!(!env.repo.exists());
+    // The editor needs a terminal too.
+    env.fails(&[], 2, "needs a terminal");
+}
+
+#[test]
+fn destructive_commands_need_yes_and_change_nothing_without_it() {
+    let env = Env::new();
+    let (key, _) = env.vault();
+    let backup = env.path("backup.toml");
+    env.ok(&["vault", "export", text(&backup)]);
+    let other = env.path("other_config");
+    fs::write(&other, "Host other\n").unwrap();
+    let file = env.path("work_ed25519");
+    fs::write(&file, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let before = env.vault_bytes();
+    let refusals: &[&[&str]] = &[
+        &["key", "rm", "work"],
+        &["gpg", "rm", "release"],
+        &["host", "import", text(&other)],
+        &["vault", "import", text(&backup)],
+        &["key", "import", "work", text(&file), "--replace"],
+    ];
+    for args in refusals {
+        env.fails(args, 2, "pass --yes");
+        assert_eq!(env.vault_bytes(), before, "{args:?} changed the vault");
+    }
+    env.ok(&["key", "rm", "work", "--yes"]);
+    env.ok(&["gpg", "rm", "release", "-y"]);
+    assert_eq!(env.json(&["key", "list"])["keys"], serde_json::json!([]));
+    env.ok(&["host", "import", text(&other), "--yes"]);
+    assert_eq!(env.ok(&["host", "export"]), "Host other\n");
+    env.ok(&["vault", "import", text(&backup), "--yes"]);
+    assert_eq!(env.vault_bytes(), fs::read(&backup).unwrap());
+    let moved = env.json(&["key", "import", "work", text(&file), "--replace", "--yes"]);
+    assert_eq!(moved["storage"], "age");
+    assert_eq!(moved["hosts"], serde_json::json!(["work"]));
+}
+
+#[test]
+fn json_output_follows_the_documented_schema() {
+    let env = Env::new();
+    let (key, cert) = env.vault();
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+
+    let list = env.json(&["host", "list"]);
+    assert_eq!(fields(&list), ["entries"]);
+    let entries = list["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    for entry in entries {
+        assert_eq!(
+            fields(entry),
+            sorted(vec!["entry", "kind", "label", "patterns", "shared", "keys"])
+        );
+    }
+    assert_eq!(entries[0]["kind"], "global");
+    assert_eq!(entries[1]["entry"], 2);
+    assert_eq!(entries[1]["label"], "Host work");
+    assert_eq!(entries[1]["patterns"], serde_json::json!(["work"]));
+    assert_eq!(entries[1]["keys"], serde_json::json!(["work"]));
+    assert_eq!(entries[2]["shared"], true);
+
+    let shown = env.json(&["host", "show", "work"]);
+    assert_eq!(fields(&shown), ["entries", "keys", "name"]);
+    assert_eq!(
+        shown["entries"][0]["text"],
+        "Host work\n    HostName work.example\n"
+    );
+    assert_eq!(shown["keys"][0]["fingerprint"], fingerprint.as_str());
+
+    let keys = env.json(&["key", "list"]);
+    assert_eq!(fields(&keys), ["keys"]);
+    let shown = env.json(&["key", "show", &fingerprint]);
+    assert_eq!(keys["keys"][0], shown);
+    assert_eq!(fields(&shown), sorted(KEY_FIELDS.to_vec()));
+    assert_eq!(shown["label"], "work");
+    assert_eq!(shown["algorithm"], "ssh-ed25519");
+    assert_eq!(shown["bits"], 256);
+    assert_eq!(shown["storage"], "age");
+    assert_eq!(shown["hosts"], serde_json::json!(["work"]));
+    let public = key.public_key().to_openssh().unwrap();
+    assert_eq!(shown["public_key"], public.as_str());
+    assert_eq!(env.ok(&["key", "pub", "work"]), format!("{public}\n"));
+
+    let second = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let file = env.path("second");
+    fs::write(&file, second.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let imported = env.json(&["key", "import", "second", text(&file)]);
+    assert_eq!(fields(&imported), sorted(KEY_FIELDS.to_vec()));
+    assert_eq!(imported["hosts"], serde_json::json!([]));
+    let linked = env.json(&["host", "link", "a.example", "b", "--key", "second"]);
+    assert_eq!(linked["hosts"], serde_json::json!(["a.example", "b"]));
+    let unlinked = env.json(&["host", "unlink", "b", "--key", "second"]);
+    assert_eq!(unlinked["hosts"], serde_json::json!(["a.example"]));
+    let removed = env.json(&["key", "rm", "second", "--yes"]);
+    assert_eq!(fields(&removed), ["removed"]);
+    assert_eq!(removed["removed"]["label"], "second");
+
+    let gpg = env.json(&["gpg", "list"]);
+    assert_eq!(fields(&gpg), ["keys"]);
+    let release = &gpg["keys"][0];
+    assert_eq!(fields(release), sorted(GPG_FIELDS.to_vec()));
+    assert_eq!(release["fingerprint"], cert.fingerprint().to_hex().as_str());
+    assert_eq!(release["storage"], "vault");
+    assert_eq!(release["signing_capable"], true);
+    assert_eq!(release["problem"], Value::Null);
+    assert_eq!(
+        release["user_ids"],
+        serde_json::json!(["Fixture <fixture@example.invalid>"])
+    );
+    let shown = env.json(&["gpg", "show", "release"]);
+    let mut with_subkeys = GPG_FIELDS.to_vec();
+    with_subkeys.push("subkeys");
+    assert_eq!(fields(&shown), sorted(with_subkeys));
+    let subkey = &shown["subkeys"][0];
+    assert_eq!(
+        fields(subkey),
+        sorted(vec![
+            "fingerprint",
+            "valid",
+            "signing",
+            "revoked",
+            "created",
+            "expires"
+        ])
+    );
+    assert_eq!(subkey["signing"], true);
+    assert_eq!(subkey["valid"], true);
+    let public_cert = env.path("public.asc");
+    fs::write(&public_cert, env.ok(&["gpg", "pub", "release"])).unwrap();
+    let refreshed = env.json(&["gpg", "import", "release", text(&public_cert), "--refresh"]);
+    assert_eq!(fields(&refreshed), sorted(GPG_FIELDS.to_vec()));
+    env.fails(
+        &["gpg", "import", "vendor", text(&public_cert)],
+        2,
+        "already stored as release",
+    );
+
+    let data = env.path("artifact");
+    fs::write(&data, b"artifact").unwrap();
+    let signature = env.path("artifact.sig");
+    fs::write(&signature, detached_signature(&cert, b"artifact")).unwrap();
+    let primary = cert.fingerprint().to_hex();
+    for verified in [
+        env.json(&["gpg", "verify", "--signer", "release", text(&signature)]),
+        env.json(&[
+            "gpg",
+            "verify",
+            "--cert",
+            text(&public_cert),
+            text(&signature),
+        ]),
+    ] {
+        assert_eq!(fields(&verified), ["primary", "signer"]);
+        assert_eq!(verified["primary"], primary.as_str());
+        assert_ne!(verified["signer"], primary.as_str(), "signed by the subkey");
+    }
+
+    let status = env.json(&["vault", "status"]);
+    assert_eq!(
+        fields(&status),
+        sorted(vec![
+            "repository",
+            "branch",
+            "commit",
+            "upstream",
+            "ahead",
+            "behind",
+            "clean",
+            "changes"
+        ])
+    );
+    assert_eq!(status["repository"], text(&env.repo));
+    assert!(status["branch"].is_string());
+    assert_eq!(status["commit"], Value::Null);
+    assert_eq!(status["clean"], false);
+    assert_eq!(
+        status["changes"],
+        serde_json::json!([{ "path": "vault.toml", "status": "??" }])
+    );
+
+    let agent = env.json(&["agent", "status"]);
+    assert_eq!(
+        fields(&agent),
+        sorted(vec![
+            "running",
+            "locked",
+            "identities",
+            "auto_lock",
+            "socket",
+            "signers"
+        ])
+    );
+    assert_eq!(agent["running"], false);
+    assert_eq!(agent["locked"], true);
+    assert_eq!(agent["socket"], text(&env.path("run/agent.sock")));
+
+    let settings = env.json(&["settings"]);
+    assert_eq!(
+        fields(&settings),
+        sorted(vec![
+            "file",
+            "age_key_file",
+            "age_key_file_saved",
+            "agent_lock"
+        ])
+    );
+    assert_eq!(settings["age_key_file"], text(&env.path("age.txt")));
+    assert_eq!(settings["age_key_file_saved"], true);
+    assert_eq!(settings["agent_lock"], "15m");
+    let include = env.json(&["settings", "include"]);
+    assert_eq!(fields(&include), ["applied", "file", "include"]);
+    assert_eq!(include["applied"], false);
+
+    // Errors are JSON on stderr, with the exit code and its name.
+    let out = env.fails(&["key", "show", "missing", "--json"], 5, "not_found");
+    assert!(out.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(fields(&error), ["error"]);
+    assert_eq!(fields(&error["error"]), ["code", "kind", "message"]);
+    assert_eq!(error["error"]["code"], 5);
+    // Raw output formats don't pretend to be JSON.
+    env.fails(
+        &["key", "pub", "work", "--json"],
+        2,
+        "--json is not available",
+    );
+    env.fails(&["host", "export", "--json"], 2, "--json is not available");
+}
+
+#[test]
+fn unknown_names_exit_5() {
+    let env = Env::new();
+    env.fails(&["key", "list"], 5, "no vault at");
+    env.fails(&["host", "list", "--no-input"], 5, "sshp vault init");
+    env.vault();
+    env.fails(&["key", "show", "nope"], 5, "no SSH key");
+    env.fails(&["key", "rm", "SHA256:nope", "--yes"], 5, "no SSH key");
+    env.fails(&["host", "link", "h", "--key", "nope"], 5, "no SSH key");
+    env.fails(&["host", "show", "nope"], 5, "no Host line names");
+    env.fails(&["host", "export", "--entry", "9"], 5, "entry 9 not found");
+    env.fails(&["gpg", "show", "nope"], 5, "no GPG key labelled nope");
+    env.fails(
+        &["gpg", "rm", "nope", "--yes"],
+        5,
+        "no GPG key labelled nope",
+    );
+    env.fails(
+        &["key", "import", "x", "/nonexistent/key"],
+        5,
+        "does not exist",
+    );
+    env.fails(
+        &["key", "import", "bad/label", "/nonexistent"],
+        2,
+        "invalid key label",
+    );
+    env.fails(
+        &["host", "link", "a*", "--key", "work"],
+        2,
+        "not a literal SSH host alias",
+    );
+}
+
+#[test]
+fn signing_with_a_locked_or_stopped_agent_exits_3() {
+    let env = Env::new();
+    env.vault();
+    let data = env.path("artifact");
+    fs::write(&data, b"artifact").unwrap();
+    let sign = ["gpg", "sign", "--key", "release", text(&data), "--no-input"];
+    env.fails(&sign, 3, "agent is not running");
+    env.fails(
+        &["agent", "unlock", "--no-input"],
+        3,
+        "agent is not running",
+    );
+    struct Running<'a>(&'a Env);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.run(&["agent", "stop"]);
+        }
+    }
+    env.ok(&["agent", "start"]);
+    let _running = Running(&env);
+    let status = env.json(&["agent", "status"]);
+    assert_eq!(status["running"], true);
+    assert_eq!(status["locked"], true);
+    assert_eq!(status["identities"], Value::Null);
+    env.fails(&sign, 3, "agent is locked");
+    assert!(!env.path("artifact.sig").exists());
+}
+
+/// Runs sshp on a new pseudo-terminal, answering each prompt in `script`
+/// once it appears. Returns the exit code and everything the terminal showed.
+fn terminal(env: &Env, args: &[&str], script: &[(&str, &str)]) -> (i32, String) {
+    let (mut master, mut slave) = (0, 0);
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "openpty: {}", io::Error::last_os_error());
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let mut cmd = env.command(args);
+    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    // A session of its own with the terminal as its controlling terminal,
+    // so /dev/tty (hidden prompts) is this terminal too.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd); // close our copies of the terminal's child side
+    let mut shown = Vec::new();
+    let mut answered = 0;
+    let mut pending = script.iter();
+    let mut next = pending.next();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "terminal session timed out:\n{}",
+            String::from_utf8_lossy(&shown)
+        );
+        let mut poll = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 200) } <= 0 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break; // EIO or EOF: the child side is closed
+        }
+        shown.extend_from_slice(&buf[..n as usize]);
+        if let Some((prompt, answer)) = next
+            && String::from_utf8_lossy(&shown[answered..]).contains(prompt)
+        {
+            // A hidden prompt turns echo off just after showing itself; like
+            // a person, don't type ahead of it.
+            if prompt.contains("passphrase") {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let line = format!("{answer}\n");
+            let written =
+                unsafe { libc::write(master.as_raw_fd(), line.as_ptr().cast(), line.len()) };
+            assert_eq!(written, line.len() as isize);
+            answered = shown.len();
+            next = pending.next();
+        }
+    }
+    let status = child.wait().unwrap();
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    assert!(next.is_none(), "never prompted for {next:?}:\n{shown}");
+    (status.code().unwrap_or(-1), shown)
+}
+
+#[test]
+fn a_terminal_is_asked_for_missing_arguments_and_confirmations() {
+    let env = Env::new();
+    env.vault();
+    // Every missing argument of key import, including the passphrase of a
+    // protected key file on a hidden prompt.
+    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let protected = key
+        .encrypt(&mut OsRng, "fixture passphrase")
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+    let file = env.path("Laptop Key");
+    fs::write(&file, protected).unwrap();
+    let (status, shown) = terminal(
+        &env,
+        &["key", "import"],
+        &[
+            ("Number [1-2]: ", "1"),
+            ("Private key file", text(&file)),
+            ("Label for the key [laptop-key]: ", ""),
+            ("SSH key passphrase: ", "fixture passphrase"),
+        ],
+    );
+    assert_eq!(status, 0, "{shown}");
+    assert!(
+        shown.contains("Import from:") && !shown.contains("fixture passphrase"),
+        "{shown:?}"
+    );
+    let imported = env.json(&["key", "show", "laptop-key"]);
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    assert_eq!(imported["fingerprint"], fingerprint.as_str());
+
+    // A selection by name for a missing host, then a declined confirmation.
+    let (status, shown) = terminal(&env, &["host", "show"], &[("Number or name", "work")]);
+    assert_eq!(status, 0, "{shown}");
+    assert!(shown.contains("HostName work.example"), "{shown}");
+    let before = env.vault_bytes();
+    let (status, shown) = terminal(
+        &env,
+        &["key", "rm"],
+        &[("Number [1-2]: ", "1"), ("[y/N]", "n")],
+    );
+    assert_eq!(status, 1, "{shown}");
+    assert!(
+        shown.contains("Remove SSH key laptop-key") && shown.contains("cancelled"),
+        "{shown}"
+    );
+    assert_eq!(env.vault_bytes(), before);
+    let (status, shown) = terminal(&env, &["key", "rm", "laptop-key"], &[("[y/N]", "y")]);
+    assert_eq!(status, 0, "{shown}");
+    env.fails(&["key", "show", "laptop-key"], 5, "no SSH key");
+
+    // An offer to start and unlock the agent; declining keeps exit code 3.
+    let data = env.path("artifact");
+    fs::write(&data, b"artifact").unwrap();
+    let (status, shown) = terminal(
+        &env,
+        &["gpg", "sign", "--key", "release", text(&data)],
+        &[("Start and unlock it now? [Y/n]", "n")],
+    );
+    assert_eq!(status, 3, "{shown}");
+    // --no-input on a terminal: nothing is asked.
+    let (status, shown) = terminal(&env, &["key", "rm", "--no-input"], &[]);
+    assert_eq!(status, 2, "{shown}");
+    assert!(
+        shown.contains("<KEY>") && !shown.contains("Number"),
+        "{shown}"
+    );
+}

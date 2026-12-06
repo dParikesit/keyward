@@ -17,10 +17,10 @@ dbus-run-session -- bash -eu -c '
     printf "%s" fixture | gnome-keyring-daemon --unlock --components=secrets >/dev/null
     cli="$1/sshp"
     "$cli" settings set age-key-file "$HOME/identity"
-    "$cli" init --recipient "$(age-keygen -y "$HOME/identity")"
+    "$cli" vault init --recipient "$(age-keygen -y "$HOME/identity")"
     printf "[providers.os]\ntype = \"keychain\"\nservice = \"sshp-fixture\"\n" > "$SSHP_FNOX_CONFIG"
     fnox --no-daemon --config "$SSHP_FNOX_CONFIG" set WORK_SSH --provider os --from-file "$HOME/key"
-    "$cli" key add restored --fnox-secret WORK_SSH
+    "$cli" key import restored --fnox-secret WORK_SSH
     "$cli" agent start
     trap "\"$cli\" agent stop" EXIT
     "$cli" agent unlock

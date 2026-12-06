@@ -14,7 +14,10 @@
 //! No private key or state guard is held by a streaming worker. Only the final
 //! cryptographic operation borrows the current generation's cached signer.
 use super::*;
-use crate::gpg;
+use crate::{
+    error::{Code, Exit},
+    gpg,
+};
 use pgp::{
     Cert, Fingerprint,
     crypto::{KeyPair, Signer, mpi},
@@ -145,10 +148,22 @@ impl Cached {
     }
 }
 
+/// The agent's reason for a refusal; exit code 3 when it is locked.
+fn refusal(reason: &[u8]) -> anyhow::Error {
+    let reason = String::from_utf8_lossy(reason).into_owned();
+    if reason.starts_with("agent is locked") || reason.starts_with("agent locked or restarted") {
+        Exit::locked(reason).into()
+    } else {
+        anyhow::anyhow!(reason)
+    }
+}
+
 fn response(s: &mut UnixStream) -> Result<Vec<u8>> {
     let msg = read_frame(s, MAX_AGENT)?;
     let (code, data) = msg.split_first().context("empty OpenPGP reply")?;
-    ensure!(*code == SUCCESS, "{}", String::from_utf8_lossy(data));
+    if *code != SUCCESS {
+        return Err(refusal(data));
+    }
     Ok(data.to_vec())
 }
 
@@ -160,9 +175,7 @@ fn send(s: &mut UnixStream, frame: &[u8]) -> Result<()> {
     };
     let _ = s.set_read_timeout(Some(IO_TIMEOUT));
     match read_frame(s, MAX_AGENT) {
-        Ok(reply) if reply.first() == Some(&FAILURE) => {
-            bail!("{}", String::from_utf8_lossy(&reply[1..]))
-        }
+        Ok(reply) if reply.first() == Some(&FAILURE) => Err(refusal(&reply[1..])),
         _ => Err(err).context("agent closed the OpenPGP signing connection"),
     }
 }
@@ -175,8 +188,9 @@ fn request(
     label: &str,
     key: Option<&[u8]>,
 ) -> Result<Option<UnixStream>> {
-    let mut s = connect(&p.runtime.join(CONTROL_SOCKET))?
-        .context("agent is not running; start and unlock it first")?;
+    let mut s = connect(&p.runtime.join(CONTROL_SOCKET))?.ok_or_else(|| {
+        Exit::locked("agent is not running; run `sshp agent start`, then `sshp agent unlock`")
+    })?;
     deadlines(&s, CLIENT_TIMEOUT)?;
     let mut request = vec![GPG_SIGN, mode];
     request.extend(revision);
@@ -195,16 +209,25 @@ fn request(
 /// Signs `input` with the agent's signer for `label` at vault `revision`. If
 /// the agent has none, `load` runs with no control connection open (it may
 /// prompt for as long as it likes) and returns the unlocked signer and the
-/// vault revision it came from. Returns the signature and its revision.
+/// vault revision it came from. If the agent is locked or not running before
+/// any input is read, `locked` may fix that (by unlocking it) and asks for
+/// one more try. Returns the signature and its revision.
 pub(crate) fn gpg_sign(
     p: &Paths,
     label: &str,
     revision: [u8; 32],
     input: &mut dyn Read,
     load: impl FnOnce() -> Result<([u8; 32], Zeroizing<Vec<u8>>)>,
+    locked: &mut dyn FnMut(&anyhow::Error) -> Result<bool>,
 ) -> Result<(Vec<u8>, [u8; 32])> {
     disable_core_dumps()?;
-    let (mut s, revision) = match request(p, MODE_SIGN, &revision, label, None)? {
+    let first = match request(p, MODE_SIGN, &revision, label, None) {
+        Err(e) if crate::error::code(&e) == Code::Locked && locked(&e)? => {
+            request(p, MODE_SIGN, &revision, label, None)
+        }
+        first => first,
+    };
+    let (mut s, revision) = match first? {
         Some(s) => (s, revision),
         None => {
             let (revision, key) = load()?;
@@ -533,6 +556,7 @@ mod tests {
                 self.revision,
                 &mut Cursor::new(data),
                 load,
+                &mut |_| Ok(false),
             )?;
             assert_eq!(revision, self.revision);
             Ok(sig)
@@ -645,6 +669,7 @@ mod tests {
                 thread::sleep(timeout * 3);
                 Ok((f.revision, upload(&release)?))
             },
+            &mut |_| Ok(false),
         )?;
         assert!(prompted);
         verify(&release, &sig, b"slow typist")?;
@@ -676,6 +701,7 @@ mod tests {
             f.revision,
             &mut Cursor::new(b"x"),
             || panic!("must fail before loading a key"),
+            &mut |_| Ok(false),
         )
         .unwrap_err()
         .to_string();
@@ -736,14 +762,20 @@ mod tests {
             fixture: &f,
             sent: 0,
         };
-        let err = gpg_sign(&f.paths, LABEL, f.revision, &mut input, || {
-            bail!("signer is cached")
-        })
+        let err = gpg_sign(
+            &f.paths,
+            LABEL,
+            f.revision,
+            &mut input,
+            || bail!("signer is cached"),
+            &mut |_| panic!("input was already read; never retry"),
+        )
         .unwrap_err();
         assert_eq!(
             format!("{err:#}"),
             "agent locked or restarted during signing"
         );
+        assert_eq!(crate::error::code(&err), Code::Locked);
         Ok(())
     }
 

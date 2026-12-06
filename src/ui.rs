@@ -1,0 +1,365 @@
+//! The interaction layer shared by every command.
+//!
+//! A command is interactive only when stdin and stdout are terminals and the
+//! user did not rule prompts out (`--no-input`, `SSHP_NO_INPUT`, `CI`). Then a
+//! missing argument is asked for and a destructive step asks to confirm.
+//! Otherwise nothing prompts: a missing argument exits 2 naming it, and a
+//! confirmation needs `--yes`. Prompts go to stderr, so stdout stays data
+//! (human text, or JSON with `--json`).
+use crate::error::Exit;
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use std::{
+    env,
+    fs::File,
+    io::{self, BufRead, IsTerminal, Read, Write},
+    os::fd::FromRawFd,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use zeroize::Zeroizing;
+
+pub const MAX_PASSPHRASE: usize = 4096;
+
+static NO_INPUT: AtomicBool = AtomicBool::new(false);
+
+fn env_flag(name: &str) -> bool {
+    env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
+/// The user ruled out prompts: `--no-input`, `SSHP_NO_INPUT=1` or `CI`.
+/// fnox then never prompts either (e.g. for a protected age identity).
+pub fn no_input() -> bool {
+    NO_INPUT.load(Ordering::Relaxed) || env_flag("SSHP_NO_INPUT") || env_flag("CI")
+}
+
+/// One option of a selection prompt.
+pub struct Choice {
+    pub value: String,
+    pub detail: String,
+}
+
+impl Choice {
+    pub fn new(value: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+pub struct Ui {
+    interactive: bool,
+    json: bool,
+}
+
+impl Ui {
+    pub fn new(no_input_flag: bool, json: bool) -> Self {
+        if no_input_flag {
+            NO_INPUT.store(true, Ordering::Relaxed);
+        }
+        let interactive = !no_input() && io::stdin().is_terminal() && io::stdout().is_terminal();
+        Self { interactive, json }
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    pub fn json(&self) -> bool {
+        self.json
+    }
+
+    fn missing(arg: &str) -> anyhow::Error {
+        Exit::input(format!(
+            "missing required argument {arg} (no prompts without a terminal, or with \
+             --no-input, SSHP_NO_INPUT or CI)"
+        ))
+        .into()
+    }
+
+    /// Fails with exit code 2 unless an absent value can be asked for.
+    pub fn require<T>(&self, value: Option<T>, arg: &str) -> Result<Option<T>> {
+        match value {
+            Some(value) => Ok(Some(value)),
+            None if self.interactive => Ok(None),
+            None => Err(Self::missing(arg)),
+        }
+    }
+
+    fn ask(&self, prompt: &str) -> Result<String> {
+        let mut err = io::stderr().lock();
+        write!(err, "{prompt}")?;
+        err.flush()?;
+        drop(err);
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            bail!(Exit::input("no answer given (end of input)"));
+        }
+        Ok(line.trim().to_owned())
+    }
+
+    /// A text value: the argument, else a prompt (Enter takes the default).
+    pub fn text(
+        &self,
+        value: Option<String>,
+        arg: &str,
+        prompt: &str,
+        default: Option<&str>,
+    ) -> Result<String> {
+        let Some(value) = self.require(value, arg)? else {
+            return self.prompt_text(prompt, default);
+        };
+        Ok(value)
+    }
+
+    pub fn prompt_text(&self, prompt: &str, default: Option<&str>) -> Result<String> {
+        loop {
+            let answer = match default {
+                Some(default) => self.ask(&format!("{prompt} [{default}]: "))?,
+                None => self.ask(&format!("{prompt}: "))?,
+            };
+            match (answer.is_empty(), default) {
+                (false, _) => return Ok(answer),
+                (true, Some(default)) => return Ok(default.to_owned()),
+                (true, None) => eprintln!("A value is required."),
+            }
+        }
+    }
+
+    /// A path value; a prompted answer may start with ~/.
+    pub fn path(
+        &self,
+        value: Option<PathBuf>,
+        arg: &str,
+        prompt: &str,
+        default: Option<&Path>,
+    ) -> Result<PathBuf> {
+        let Some(value) = self.require(value, arg)? else {
+            let default = default.map(|p| p.display().to_string());
+            return expand_home(&self.prompt_text(prompt, default.as_deref())?);
+        };
+        Ok(value)
+    }
+
+    /// One of `choices`: the argument, else a numbered list. With `other`, the
+    /// answer may also be a value that is not listed.
+    pub fn select(
+        &self,
+        value: Option<String>,
+        arg: &str,
+        prompt: &str,
+        other: bool,
+        choices: impl FnOnce() -> Result<Vec<Choice>>,
+    ) -> Result<String> {
+        let Some(value) = self.require(value, arg)? else {
+            return self.prompt_select(prompt, other, &choices()?);
+        };
+        Ok(value)
+    }
+
+    pub fn prompt_select(&self, prompt: &str, other: bool, choices: &[Choice]) -> Result<String> {
+        if choices.is_empty() {
+            return if other {
+                self.prompt_text(prompt, None)
+            } else {
+                Err(Exit::not_found(format!("nothing to choose for: {prompt}")).into())
+            };
+        }
+        let width = choices.iter().map(|c| c.value.len()).max().unwrap_or(0);
+        let mut err = io::stderr().lock();
+        writeln!(err, "{prompt}:")?;
+        for (i, choice) in choices.iter().enumerate() {
+            writeln!(
+                err,
+                "  {:>2}) {:width$}  {}",
+                i + 1,
+                choice.value,
+                choice.detail
+            )?;
+        }
+        drop(err);
+        let hint = if other {
+            format!("Number or name [1-{}]: ", choices.len())
+        } else {
+            format!("Number [1-{}]: ", choices.len())
+        };
+        loop {
+            let answer = self.ask(&hint)?;
+            if let Ok(n) = answer.parse::<usize>()
+                && (1..=choices.len()).contains(&n)
+            {
+                return Ok(choices[n - 1].value.clone());
+            }
+            if let Some(choice) = choices.iter().find(|c| c.value == answer) {
+                return Ok(choice.value.clone());
+            }
+            if other && !answer.is_empty() {
+                return Ok(answer);
+            }
+            eprintln!("Choose one of the listed numbers.");
+        }
+    }
+
+    /// Ask before a destructive or replacing step. `action` completes "Do you
+    /// want to …", e.g. "remove SSH key work". Without a terminal, `yes` must
+    /// be set; a declined prompt changes nothing and fails.
+    pub fn confirm(&self, yes: bool, action: &str) -> Result<()> {
+        if yes {
+            return Ok(());
+        }
+        if !self.interactive {
+            bail!(Exit::input(format!(
+                "refusing to {action} without confirmation; pass --yes"
+            )));
+        }
+        let mut first = action.chars();
+        let question = first
+            .next()
+            .map(|c| c.to_uppercase().chain(first).collect::<String>())
+            .unwrap_or_default();
+        loop {
+            match self
+                .ask(&format!("{question}? [y/N] "))?
+                .to_lowercase()
+                .as_str()
+            {
+                "y" | "yes" => return Ok(()),
+                "" | "n" | "no" => bail!(Exit::failed("cancelled; nothing was changed")),
+                _ => eprintln!("Answer y or n."),
+            }
+        }
+    }
+
+    /// Offer an optional step, such as unlocking the agent. Without a
+    /// terminal the answer is always no.
+    pub fn offer(&self, question: &str) -> Result<bool> {
+        if !self.interactive {
+            return Ok(false);
+        }
+        loop {
+            match self
+                .ask(&format!("{question} [Y/n] "))?
+                .to_lowercase()
+                .as_str()
+            {
+                "" | "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => eprintln!("Answer y or n."),
+            }
+        }
+    }
+
+    /// A hidden prompt on the terminal. Without one, fails naming the flags
+    /// that supply the secret instead.
+    pub fn hidden(&self, prompt: &str, flags: &str) -> Result<Zeroizing<String>> {
+        if !self.interactive {
+            bail!(Exit::input(format!(
+                "{} needed; pass {flags} (no prompts without a terminal)",
+                prompt.trim_end().trim_end_matches(':')
+            )));
+        }
+        let value = Zeroizing::new(
+            rpassword::prompt_password(prompt).context("could not read hidden input")?,
+        );
+        if value.len() > MAX_PASSPHRASE {
+            bail!(Exit::input("hidden input is too large"));
+        }
+        Ok(value)
+    }
+
+    /// Print `value` as one JSON document with `--json`, else the human text.
+    pub fn emit<T: Serialize>(
+        &self,
+        value: &T,
+        human: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<()> {
+        let mut out = io::stdout().lock();
+        if self.json {
+            serde_json::to_writer(&mut out, value).context("could not encode JSON")?;
+            writeln!(out)?;
+        } else {
+            human(&mut out)?;
+        }
+        out.flush()?;
+        Ok(())
+    }
+
+    /// For commands whose output is a file format rather than a report.
+    pub fn no_json(&self, why: &str) -> Result<()> {
+        if self.json {
+            bail!(Exit::input(format!("--json is not available here: {why}")));
+        }
+        Ok(())
+    }
+}
+
+/// Where a passphrase comes from when it is not typed at a prompt.
+#[derive(clap::Args, Debug, Default)]
+pub struct PassphraseArgs {
+    /// Read the passphrase from the first line of standard input
+    #[arg(long, conflicts_with = "passphrase_fd")]
+    pub passphrase_stdin: bool,
+    /// Read the passphrase from this open file descriptor (for example 3 with 3<file)
+    #[arg(long, value_name = "FD")]
+    pub passphrase_fd: Option<i32>,
+}
+
+impl PassphraseArgs {
+    pub fn given(&self) -> bool {
+        self.passphrase_stdin || self.passphrase_fd.is_some()
+    }
+
+    pub const FLAGS: &str = "--passphrase-stdin or --passphrase-fd";
+
+    /// The passphrase from stdin or the descriptor, if one was named.
+    pub fn read(&self) -> Result<Option<Zeroizing<String>>> {
+        if self.passphrase_stdin {
+            return read_secret(io::stdin().lock(), "--passphrase-stdin").map(Some);
+        }
+        let Some(fd) = self.passphrase_fd else {
+            return Ok(None);
+        };
+        if fd < 0 {
+            bail!(Exit::input(
+                "--passphrase-fd needs a non-negative descriptor"
+            ));
+        }
+        // Duplicate it, so reading never closes a descriptor we don't own.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if dup < 0 {
+            bail!(Exit::input(format!("--passphrase-fd {fd} is not open")));
+        }
+        read_secret(unsafe { File::from_raw_fd(dup) }, "--passphrase-fd").map(Some)
+    }
+}
+
+/// One line of secret input, without its line ending.
+pub fn read_secret(reader: impl Read, label: &str) -> Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    reader
+        .take(MAX_PASSPHRASE as u64 + 3)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read the passphrase from {label}"))?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if bytes.len() > MAX_PASSPHRASE {
+        bail!(Exit::input("passphrase is too large"));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Exit::input(format!("the passphrase from {label} must be UTF-8")))?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+/// Expands a leading ~/ in a typed path.
+pub fn expand_home(text: &str) -> Result<PathBuf> {
+    Ok(match text.strip_prefix("~/") {
+        Some(rest) => crate::home()?.join(rest),
+        None if text == "~" => crate::home()?,
+        None => PathBuf::from(text),
+    })
+}

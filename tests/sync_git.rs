@@ -27,11 +27,15 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn failure(out: Output, expected: &str) {
+fn failure(out: Output, expected: &str) -> Option<i32> {
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "command unexpectedly succeeded");
     assert!(error.contains(expected), "expected {expected:?} in {error}");
+    out.status.code()
 }
+
+/// Exit code 4: the vault and its remote diverged, or the remote is newer.
+const CONFLICT: Option<i32> = Some(4);
 
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()
@@ -122,6 +126,7 @@ impl Fixture {
         success(self.cli(
             &self.a,
             &[
+                "vault",
                 "init",
                 "--recipient",
                 &self.recipient,
@@ -133,14 +138,14 @@ impl Fixture {
 
     fn ready(&self) {
         self.init();
-        success(self.cli(&self.a, &["push"]));
-        success(self.cli(&self.b, &["clone", text(&self.origin)]));
+        success(self.cli(&self.a, &["vault", "push"]));
+        success(self.cli(&self.b, &["vault", "clone", text(&self.origin)]));
     }
 
     fn edit(&self, repo: &Path, content: &str) {
         let file = self._dir.path().join("source");
         fs::write(&file, content).unwrap();
-        success(self.cli(repo, &["config", "import", text(&file)]));
+        success(self.cli(repo, &["host", "import", "--yes", text(&file)]));
     }
 
     fn snapshot(&self, repo: &Path) -> (String, String, Vec<u8>) {
@@ -156,7 +161,7 @@ impl Fixture {
 fn vault_with_plaintext_comment_is_rejected_on_import_and_push() {
     let f = Fixture::new();
     f.init();
-    success(f.cli(&f.a, &["push"]));
+    success(f.cli(&f.a, &["vault", "push"]));
     let (head, index, clean) = f.snapshot(&f.a);
     let mut commented = clean.clone();
     commented.extend_from_slice(b"\n# fixture plaintext\n");
@@ -170,7 +175,10 @@ fn vault_with_plaintext_comment_is_rejected_on_import_and_push() {
     assert_eq!(fs::read(f.a.join("vault.toml")).unwrap(), clean);
 
     fs::write(f.a.join("vault.toml"), &commented).unwrap();
-    failure(f.cli(&f.a, &["push"]), "must not contain TOML comments");
+    failure(
+        f.cli(&f.a, &["vault", "push"]),
+        "must not contain TOML comments",
+    );
     assert_eq!(f.git(&f.origin, &["rev-parse", "main"]), head);
     assert_eq!(f.snapshot(&f.a), (head, index, commented));
 }
@@ -179,11 +187,11 @@ fn vault_with_plaintext_comment_is_rejected_on_import_and_push() {
 fn git_round_trip_and_local_only_status() {
     let f = Fixture::new();
     f.init();
-    assert!(success(f.cli(&f.a, &["status"])).contains("No commits yet"));
+    assert!(success(f.cli(&f.a, &["vault", "status"])).contains("No commits yet"));
 
     // Untracked files are left untouched and must never appear in a commit.
     fs::write(f.a.join("local-only"), "not for Git").unwrap();
-    success(f.cli(&f.a, &["push"]));
+    success(f.cli(&f.a, &["vault", "push"]));
     assert_eq!(
         f.git(&f.origin, &["ls-tree", "--name-only", "main"]),
         "vault.toml\n"
@@ -194,7 +202,7 @@ fn git_round_trip_and_local_only_status() {
     );
 
     fs::create_dir(&f.b).unwrap();
-    success(f.cli(&f.b, &["clone", text(&f.origin)]));
+    success(f.cli(&f.b, &["vault", "clone", text(&f.origin)]));
     assert_eq!(f.snapshot(&f.a), f.snapshot(&f.b));
     assert_eq!(
         fs::metadata(f.b.join("vault.toml"))
@@ -207,16 +215,26 @@ fn git_round_trip_and_local_only_status() {
     assert!(!f.b.join("local-only").exists());
 
     f.edit(&f.a, "Host alice\n    HostName alice.example\n");
-    success(f.cli(&f.a, &["push"]));
+    success(f.cli(&f.a, &["vault", "push"]));
     assert_ne!(f.snapshot(&f.a), f.snapshot(&f.b));
-    success(f.cli(&f.b, &["pull"]));
+    success(f.cli(&f.b, &["vault", "pull"]));
     assert_eq!(f.snapshot(&f.a), f.snapshot(&f.b));
-    assert!(success(f.cli(&f.b, &["config", "export"])).contains("Host alice"));
-    assert!(!success(f.cli(&f.b, &["status"])).contains(" M "));
+    assert!(success(f.cli(&f.b, &["host", "export"])).contains("Host alice"));
+    assert!(!success(f.cli(&f.b, &["vault", "status"])).contains(" M "));
+    let status: serde_json::Value =
+        serde_json::from_str(&success(f.cli(&f.b, &["vault", "status", "--json"]))).unwrap();
+    assert_eq!(status["branch"], "main");
+    assert_eq!(status["upstream"], "origin/main");
+    assert_eq!(
+        (status["ahead"].clone(), status["behind"].clone()),
+        (0.into(), 0.into())
+    );
+    assert_eq!(status["clean"], true);
+    assert_eq!(status["commit"], f.git(&f.b, &["rev-parse", "HEAD"]).trim());
 
     // Neither invoking status nor its branch display should query the remote.
     fs::rename(&f.origin, f._dir.path().join("offline.git")).unwrap();
-    assert!(success(f.cli(&f.b, &["status"])).contains("origin/main"));
+    assert!(success(f.cli(&f.b, &["vault", "status"])).contains("origin/main"));
 }
 
 #[test]
@@ -224,18 +242,26 @@ fn dirty_and_diverged_copies_are_not_overwritten() {
     let f = Fixture::new();
     f.ready();
     f.edit(&f.a, "Host alice\n    HostName alice.example\n");
-    success(f.cli(&f.a, &["push"]));
+    success(f.cli(&f.a, &["vault", "push"]));
     f.edit(&f.b, "Host bob\n    HostName bob.example\n");
     let dirty = f.snapshot(&f.b);
-    failure(f.cli(&f.b, &["pull"]), "unpublished changes");
-    failure(f.cli(&f.b, &["push"]), "remote is ahead or has diverged");
+    let pull = failure(f.cli(&f.b, &["vault", "pull"]), "unpublished changes");
+    let push = failure(
+        f.cli(&f.b, &["vault", "push"]),
+        "remote is ahead or has diverged",
+    );
+    assert_eq!((pull, push), (CONFLICT, CONFLICT));
     assert_eq!(f.snapshot(&f.b), dirty);
 
     f.git(&f.b, &["add", "--", "vault.toml"]);
     f.git(&f.b, &["commit", "-m", "Local edit"]);
     let diverged = f.snapshot(&f.b);
-    failure(f.cli(&f.b, &["pull"]), "histories have diverged");
-    failure(f.cli(&f.b, &["push"]), "remote is ahead or has diverged");
+    let pull = failure(f.cli(&f.b, &["vault", "pull"]), "histories have diverged");
+    let push = failure(
+        f.cli(&f.b, &["vault", "push"]),
+        "remote is ahead or has diverged",
+    );
+    assert_eq!((pull, push), (CONFLICT, CONFLICT));
     assert_eq!(f.snapshot(&f.b), diverged);
 }
 
@@ -246,8 +272,8 @@ fn rejects_a_foreign_staged_file_without_consuming_the_index() {
     fs::write(f.b.join("private"), "never stage this via sshp").unwrap();
     f.git(&f.b, &["add", "--", "private"]);
     let before = f.snapshot(&f.b);
-    failure(f.cli(&f.b, &["push"]), "staged changes");
-    failure(f.cli(&f.b, &["pull"]), "staged changes");
+    failure(f.cli(&f.b, &["vault", "push"]), "staged changes");
+    failure(f.cli(&f.b, &["vault", "pull"]), "staged changes");
     assert_eq!(f.snapshot(&f.b), before);
 }
 
@@ -261,12 +287,12 @@ fn invalid_vault_does_not_advance_working_copy_or_publish_clone() {
     f.git(&f.a, &["commit", "-m", "Invalid snapshot"]);
     f.git(&f.a, &["push", "origin", "main"]);
 
-    failure(f.cli(&f.b, &["pull"]), "invalid vault snapshot");
+    failure(f.cli(&f.b, &["vault", "pull"]), "invalid vault snapshot");
     assert_eq!(f.snapshot(&f.b), before);
-    assert!(success(f.cli(&f.b, &["status"])).contains("## main...origin/main\n"));
+    assert!(success(f.cli(&f.b, &["vault", "status"])).contains("## main...origin/main\n"));
     let rejected = f._dir.path().join("rejected");
     failure(
-        f.cli(&rejected, &["clone", text(&f.origin)]),
+        f.cli(&rejected, &["vault", "clone", text(&f.origin)]),
         "invalid vault snapshot",
     );
     assert!(!rejected.exists());
@@ -280,17 +306,17 @@ fn rejects_foreign_files_even_when_removed_from_tip() {
     fs::write(f.a.join("foreign"), "could have been a plaintext key").unwrap();
     f.git(&f.a, &["add", "--", "foreign"]);
     f.git(&f.a, &["commit", "-m", "Add foreign file"]);
-    failure(f.cli(&f.a, &["push"]), "unsafe Git tree");
+    failure(f.cli(&f.a, &["vault", "push"]), "unsafe Git tree");
     f.git(&f.a, &["rm", "--", "foreign"]);
     f.git(&f.a, &["commit", "-m", "Remove foreign file"]);
     f.git(&f.a, &["push", "origin", "main"]);
 
-    failure(f.cli(&f.b, &["pull"]), "unsafe Git tree");
+    failure(f.cli(&f.b, &["vault", "pull"]), "unsafe Git tree");
     assert_eq!(f.snapshot(&f.b), before);
     let rejected = f._dir.path().join("rejected");
     fs::create_dir(&rejected).unwrap();
     failure(
-        f.cli(&rejected, &["clone", text(&f.origin)]),
+        f.cli(&rejected, &["vault", "clone", text(&f.origin)]),
         "unsafe Git tree",
     );
     assert_eq!(fs::read_dir(rejected).unwrap().count(), 0);
@@ -303,13 +329,13 @@ fn rejects_symlink_vaults_and_preserves_nonempty_clone_destination() {
     let before = f.snapshot(&f.b);
     fs::remove_file(f.a.join("vault.toml")).unwrap();
     symlink("/path/which/must/not/be/used", f.a.join("vault.toml")).unwrap();
-    failure(f.cli(&f.a, &["push"]), "must not be a symlink");
+    failure(f.cli(&f.a, &["vault", "push"]), "must not be a symlink");
     f.git(&f.a, &["add", "--", "vault.toml"]);
     f.git(&f.a, &["commit", "-m", "Replace vault with symlink"]);
     f.git(&f.a, &["push", "origin", "main"]);
-    failure(f.cli(&f.b, &["pull"]), "unsafe Git tree");
+    failure(f.cli(&f.b, &["vault", "pull"]), "unsafe Git tree");
     failure(
-        f.cli(&f.b, &["clone", text(&f.origin)]),
+        f.cli(&f.b, &["vault", "clone", text(&f.origin)]),
         "not an empty directory",
     );
     assert_eq!(f.snapshot(&f.b), before);
@@ -322,8 +348,8 @@ fn clone_uses_sole_branch_if_bare_remote_head_points_nowhere() {
     f.ready();
     assert_eq!(f.git(&f.b, &["branch", "--show-current"]), "main\n");
     f.edit(&f.b, "Host new\n    HostName new.example\n");
-    success(f.cli(&f.b, &["push"]));
-    success(f.cli(&f.a, &["pull"]));
+    success(f.cli(&f.b, &["vault", "push"]));
+    success(f.cli(&f.a, &["vault", "pull"]));
     assert_eq!(f.snapshot(&f.a), f.snapshot(&f.b));
 }
 
@@ -336,11 +362,11 @@ fn pull_of_behind_remote_does_not_roll_back_local_commit_or_edit() {
     f.git(&f.a, &["commit", "-m", "Local commit"]);
     f.edit(&f.a, "Host uncommitted\n");
     let before = f.snapshot(&f.a);
-    success(f.cli(&f.a, &["pull"]));
+    success(f.cli(&f.a, &["vault", "pull"]));
     assert_eq!(f.snapshot(&f.a), before);
-    success(f.cli(&f.a, &["push"]));
-    success(f.cli(&f.b, &["pull"]));
-    assert!(success(f.cli(&f.b, &["config", "export"])).contains("Host uncommitted"));
+    success(f.cli(&f.a, &["vault", "push"]));
+    success(f.cli(&f.b, &["vault", "pull"]));
+    assert!(success(f.cli(&f.b, &["host", "export"])).contains("Host uncommitted"));
 }
 
 #[test]
@@ -352,8 +378,8 @@ fn merge_commit_is_rejected_even_when_its_vault_is_valid() {
     f.git(&f.a, &["commit", "--allow-empty", "-m", "New branch"]);
     f.git(&f.a, &["checkout", "main"]);
     f.git(&f.a, &["merge", "--no-ff", "--no-edit", "another"]);
-    failure(f.cli(&f.a, &["push"]), "merge commit");
+    failure(f.cli(&f.a, &["vault", "push"]), "merge commit");
     f.git(&f.a, &["push", "origin", "main"]);
-    failure(f.cli(&f.b, &["pull"]), "merge commit");
+    failure(f.cli(&f.b, &["vault", "pull"]), "merge commit");
     assert_eq!(f.snapshot(&f.b), before);
 }

@@ -46,7 +46,7 @@ def test(d):
 
     run("age-keygen", "-o", d / "age")
     run(CLI, "settings", "set", "age-key-file", d / "age")
-    run(CLI, "init", "--recipient", run("age-keygen", "-y", d / "age").decode().strip())
+    run(CLI, "vault", "init", "--recipient", run("age-keygen", "-y", d / "age").decode().strip())
     run("ssh-keygen", "-qt", "ed25519", "-N", "", "-f", d / "key")
     run(CLI, "key", "import", "fixture", d / "key")
     run(CLI, "settings", "set", "agent-lock", "machine-lock")

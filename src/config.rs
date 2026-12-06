@@ -3,9 +3,14 @@
 //! start new blocks; comments and unknown options travel with the block that
 //! contains them. We never run `ssh -G` (which can run `Match exec`).
 
-use crate::{Paths, integration, vault};
-use anyhow::{Context, Result, ensure};
-use clap::Subcommand;
+use crate::{
+    Paths,
+    error::Exit,
+    integration,
+    vault::{self, KeyInfo},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 use std::{
     borrow::Cow,
     collections::BTreeSet,
@@ -19,94 +24,139 @@ use std::{
 mod editor;
 pub use editor::tui;
 
-#[derive(Debug, Subcommand)]
-pub enum ConfigCommand {
-    /// Replace the encrypted config with a source file (default: ~/.ssh/config).
-    Import {
-        /// Read from this file, or use "-" for standard input.
-        file: Option<PathBuf>,
-    },
-    /// List numbered source blocks, including global options and shared blocks.
-    List,
-    /// Print the complete original text, or preview explicitly selected blocks.
-    Export {
-        /// One or more block numbers from `config list`, in any order.
-        #[arg(long, value_name = "N", value_delimiter = ',')]
-        entry: Vec<usize>,
-        /// Write selected blocks in plaintext to ~/.ssh/sshp-selected.conf.
-        #[arg(long, requires = "entry")]
-        install: bool,
-        /// Also add the corresponding Include to ~/.ssh/config.
-        #[arg(long, requires = "install")]
-        include: bool,
-    },
+/// Reads an OpenSSH config file (`-` is stdin) as editor text.
+pub fn read_source(file: &Path) -> Result<String> {
+    let bytes = if file == Path::new("-") {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .context("read SSH config from stdin")?;
+        bytes
+    } else {
+        match fs::read(file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                bail!(Exit::not_found(format!(
+                    "{} does not exist",
+                    file.display()
+                )))
+            }
+            bytes => bytes.with_context(|| format!("read SSH config from {}", file.display()))?,
+        }
+    };
+    Ok(crate::source::from_bytes(&bytes))
 }
 
-pub fn config_cmd(p: &Paths, c: ConfigCommand) -> Result<()> {
-    match c {
-        ConfigCommand::Import { file } => {
-            let file = match file {
-                Some(file) => file,
-                None => crate::home()?.join(".ssh/config"),
-            };
-            let bytes = if file == Path::new("-") {
-                let mut bytes = Vec::new();
-                io::stdin()
-                    .lock()
-                    .read_to_end(&mut bytes)
-                    .context("read SSH config from stdin")?;
-                bytes
-            } else {
-                fs::read(&file)
-                    .with_context(|| format!("read SSH config from {}", file.display()))?
-            };
-            let text = crate::source::from_bytes(&bytes);
-            vault::edit_config(p, |config| {
-                *config = text;
-                Ok(())
+/// Replaces the whole configuration with `text`. `confirm` sees the number
+/// of current and new entries before a non-empty, different configuration
+/// is replaced. Returns the new number of entries.
+pub fn import(
+    p: &Paths,
+    text: String,
+    confirm: impl FnOnce(usize, usize) -> Result<()>,
+) -> Result<usize> {
+    let count = blocks(&text).len();
+    vault::edit_config(p, |config| {
+        if !config.is_empty() && *config != text {
+            confirm(blocks(config).len(), count)?;
+        }
+        *config = text;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// One numbered entry of the configuration, as `host list` shows it.
+#[derive(Debug, Serialize)]
+pub struct Entry {
+    /// The number `host export --entry` takes.
+    pub entry: usize,
+    /// global, host or match.
+    pub kind: &'static str,
+    /// The display label, e.g. "Host work" or "Global (preamble)".
+    pub label: String,
+    /// The arguments of a Host line, as written; empty for other kinds.
+    pub patterns: Vec<String>,
+    /// Applies to more than one host (wildcards, negation, several patterns, Match).
+    pub shared: bool,
+    /// Labels of keys linked to one of the patterns.
+    pub keys: Vec<String>,
+    /// The entry's original text (`host show` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+fn entry(config: &str, index: usize, block: &Block, keys: &[KeyInfo], text: bool) -> Entry {
+    let patterns: Vec<String> = match block.kind {
+        Kind::Host => block
+            .header_arg(config)
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    Entry {
+        entry: index + 1,
+        kind: match block.kind {
+            Kind::Global => "global",
+            Kind::Host => "host",
+            Kind::Match => "match",
+        },
+        label: visible(&block.label(config)),
+        shared: block.kind == Kind::Match || block.shared_host(config),
+        keys: keys
+            .iter()
+            .filter(|key| {
+                key.hosts
+                    .iter()
+                    .any(|h| patterns.iter().any(|p| p.eq_ignore_ascii_case(h)))
             })
-        }
-        ConfigCommand::List => {
-            let config = vault::load(p)?.config;
-            let mut out = io::stdout().lock();
-            for (i, block) in blocks(&config).iter().enumerate() {
-                writeln!(out, "{}\t{}", i + 1, visible(&block.label(&config)))?;
-            }
-            Ok(())
-        }
-        ConfigCommand::Export {
-            entry,
-            install,
-            include,
-        } => {
-            ensure!(!include || install, "--include requires --install");
-            let config = vault::load(p)?.config;
-            if entry.is_empty() {
-                ensure!(!install, "--install requires explicit --entry selections");
-                return Ok(io::stdout()
-                    .lock()
-                    .write_all(&crate::source::to_bytes(&config))?);
-            }
-            let preview = Selection::new(&config, &entry.into_iter().collect())?;
-            let mut notes = io::stderr().lock();
-            for warning in &preview.warnings {
-                writeln!(notes, "warning: {warning}")?;
-            }
-            if install {
-                writeln!(notes, "{}", preview.install(include)?)?;
-            } else {
-                writeln!(
-                    notes,
-                    "Proposed Include (not installed): {}",
-                    preview.include_line.trim_end()
-                )?;
-                io::stdout()
-                    .lock()
-                    .write_all(&crate::source::to_bytes(&preview.text))?;
-            }
-            Ok(())
-        }
+            .map(|key| key.label.clone())
+            .collect(),
+        patterns,
+        text: text.then(|| {
+            String::from_utf8_lossy(&crate::source::to_bytes(block.text(config))).into_owned()
+        }),
     }
+}
+
+/// Every entry in source order.
+pub fn entries(config: &str, keys: &[KeyInfo]) -> Vec<Entry> {
+    blocks(config)
+        .iter()
+        .enumerate()
+        .map(|(i, block)| entry(config, i, block, keys, false))
+        .collect()
+}
+
+/// The Host entries that list `alias` literally (case-insensitively), with
+/// their text. Patterns are not evaluated.
+pub fn host_entries(config: &str, alias: &str, keys: &[KeyInfo]) -> Vec<Entry> {
+    blocks(config)
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| {
+            block.kind == Kind::Host
+                && block
+                    .header_arg(config)
+                    .split_ascii_whitespace()
+                    .any(|p| p.eq_ignore_ascii_case(alias))
+        })
+        .map(|(i, block)| entry(config, i, block, keys, true))
+        .collect()
+}
+
+/// Literal host aliases named on Host lines (no wildcards or negations).
+pub fn aliases(config: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    blocks(config)
+        .iter()
+        .filter(|block| block.kind == Kind::Host)
+        .flat_map(|block| block.header_arg(config).split_ascii_whitespace())
+        .filter(|p| !p.contains(['*', '?', '!', '"', '\'']))
+        .filter(|p| seen.insert(p.to_ascii_lowercase()))
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,15 +535,15 @@ const AGENT_WARNING: &str = "This export does not contain vaulted keys or runtim
 const INCLUDE_WARNING: &str =
     "An existing Include or glob can activate this file as soon as it is installed.";
 
-struct Selection {
-    text: String,
-    warnings: Vec<&'static str>,
-    file: PathBuf,
-    include_line: String,
+pub(crate) struct Selection {
+    pub(crate) text: String,
+    pub(crate) warnings: Vec<&'static str>,
+    pub(crate) file: PathBuf,
+    pub(crate) include_line: String,
 }
 
 impl Selection {
-    fn new(config: &str, entries: &BTreeSet<usize>) -> Result<Self> {
+    pub(crate) fn new(config: &str, entries: &BTreeSet<usize>) -> Result<Self> {
         let (text, warnings) = selected_text(config, entries)?;
         let file = crate::home()?.join(".ssh").join(SELECTED_FILE);
         let include_line = integration::include_line(&file)?;
@@ -505,7 +555,7 @@ impl Selection {
         })
     }
 
-    fn install(&self, include: bool) -> Result<String> {
+    pub(crate) fn install(&self, include: bool) -> Result<String> {
         write_selected(&self.file, &self.text)?;
         if include {
             integration::install_include(&self.file).with_context(|| {
@@ -537,11 +587,14 @@ fn has_option(block: &str, names: &[&str]) -> bool {
 
 fn selected_text(config: &str, entries: &BTreeSet<usize>) -> Result<(String, Vec<&'static str>)> {
     let blocks = blocks(config);
-    ensure!(!entries.is_empty(), "select at least one block");
+    ensure!(
+        !entries.is_empty(),
+        Exit::input("select at least one entry")
+    );
     for &n in entries {
         ensure!(
             n >= 1 && n <= blocks.len(),
-            "block {n} not found; use `sshp config list`"
+            Exit::not_found(format!("entry {n} not found; see `sshp host list`"))
         );
     }
 

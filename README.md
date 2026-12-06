@@ -50,7 +50,7 @@ be shared. Back up the identity separately. For a new identity:
 mkdir -p -m 700 ~/.config/sshp
 age-keygen -o ~/.config/sshp/age.txt
 sshp settings set age-key-file ~/.config/sshp/age.txt
-sshp init --recipient "$(age-keygen -y ~/.config/sshp/age.txt)" --remote <git-url>
+sshp vault init --recipient "$(age-keygen -y ~/.config/sshp/age.txt)" --remote <git-url>
 ```
 
 `SSHP_REPO` selects a dedicated vault repository (default
@@ -58,15 +58,15 @@ sshp init --recipient "$(age-keygen -y ~/.config/sshp/age.txt)" --remote <git-ur
 `--remote` for local use. Git operations are explicit.
 
 ```sh
-sshp config import ./my-openssh-config
-sshp tui
+sshp host import ./my-openssh-config
+sshp                                 # the configuration editor
 sshp key import work ~/.ssh/my_key
-sshp key associate work my-alias
-sshp install-config          # preview the required Include
-sshp install-config --apply  # opt in; prepends the Include to ~/.ssh/config
+sshp host link my-alias --key work
+sshp settings include                # preview the required Include
+sshp settings include --apply        # opt in; prepends the Include to ~/.ssh/config
 sshp agent start
 sshp agent unlock
-ssh -G my-alias              # inspect what OpenSSH actually chose
+ssh -G my-alias                      # inspect what OpenSSH actually chose
 ssh my-alias
 sshp agent lock
 ```
@@ -102,6 +102,125 @@ Once verified, back up the protected identity separately from the vault.
 Any remaining plaintext copy of the old identity can still open the vault
 without a passphrase. Regular SSH signing and agent lock never require the
 passphrase; management commands that reopen the vault can prompt again.
+
+## Commands
+
+`sshp` alone opens the configuration editor. Everything else is
+`sshp NOUN VERB`; `sshp NOUN --help` and `sshp NOUN VERB --help` describe
+every argument and flag.
+
+| Noun | Verbs |
+| --- | --- |
+| `host` | `list`, `show`, `link`, `unlink`, `import`, `export` |
+| `key` | `list`, `show`, `pub`, `import`, `rm` |
+| `gpg` | `list`, `show`, `import`, `rm`, `pub`, `sign`, `verify` |
+| `vault` | `init`, `clone`, `status`, `push`, `pull`, `export`, `import` |
+| `agent` | `start`, `stop`, `status`, `unlock`, `lock` (also `sshp-agent VERB`) |
+| `settings` | `show` (the default), `set`, `include` |
+
+The earlier flat command names were removed, without aliases:
+
+| Before | Now |
+| --- | --- |
+| `sshp tui` | `sshp` |
+| `sshp init`, `clone`, `status`, `push`, `pull` | `sshp vault init`, `clone`, `status`, `push`, `pull` |
+| `sshp install-config [--apply]` | `sshp settings include [--apply]` |
+| `sshp config import`, `list`, `export` | `sshp host import`, `list`, `export` |
+| `sshp key associate KEY HOST…` | `sshp host link HOST… --key KEY` |
+| `sshp key disassociate KEY HOST…` | `sshp host unlink HOST… --key KEY` |
+| `sshp key add LABEL --fnox-secret S` | `sshp key import LABEL --fnox-secret S` |
+| `sshp key relink LABEL --fnox-secret S` | `sshp key import LABEL --fnox-secret S --replace` |
+| `sshp key delete LABEL` | `sshp key rm LABEL` |
+| `sshp gpg add LABEL --fnox-secret S` | `sshp gpg import LABEL --fnox-secret S` |
+| `sshp gpg refresh LABEL FILE` | `sshp gpg import LABEL FILE --refresh` |
+| `sshp gpg delete LABEL` | `sshp gpg rm LABEL` |
+| `sshp gpg export-public LABEL` | `sshp gpg pub LABEL` |
+
+New read-only views: `host show HOST` (its Host blocks and linked keys),
+`key show KEY`, `key pub KEY` (only the public key line, for
+`authorized_keys`) and `gpg show LABEL`.
+
+## Prompts, scripts and JSON
+
+sshp asks for a missing argument, and asks before it replaces or deletes
+data, only when stdin and stdout are both a terminal. `--no-input`,
+`SSHP_NO_INPUT=1` or a `CI` variable (any value but empty, `0` or `false`)
+turn prompts off even then. Without prompts:
+
+* a missing required argument fails with exit code 2 and names it;
+* replacing or deleting data needs `--yes`: `host import` over a different
+  configuration, `vault import` over an existing vault,
+  `key import --replace`, `key rm` and `gpg rm`. Without it the command fails
+  with exit code 2 and changes nothing;
+* a key passphrase comes from `--passphrase-stdin` or `--passphrase-fd N`
+  (for example `--passphrase-fd 3 3<passphrase-file`). A passphrase-protected
+  age identity is fnox's prompt: it appears whenever stdin and stderr are a
+  terminal, except with `--no-input`, `SSHP_NO_INPUT` or `CI`;
+* a locked or stopped agent fails with exit code 3, where a terminal session
+  offers to start and unlock it.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Failed (including a declined confirmation) |
+| 2 | Missing or invalid input, or a confirmation that needs `--yes` |
+| 3 | The agent is locked or not running |
+| 4 | Sync conflict: the vault and its remote diverged, the remote is newer, or the working vault has unpublished changes |
+| 5 | Not found: no vault, or no such key, host, entry or file |
+
+With `--json`, a command prints exactly one JSON object on stdout. On
+failure stdout stays empty and stderr holds
+`{"error": {"code": 5, "kind": "not_found", "message": "…"}}`, where `kind`
+is `failed`, `input`, `agent_locked`, `conflict` or `not_found`. The schema
+is stable: new fields may appear, existing ones keep their names and
+meaning. Commands that print a file format (`host export` without
+`--install`, `key pub`, `gpg pub`, `vault export -`, `gpg sign` to stdout)
+and the editor refuse `--json` with exit code 2.
+
+* **Key**: `label`; `algorithm` (`ssh-ed25519` or `ssh-rsa`); `bits`;
+  `fingerprint` (`SHA256:…`); `hosts` (linked aliases); `storage` (`age`,
+  `fnox` or `legacy`); `public_key` (the OpenSSH line, without comment).
+  Never a secret or a fnox secret name.
+* **GPG key**: `label`; `fingerprint` (primary, hex); `storage` (`vault`,
+  `fnox` or `public`); `user_ids`; `signing_capable`; `problem` (why the
+  certificate is unusable, or null); `expires` (RFC 3339 UTC, or null).
+  `gpg show` adds `subkeys`, each with `fingerprint`, `valid`, `signing`,
+  `revoked`, `created` and `expires`.
+* **Entry**: `entry` (the number `host export --entry` takes); `kind`
+  (`global`, `host` or `match`); `label`; `patterns` (the Host arguments as
+  written); `shared` (applies to more than one host); `keys` (labels of keys
+  linked to one of the patterns). `host show` adds `text`, the entry's source.
+* **Agent status**: `running`; `locked`; `identities` (null when locked);
+  `auto_lock` (the running policy, e.g. `900s idle`); `socket`; `signers`
+  (loaded OpenPGP keys: `label`, `signing_key`, `primary`, `stale`).
+
+| Command | JSON |
+| --- | --- |
+| `host list` | `{"entries": [Entry]}` |
+| `host show` | `{"name", "entries": [Entry], "keys": [Key]}` |
+| `host link`, `host unlink` | the Key after the change |
+| `host import` | `{"entries"}` (the new number of entries) |
+| `host export --install` | `{"file", "include"}` |
+| `key list` | `{"keys": [Key]}` |
+| `key show`, `key import` | Key |
+| `key rm` | `{"removed": Key}` |
+| `gpg list` | `{"keys": [GPG key]}` |
+| `gpg show`, `gpg import` | GPG key |
+| `gpg rm` | `{"removed": GPG key}` |
+| `gpg sign` (to a file) | `{"file", "signer", "armor"}` |
+| `gpg verify` | `{"signer", "primary"}` |
+| `vault init` | `{"repository", "recipient", "remote"}` (`remote` only if given) |
+| `vault clone` | `{"repository", "remote", "age_key_file"}` |
+| `vault status` | `{"repository", "branch", "commit", "upstream", "ahead", "behind", "clean", "changes": [{"path", "status"}]}` |
+| `vault push`, `vault pull` | `{"commit"}` |
+| `vault export FILE`, `vault import` | `{"file"}`, `{"repository"}` |
+| `agent start`, `stop`, `status`, `unlock`, `lock` | Agent status after the command |
+| `settings`, `settings set` | `{"file", "age_key_file", "age_key_file_saved", "agent_lock"}` |
+| `settings include` | `{"include", "file", "applied"}` |
+
+`vault status` is local: `ahead` and `behind` compare with the last fetched
+upstream, `commit` and `upstream` are null before the first push, and each
+change's `status` is Git's two-letter short code (`??`, ` M`, …).
 
 ## How OpenSSH chooses settings
 
@@ -162,7 +281,7 @@ agent start; use `--idle-timeout SECONDS` on `agent start` for a one-run overrid
 
 ## Runtime and trust
 
-Run `sshp install-config` to print the actual runtime path. Set an absolute
+Run `sshp settings include` to print the actual runtime path. Set an absolute
 `SSHP_RUNTIME_DIR` to use a different private directory; keep this setting
 consistent between management invocations. By default sshp uses `sshp/` under
 the private `$XDG_RUNTIME_DIR`, or on macOS the private per-user `$TMPDIR`,
@@ -199,7 +318,7 @@ use OpenSSH's normal `-o BatchMode=yes`; signing never prompts.
 
 ## Edit and selectively export
 
-`sshp tui` works on the original source. Comments, line endings and even
+`sshp` (without a command) opens the editor, which works on the original source. Comments, line endings and even
 non-UTF-8 bytes survive import/export; the text editor represents non-UTF-8
 bytes with private-use characters. Use ↑/↓ to pick a block,
 `e` for common fields, `r` for raw block text, `R` for the whole document,
@@ -209,12 +328,16 @@ evaluation order. To export from the TUI, select blocks with Space and
 press `p` to preview.
 
 ```sh
-sshp config export > backup.conf                 # complete plaintext source
-sshp config list                                 # numbered source blocks
-sshp config export --entry 2,5                   # exact preview on stdout
-sshp config export --entry 2,5 --install         # ~/.ssh/sshp-selected.conf
-sshp config export --entry 2,5 --install --include
+sshp host export > backup.conf                 # complete plaintext source
+sshp host list                                 # numbered entries (source blocks)
+sshp host show my-alias                        # its Host blocks and linked keys
+sshp host export --entry 2,5                   # exact preview on stdout
+sshp host export --entry 2,5 --install         # ~/.ssh/sshp-selected.conf
+sshp host export --entry 2,5 --install --include
 ```
+
+`sshp host import FILE` replaces the whole configuration; it asks first (or
+needs `--yes`) when that would change a non-empty configuration.
 
 The last command also adds an Include to your user config. Inspect the
 warnings printed on stderr for omitted global options, wildcard or Match
@@ -225,14 +348,16 @@ yourself when you no longer want it active.
 
 ## Key storage and providers
 
-`sshp key list` shows key labels, SHA-256 fingerprints, host associations,
-and storage type. `key import` copies an Ed25519 or RSA OpenSSH-format key;
-a protected file prompts for a passphrase. For automation `--passphrase-stdin`
-accepts it via a pipe. Keep the source until the independent restore works.
-`key associate LABEL HOST…` and `key disassociate LABEL HOST…` change the
-exact host aliases; either accepts a full `SHA256:…` fingerprint instead of
-the label. `key delete LABEL` removes the record, not the source
-file or an existing external item.
+`sshp key list` shows key labels, SHA-256 fingerprints, storage type and
+linked hosts; `key show KEY` adds the type and public key, and `key pub KEY`
+prints only the public key line. `key import LABEL FILE` copies an Ed25519 or
+RSA OpenSSH-format key; a protected file prompts for a passphrase in a
+terminal. For automation `--passphrase-stdin` accepts it via a pipe, or
+`--passphrase-fd N` from another descriptor. Keep the source until the
+independent restore works. `host link HOST… --key KEY` and
+`host unlink HOST… --key KEY` change the exact host aliases a key is offered
+for; KEY is a label or a full `SHA256:…` fingerprint. `key rm KEY` removes the
+record, not the source file or an existing external item.
 
 * **Stored encrypted in Git** (default): the age record includes the SSH key.
   Restore with the ciphertext and its authorized native X25519 age identity.
@@ -252,8 +377,8 @@ fnox shell activation from exporting it. Point sshp at that trusted config:
 
 ```sh
 export SSHP_FNOX_CONFIG="$HOME/.config/sshp/fnox.toml"
-sshp key add work --fnox-secret WORK_SSH
-sshp key associate work work-box
+sshp key import work --fnox-secret WORK_SSH
+sshp host link work-box --key work
 sshp agent start
 sshp agent unlock
 ```
@@ -278,21 +403,22 @@ to sign. Deleting a key from sshp does not change the external item.
 Existing age-stored keys and SSH configuration need no migration. Upgrade all
 clients before editing: the first vault edit writes schema v2. To keep a
 pre-upgrade snapshot, use `sshp vault export backup.toml` before editing.
-`sshp key list` marks old external keys as `legacy (needs key relink)`.
-Define each existing item as a secret in your local fnox config, then run:
+`sshp key list` marks old external keys as
+`legacy (needs key import --replace)`. Define each existing item as a secret
+in your local fnox config, then run:
 
 ```sh
-sshp key relink work --fnox-secret WORK_SSH
+sshp key import work --fnox-secret WORK_SSH --replace
 ```
 
-Relinking checks the existing fingerprint before changing anything and keeps
-the label and hosts. Repeat for each legacy key before unlocking. This also
+`--replace` checks the existing fingerprint before changing anything, asks
+for confirmation (or `--yes`), and keeps the label and hosts. Repeat for each legacy key before unlocking. This also
 works to move an age-stored key to a provider after provisioning the same key
 there; it does not remove the key from older encrypted backups or Git history.
 
 `sshp vault export backup.toml` creates an encrypted standalone snapshot;
 `sshp vault import backup.toml` validates it with your age identity before
-replacing the working file. Neither command requires Git. Back up provider
+replacing the working file (asking first, or with `--yes`). Neither command requires Git. Back up provider
 items separately. The portable file uses one fixed fnox record name independent
 of its contents. The public recipient, ciphertext size, Git author and history
 are not secret; host names, labels, public fingerprints, references and keys
@@ -310,11 +436,12 @@ with an existing GnuPG installation.
 # for a passphrase-protected age identity, and no secret export file is needed.
 sshp gpg import release <(gpg --armor --export-secret-subkeys "$FINGERPRINT")
 sshp gpg list
+sshp gpg show release
 sshp agent start
 sshp agent unlock
 sshp gpg sign --key release --armor artifact.tar       # creates artifact.tar.asc
-sshp gpg verify --signer release artifact.tar.asc artifact.tar
-sshp gpg export-public release > release-public.asc
+sshp gpg verify --signer release artifact.tar.asc      # FILE defaults to artifact.tar
+sshp gpg pub release > release-public.asc
 ```
 
 On another machine, verify with an independently authenticated public
@@ -332,13 +459,14 @@ gpg --verify artifact.tar.asc artifact.tar
   key is the primary key, `--export-secret-subkeys` cannot provide it: use a
   signing subkey or explicitly choose to import the full secret key. To keep
   signing material outside Git, store an armored transferable secret key in a
-  fnox provider and use `sshp gpg add release --fnox-secret RELEASE_GPG_KEY`.
+  fnox provider and use `sshp gpg import release --fnox-secret RELEASE_GPG_KEY`.
   Restore provider access separately on each machine.
 * **Signing:** `agent unlock` records the primary fingerprint the vault pins
   for each signing label, without resolving the key: SSH unlock doesn't
   require the GPG provider or GPG passphrase. On first use the CLI loads only
   the selected signing key into the agent; a protected key prompts in the
-  management client's terminal (three attempts). No prompt holds a connection
+  management client's terminal (three attempts), or comes from
+  `--passphrase-fd N` (one attempt). No prompt holds a connection
   to the agent open, so take as long as you need. The agent refuses a key whose
   primary fingerprint differs from the one pinned at unlock: after adding or
   replacing a GPG key, run `sshp agent unlock` again. Subsequent signatures
@@ -360,25 +488,25 @@ gpg --verify artifact.tar.asc artifact.tar
   signature from the specified certificate or its authorized signing subkey.
   Both must still be valid under current policy. Success reports both
   fingerprints; failure returns nonzero. There is no keyserver lookup.
-  `sshp gpg refresh LABEL updated-public.asc` merges current subkeys and
-  revocations without changing the pinned primary fingerprint.
-  `sshp gpg delete LABEL` removes the record, not an external item or older
+  `sshp gpg import LABEL updated-public.asc --refresh` merges current subkeys
+  and revocations without changing the pinned primary fingerprint.
+  `sshp gpg rm LABEL` removes the record, not an external item or older
   encrypted Git history.
 * **Compatibility:** SSH-only vaults remain compatible. The first OpenPGP
   record uses schema v3; upgrade other clients before syncing that history.
-  `sshp push`, `clone`, `pull`, and encrypted vault export/import carry GPG
+  `sshp vault push`, `clone`, `pull`, `export` and `import` carry GPG
   records alongside SSH identities. After upgrading, restart a running agent
   (`sshp agent stop`, then `start`) before unlocking a vault with GPG keys.
 
 ## Synchronization and recovery
 
 ```sh
-sshp status
-sshp push
+sshp vault status
+sshp vault push
 # On another machine: install sshp/fnox, provision the authorized age identity,
 # then save its local path during the first clone:
-sshp clone <git-url> --age-key-file ~/.config/sshp/age.txt.age
-sshp install-config --apply
+sshp vault clone <git-url> --age-key-file ~/.config/sshp/age.txt.age
+sshp settings include --apply
 sshp agent start
 sshp agent unlock
 ```
@@ -386,11 +514,11 @@ sshp agent unlock
 For the first clone, use HTTPS with your credential manager, a separate
 bootstrap SSH key, or an already-unlocked external agent. The vault cannot
 provide the key needed to fetch itself. Provision external provider access
-separately on each machine. `sshp pull` reuses the saved local identity path;
-use `sshp pull --age-key-file PATH` if you moved it. Treat a
+separately on each machine. `sshp vault pull` reuses the saved local identity
+path; use `sshp vault pull --age-key-file PATH` if you moved it. Treat a
 divergence as two valuable versions: keep both, export an encrypted backup,
 and reconcile deliberately; sshp never force-pushes. For example, leave the
-diverged checkout intact, `SSHP_REPO=/absolute/new/vault sshp clone <git-url>`
+diverged checkout intact, `SSHP_REPO=/absolute/new/vault sshp vault clone <git-url>`
 into a second checkout, then reapply the intended local edits there and push
 that fast-forward. Keep the original checkout or backup until you've verified
 the result. The sync format is a linear history of regular `vault.toml` files;
@@ -401,7 +529,7 @@ or configuration.
 ## Verification
 
 ```sh
-cargo test --locked
+cargo test --locked          # includes tests/cli.rs: prompts in a PTY, --json, exit codes
 cargo build --locked
 python3 tests/acceptance.py
 python3 tests/openpgp.py     # requires gpg and gpgconf; uses throwaway keyrings

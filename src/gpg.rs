@@ -2,11 +2,11 @@
 //! network, or agent dependency. Only the management client resolves fnox.
 use crate::{
     Paths, agent,
+    error::Exit,
     vault::{self, Secret},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use clap::Subcommand;
 use pgp::{
     Cert, KeyHandle, Packet,
     cert::prelude::*,
@@ -48,56 +48,28 @@ enum Source {
     Fnox { secret: String },
 }
 
-#[derive(Subcommand)]
-pub enum GpgCommand {
-    /// Store one binary or armored certificate (including any secret material)
-    Import { label: String, file: PathBuf },
-    /// Register an armored signing key from a named local fnox secret
-    Add {
-        label: String,
-        #[arg(long)]
-        fnox_secret: String,
-    },
-    /// Show labels, primary fingerprints, storage and signing capability
-    List,
-    /// Merge an updated public certificate with the same primary fingerprint
-    Refresh { label: String, file: PathBuf },
-    /// Remove the vault record; external items and old backups remain
-    Delete { label: String },
-    /// Write an armored public certificate to stdout
-    ExportPublic { label: String },
-    /// Sign a file (or stdin with -); output defaults to FILE.sig or FILE.asc
-    Sign {
-        #[arg(long)]
-        key: String,
-        #[arg(long)]
-        armor: bool,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        file: PathBuf,
-    },
-    /// Verify exactly one detached signature against the expected certificate
-    Verify {
-        #[arg(long, required_unless_present = "cert", conflicts_with = "cert")]
-        signer: Option<String>,
-        #[arg(long, required_unless_present = "signer")]
-        cert: Option<PathBuf>,
-        signature: PathBuf,
-        file: PathBuf,
-    },
+fn open(path: &Path) -> Result<File> {
+    match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            bail!(Exit::not_found(format!(
+                "{} does not exist",
+                path.display()
+            )))
+        }
+        file => file.with_context(|| format!("open {}", path.display())),
+    }
 }
 
 fn input(path: &Path) -> Result<Box<dyn Read + Send + Sync>> {
     if path == Path::new("-") {
         Ok(Box::new(io::stdin()))
     } else {
-        Ok(Box::new(
-            File::open(path).with_context(|| format!("open {}", path.display()))?,
-        ))
+        Ok(Box::new(open(path)?))
     }
 }
 
-fn read_small(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+/// Reads one key, certificate or signature (up to 1 MiB); `-` is stdin.
+pub fn read_small(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     vault::bounded_read(input(path)?, MAX_CERT, "OpenPGP input")
 }
 
@@ -195,35 +167,60 @@ impl Record {
     }
 }
 
-fn register(p: &Paths, label: String, cert: Cert, source: Source) -> Result<()> {
-    ensure!(vault::valid_label(&label), "invalid GPG label");
+fn register(p: &Paths, label: &str, cert: Cert, source: Source) -> Result<Info> {
+    vault::check_label(label, "GPG")?;
     let record = Record {
         fingerprint: cert.fingerprint().to_hex(),
         public: public_armor(&cert)?,
         source,
     };
+    let info = record.info(label, false)?;
     vault::mutate(p, |v| {
-        ensure!(!v.gpg.contains_key(&label), "GPG label already exists");
-        v.gpg.insert(label, record);
+        ensure!(
+            !v.gpg.contains_key(label),
+            Exit::input(format!(
+                "GPG label {label} already exists; remove it first, or add --refresh to \
+                 merge an updated public certificate"
+            ))
+        );
+        if let Some((other, _)) = v
+            .gpg
+            .iter()
+            .find(|(_, r)| r.fingerprint == record.fingerprint)
+        {
+            bail!(Exit::input(format!(
+                "OpenPGP key {} is already stored as {other}",
+                record.fingerprint
+            )));
+        }
+        v.gpg.insert(label.to_owned(), record);
         Ok(())
-    })
+    })?;
+    Ok(info)
+}
+
+fn unknown(label: &str) -> Exit {
+    Exit::not_found(format!("no GPG key labelled {label}"))
 }
 
 fn record(p: &Paths, label: &str) -> Result<Record> {
-    vault::load(p)?
+    Ok(vault::load(p)?
         .gpg
         .remove(label)
-        .context("unknown GPG label")
+        .ok_or_else(|| unknown(label))?)
 }
 
 /// The label's record, and the revision of the vault ciphertext it came from.
 fn pinned(p: &Paths, label: &str) -> Result<(Record, [u8; 32])> {
     let (mut vault, revision) = vault::load_revision(p)?;
-    let record = vault.gpg.remove(label).context("unknown GPG label")?;
+    let record = vault.gpg.remove(label).ok_or_else(|| unknown(label))?;
     Ok((record, revision))
 }
 
-fn load_signer(rec: &Record) -> Result<Zeroizing<Vec<u8>>> {
+/// A passphrase source for a protected OpenPGP signing key.
+pub type Passphrase<'a> = &'a mut dyn FnMut() -> Result<Zeroizing<String>>;
+
+fn load_signer(rec: &Record, passphrase: Passphrase) -> Result<Zeroizing<Vec<u8>>> {
     let public = rec.public()?;
     let source = match &rec.source {
         Source::Public => bail!("public-only certificate cannot sign"),
@@ -247,11 +244,7 @@ fn load_signer(rec: &Record) -> Result<Zeroizing<Vec<u8>>> {
             source
         }
     };
-    signer(source.merge_public(public.clone())?, &public, || {
-        Ok(Zeroizing::new(rpassword::prompt_password(
-            "OpenPGP signing key passphrase: ",
-        )?))
-    })
+    signer(source.merge_public(public.clone())?, &public, passphrase)
 }
 
 // The only secret packet handed to the agent is the selected signing key, one
@@ -281,7 +274,7 @@ pub(crate) fn signer(
         .max_by_key(|k| (!k.primary(), k.key().creation_time()))
         .context(
             "no current software signing secret key in the vault's certificate \
-             (sshp gpg refresh adds new subkeys)",
+             (sshp gpg import LABEL FILE --refresh adds new subkeys)",
         )?;
     let mut key = ka.key().clone();
     if key.secret().is_encrypted() {
@@ -478,17 +471,31 @@ pub(crate) fn check(
     verifier.into_helper().actual.context("missing signer")
 }
 
-fn verify(cert: Cert, signature: &Path, file: &Path) -> Result<()> {
+/// A good signature: the key that made it, and its certificate's primary key.
+#[derive(Debug, Serialize)]
+pub struct Verified {
+    pub signer: String,
+    pub primary: String,
+}
+
+fn verify(cert: Cert, signature: &Path, file: &Path) -> Result<Verified> {
     ensure!(
         signature != Path::new("-") || file != Path::new("-"),
-        "only one input can be stdin"
+        Exit::input("only one input can be stdin")
     );
     let primary = cert.fingerprint();
     let bytes = read_small(signature)?;
     single_block(&bytes)?;
     let signer = check(cert, &bytes, input(file)?)?;
-    println!("Good signature: {signer} (primary {primary})");
-    Ok(())
+    Ok(Verified {
+        signer: signer.to_hex(),
+        primary: primary.to_hex(),
+    })
+}
+
+/// Verifies against the certificate the vault pins for `label`.
+pub fn verify_signer(p: &Paths, label: &str, signature: &Path, file: &Path) -> Result<Verified> {
+    verify(record(p, label)?.public()?, signature, file)
 }
 
 /// The input of `gpg sign`, kept so the agent's signature can be checked
@@ -505,7 +512,7 @@ impl Signed {
         if path == Path::new("-") {
             return Ok(Self::Stream(Box::new(io::stdin()), copy));
         }
-        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let file = open(path)?;
         Ok(if file.metadata()?.is_file() {
             Self::File(file)
         } else {
@@ -540,14 +547,22 @@ impl Read for Signed {
     }
 }
 
-fn sign(p: &Paths, label: &str, mut data: Signed) -> Result<Vec<u8>> {
+fn sign(
+    p: &Paths,
+    label: &str,
+    mut data: Signed,
+    passphrase: Passphrase,
+    locked: Locked,
+) -> Result<(Vec<u8>, pgp::Fingerprint)> {
     let mut loaded = None;
-    let (signature, revision) = agent::gpg_sign(p, label, vault::revision(p)?, &mut data, || {
+    let load = || {
         let (record, revision) = pinned(p, label)?;
-        let key = load_signer(&record)?;
+        let key = load_signer(&record, passphrase)?;
         loaded = Some(record);
         Ok((revision, key))
-    })?;
+    };
+    let (signature, revision) =
+        agent::gpg_sign(p, label, vault::revision(p)?, &mut data, load, locked)?;
     // Check the signature against the record the vault pins for this label at
     // the revision the agent signed with, before anything is written.
     let record = match loaded {
@@ -564,14 +579,25 @@ fn sign(p: &Paths, label: &str, mut data: Signed) -> Result<Vec<u8>> {
             record
         }
     };
-    check(record.public()?, &signature, data.again()?).context(
+    let signer = check(record.public()?, &signature, data.again()?).context(
         "the agent's signature does not verify against the certificate the vault pins for this label",
     )?;
-    Ok(signature)
+    Ok((signature, signer))
 }
 
 /// A Gregorian calendar date and time in UTC, without a time zone database.
 fn utc(time: SystemTime) -> String {
+    let (y, m, d, h, min, s) = civil(time);
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02} UTC")
+}
+
+/// The same instant as RFC 3339, for JSON.
+fn rfc3339(time: SystemTime) -> String {
+    let (y, m, d, h, min, s) = civil(time);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
+}
+
+fn civil(time: SystemTime) -> (i64, i64, i64, i64, i64, i64) {
     let secs = time
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -586,22 +612,19 @@ fn utc(time: SystemTime) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
-        day / 3600,
-        day % 3600 / 60,
-        day % 60
-    )
+    (y, m, d, day / 3600, day % 3600 / 60, day % 60)
 }
 
-pub fn verify_file(cert: &Path, signature: &Path, file: &Path) -> Result<()> {
+/// Verifies against an independently obtained certificate file; needs no
+/// vault, identity, fnox or agent.
+pub fn verify_file(cert: &Path, signature: &Path, file: &Path) -> Result<Verified> {
     ensure!(
         [cert, signature, file]
             .iter()
             .filter(|p| **p == Path::new("-"))
             .count()
             <= 1,
-        "only one input can be stdin"
+        Exit::input("only one input can be stdin")
     );
     verify(
         parse(&read_small(cert)?)?.strip_secret_key_material(),
@@ -610,147 +633,292 @@ pub fn verify_file(cert: &Path, signature: &Path, file: &Path) -> Result<()> {
     )
 }
 
-pub fn run(p: &Paths, command: GpgCommand) -> Result<()> {
-    match command {
-        GpgCommand::Import { label, file } => {
-            let bytes = read_small(&file)?;
-            let cert = parse(&bytes)?;
-            let source = if cert.is_tsk() {
-                Source::Vault {
-                    data: Secret(Zeroizing::new(STANDARD.encode(&*bytes))),
-                }
-            } else {
-                Source::Public
-            };
-            register(p, label, cert, source)
-        }
-        GpgCommand::Add { label, fnox_secret } => {
-            let cert = parse(&vault::resolve_fnox_secret(&fnox_secret, MAX_CERT)?)?;
-            ensure!(cert.is_tsk(), "fnox secret contains no OpenPGP secret key");
-            register(
-                p,
-                label,
-                cert,
-                Source::Fnox {
-                    secret: fnox_secret,
-                },
-            )
-        }
-        GpgCommand::Refresh { label, file } => {
-            let updated = parse(&read_small(&file)?)?;
-            ensure!(!updated.is_tsk(), "refresh requires a public certificate");
-            vault::mutate(p, |v| {
-                let rec = v.gpg.get_mut(&label).context("unknown GPG label")?;
-                rec.public = public_armor(
-                    &rec.public()?
-                        .merge_public(updated)
-                        .context("refresh must match pinned fingerprint")?,
-                )?;
-                Ok(())
-            })
-        }
-        GpgCommand::Delete { label } => vault::mutate(p, |v| {
-            v.gpg.remove(&label).context("unknown GPG label")?;
-            Ok(())
-        }),
-        GpgCommand::List => {
-            for (label, rec) in vault::load(p)?.gpg {
-                let cert = rec.public()?;
-                let policy = StandardPolicy::new();
-                let usage = if let Err(err) = live(&cert) {
-                    err.to_string()
-                } else if cert
-                    .keys()
-                    .with_policy(&policy, None)
-                    .supported()
-                    .alive()
-                    .revoked(false)
-                    .for_signing()
-                    .next()
-                    .is_some()
-                {
-                    "signing-capable certificate".into()
-                } else {
-                    "no current signing key".into()
-                };
-                let expiry = cert
-                    .with_policy(&policy, None)
-                    .ok()
-                    .and_then(|c| c.primary_key().key_expiration_time())
-                    .map_or_else(|| "no expiry".into(), |t| format!("expires {}", utc(t)));
-                let storage = match rec.source {
-                    Source::Public => "public only",
-                    Source::Fnox { .. } => "fnox",
-                    Source::Vault { .. } => "vault",
-                };
-                println!("{label}\t{}\t{storage}\t{usage}\t{expiry}", rec.fingerprint);
-            }
-            Ok(())
-        }
-        GpgCommand::ExportPublic { label } => Ok(io::stdout()
-            .lock()
-            .write_all(public_armor(&record(p, &label)?.public()?)?.as_bytes())?),
-        // main dispatches --cert before opening the vault.
-        GpgCommand::Verify {
-            signer,
-            signature,
-            file,
-            ..
-        } => verify(
-            record(p, &signer.context("expected --signer")?)?.public()?,
-            &signature,
-            &file,
-        ),
-        GpgCommand::Sign {
-            key,
-            armor,
-            output,
-            file,
-        } => {
-            ensure!(vault::valid_label(&key), "invalid GPG label");
-            let dst = output.unwrap_or_else(|| {
-                if file == Path::new("-") {
-                    file.clone()
-                } else {
-                    let mut s = file.as_os_str().to_owned();
-                    s.push(if armor { ".asc" } else { ".sig" });
-                    s.into()
-                }
-            });
-            let stdout = dst == Path::new("-");
-            ensure!(
-                stdout || fs::symlink_metadata(&dst).is_err(),
-                "cannot create signature {}: file exists",
-                dst.display()
-            );
-            let sig = sign(p, &key, Signed::open(&file)?)
-                .with_context(|| format!("no signature written for {key}"))?;
-            let bytes = if armor {
-                let mut w = pgp::armor::Writer::new(Vec::new(), pgp::armor::Kind::Signature)?;
-                w.write_all(&sig)?;
-                w.finalize()?
-            } else {
-                sig
-            };
-            if stdout {
-                io::stdout().lock().write_all(&bytes)?;
-            } else {
-                let dir = dst
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                // Like any new file (0644 under the usual umask), but published
-                // atomically and never over an existing file.
-                let mut tmp = tempfile::Builder::new()
-                    .permissions(Permissions::from_mode(0o666))
-                    .tempfile_in(dir)?;
-                tmp.write_all(&bytes)?;
-                tmp.persist_noclobber(&dst)
-                    .with_context(|| format!("cannot create signature {}", dst.display()))?;
-            }
-            Ok(())
+/// What `gpg list`, `gpg show` and `--json` report about an OpenPGP key.
+#[derive(Debug, Serialize)]
+pub struct Info {
+    pub label: String,
+    /// The pinned primary key fingerprint (hex).
+    pub fingerprint: String,
+    /// vault (secret key encrypted in the vault), fnox (external secret) or public.
+    pub storage: &'static str,
+    pub user_ids: Vec<String>,
+    /// The certificate has a current signing key.
+    pub signing_capable: bool,
+    /// Why the certificate is unusable (revoked, expired, policy), else null.
+    pub problem: Option<String>,
+    /// Primary key expiry (RFC 3339, UTC), or null.
+    pub expires: Option<String>,
+    /// The subkeys (`gpg show` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subkeys: Option<Vec<Subkey>>,
+    #[serde(skip)]
+    expires_at: Option<SystemTime>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Subkey {
+    pub fingerprint: String,
+    /// Valid now under the standard policy: bound, not revoked, not expired.
+    pub valid: bool,
+    pub signing: bool,
+    pub revoked: bool,
+    /// Creation time (RFC 3339, UTC).
+    pub created: String,
+    /// Expiry (RFC 3339, UTC), or null.
+    pub expires: Option<String>,
+}
+
+impl Info {
+    pub fn storage_text(&self) -> &'static str {
+        match self.storage {
+            "public" => "public only",
+            other => other,
         }
     }
+
+    pub fn usage_text(&self) -> String {
+        match &self.problem {
+            Some(problem) => problem.clone(),
+            None if self.signing_capable => "signing-capable certificate".into(),
+            None => "no current signing key".into(),
+        }
+    }
+
+    pub fn expiry_text(&self) -> String {
+        self.expires_at
+            .map_or_else(|| "no expiry".into(), |t| format!("expires {}", utc(t)))
+    }
+}
+
+impl Record {
+    fn info(&self, label: &str, subkeys: bool) -> Result<Info> {
+        let cert = self.public()?;
+        let policy = StandardPolicy::new();
+        let signing_capable = cert
+            .keys()
+            .with_policy(&policy, None)
+            .supported()
+            .alive()
+            .revoked(false)
+            .for_signing()
+            .next()
+            .is_some();
+        let expires_at = cert
+            .with_policy(&policy, None)
+            .ok()
+            .and_then(|c| c.primary_key().key_expiration_time());
+        let subkeys = subkeys.then(|| {
+            cert.keys()
+                .subkeys()
+                .map(|ka| {
+                    let valid = ka.clone().with_policy(&policy, None).ok();
+                    Subkey {
+                        fingerprint: ka.key().fingerprint().to_hex(),
+                        valid: valid.as_ref().is_some_and(|v| {
+                            v.alive().is_ok()
+                                && matches!(
+                                    v.revocation_status(),
+                                    RevocationStatus::NotAsFarAsWeKnow
+                                )
+                        }),
+                        signing: valid.as_ref().is_some_and(|v| v.for_signing()),
+                        revoked: valid.as_ref().is_some_and(|v| {
+                            !matches!(v.revocation_status(), RevocationStatus::NotAsFarAsWeKnow)
+                        }),
+                        created: rfc3339(ka.key().creation_time()),
+                        expires: valid
+                            .as_ref()
+                            .and_then(|v| v.key_expiration_time())
+                            .map(rfc3339),
+                    }
+                })
+                .collect()
+        });
+        Ok(Info {
+            label: label.to_owned(),
+            fingerprint: self.fingerprint.clone(),
+            storage: match self.source {
+                Source::Public => "public",
+                Source::Fnox { .. } => "fnox",
+                Source::Vault { .. } => "vault",
+            },
+            user_ids: cert
+                .userids()
+                .map(|ua| String::from_utf8_lossy(ua.userid().value()).into_owned())
+                .collect(),
+            signing_capable,
+            problem: live(&cert).err().map(|e| e.to_string()),
+            expires: expires_at.map(rfc3339),
+            subkeys,
+            expires_at,
+        })
+    }
+}
+
+/// Every OpenPGP key, ordered by label.
+pub fn list(p: &Paths) -> Result<Vec<Info>> {
+    vault::load(p)?
+        .gpg
+        .iter()
+        .map(|(label, rec)| rec.info(label, false))
+        .collect()
+}
+
+/// One OpenPGP key, with its subkeys.
+pub fn show(p: &Paths, label: &str) -> Result<Info> {
+    record(p, label)?.info(label, true)
+}
+
+/// The armored public certificate.
+pub fn public(p: &Paths, label: &str) -> Result<String> {
+    public_armor(&record(p, label)?.public()?)
+}
+
+/// Stores a secret key (kept encrypted in the vault) or a public certificate.
+pub fn import(p: &Paths, label: &str, bytes: &[u8]) -> Result<Info> {
+    vault::check_label(label, "GPG")?;
+    let cert = parse(bytes).map_err(|e| Exit::input(format!("{e:#}")))?;
+    let source = if cert.is_tsk() {
+        Source::Vault {
+            data: Secret(Zeroizing::new(STANDARD.encode(bytes))),
+        }
+    } else {
+        Source::Public
+    };
+    register(p, label, cert, source)
+}
+
+/// Registers an armored signing key held in a named local fnox secret.
+pub fn import_fnox(p: &Paths, label: &str, secret: &str) -> Result<Info> {
+    vault::check_label(label, "GPG")?;
+    vault::validate_secret_name(secret).map_err(|e| Exit::input(e.to_string()))?;
+    let cert = parse(&vault::resolve_fnox_secret(secret, MAX_CERT)?)?;
+    ensure!(
+        cert.is_tsk(),
+        Exit::input("fnox secret contains no OpenPGP secret key")
+    );
+    register(
+        p,
+        label,
+        cert,
+        Source::Fnox {
+            secret: secret.to_owned(),
+        },
+    )
+}
+
+/// Merges an updated public certificate (new subkeys, expiry, revocations)
+/// with the same primary fingerprint into an existing label.
+pub fn refresh(p: &Paths, label: &str, bytes: &[u8]) -> Result<Info> {
+    let updated = parse(bytes).map_err(|e| Exit::input(format!("{e:#}")))?;
+    ensure!(
+        !updated.is_tsk(),
+        Exit::input("--refresh takes a public certificate, not a secret key")
+    );
+    let mut info = None;
+    vault::mutate(p, |v| {
+        let rec = v.gpg.get_mut(label).ok_or_else(|| unknown(label))?;
+        let merged = rec
+            .public()?
+            .merge_public(updated)
+            .map_err(|_| Exit::input("the update must have the pinned primary fingerprint"))?;
+        rec.public = public_armor(&merged)?;
+        info = Some(rec.info(label, false)?);
+        Ok(())
+    })?;
+    Ok(info.expect("set by mutate"))
+}
+
+/// Removes a label after `confirm` accepts it; external items and old Git
+/// history stay.
+pub fn remove(p: &Paths, label: &str, confirm: impl FnOnce(&Info) -> Result<()>) -> Result<Info> {
+    let mut info = None;
+    vault::mutate(p, |v| {
+        let removed = v
+            .gpg
+            .get(label)
+            .ok_or_else(|| unknown(label))?
+            .info(label, false)?;
+        confirm(&removed)?;
+        v.gpg.remove(label);
+        info = Some(removed);
+        Ok(())
+    })?;
+    Ok(info.expect("set by mutate"))
+}
+
+/// Called when the agent is locked or not running before signing starts;
+/// returns whether to try again (after unlocking it).
+pub type Locked<'a> = &'a mut dyn FnMut(&anyhow::Error) -> Result<bool>;
+
+/// A detached signature written by `sign_file`.
+#[derive(Debug, Serialize)]
+pub struct Signature {
+    /// The new signature file; null when written to stdout.
+    pub file: Option<PathBuf>,
+    pub signer: String,
+    pub armor: bool,
+}
+
+/// Signs `file` (`-` is stdin) with the agent's key for `label`; the output
+/// defaults to FILE.asc or FILE.sig (stdout for stdin) and is never replaced.
+pub fn sign_file(
+    p: &Paths,
+    label: &str,
+    armor: bool,
+    output: Option<PathBuf>,
+    file: &Path,
+    passphrase: Passphrase,
+    locked: Locked,
+) -> Result<Signature> {
+    vault::check_label(label, "GPG")?;
+    let dst = output.unwrap_or_else(|| {
+        if file == Path::new("-") {
+            file.to_owned()
+        } else {
+            let mut s = file.as_os_str().to_owned();
+            s.push(if armor { ".asc" } else { ".sig" });
+            s.into()
+        }
+    });
+    let stdout = dst == Path::new("-");
+    ensure!(
+        stdout || fs::symlink_metadata(&dst).is_err(),
+        Exit::input(format!(
+            "cannot create signature {}: file exists",
+            dst.display()
+        ))
+    );
+    let (sig, signer) = sign(p, label, Signed::open(file)?, passphrase, locked)
+        .with_context(|| format!("no signature written for {label}"))?;
+    let bytes = if armor {
+        let mut w = pgp::armor::Writer::new(Vec::new(), pgp::armor::Kind::Signature)?;
+        w.write_all(&sig)?;
+        w.finalize()?
+    } else {
+        sig
+    };
+    if stdout {
+        io::stdout().lock().write_all(&bytes)?;
+    } else {
+        let dir = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        // Like any new file (0644 under the usual umask), but published
+        // atomically and never over an existing file.
+        let mut tmp = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o666))
+            .tempfile_in(dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.persist_noclobber(&dst)
+            .with_context(|| format!("cannot create signature {}", dst.display()))?;
+    }
+    Ok(Signature {
+        file: (!stdout).then_some(dst),
+        signer: signer.to_hex(),
+        armor,
+    })
 }
 
 #[cfg(test)]
@@ -827,7 +995,7 @@ mod tests {
         // Without the pinned subkey there is nothing the vault would accept.
         let only_newer = source.retain_subkeys(|k| k.key().fingerprint() == newer);
         let err = signer(only_newer, &pinned, no_prompt).unwrap_err();
-        assert!(err.to_string().contains("sshp gpg refresh"), "{err}");
+        assert!(err.to_string().contains("--refresh"), "{err}");
         Ok(())
     }
 

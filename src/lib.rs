@@ -10,12 +10,15 @@ use std::{
 use zeroize::Zeroizing;
 
 pub mod agent;
+pub mod cli;
 pub mod config;
+pub mod error;
 pub mod gpg;
 pub mod integration;
 pub mod settings;
 mod source;
 pub mod sync;
+pub mod ui;
 pub mod vault;
 
 pub struct Identity {

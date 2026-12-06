@@ -4,8 +4,9 @@
 //! index is constructed without checkout or clean/smudge filters, so the bytes
 //! validated by the vault parser are the bytes installed or committed.
 
-use crate::{Paths, vault};
+use crate::{Paths, error::Exit, vault};
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File, OpenOptions, Permissions},
@@ -134,8 +135,10 @@ impl Repo {
         ensure!(
             fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
                 && fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir()),
-            "{} is not an sshp Git checkout; run sshp init or clone first",
-            dir.display()
+            Exit::not_found(format!(
+                "{} is not an sshp Git checkout; run `sshp vault init` or `sshp vault clone` first",
+                dir.display()
+            ))
         );
         let repo = Self {
             dir: dir.canonicalize()?,
@@ -267,7 +270,10 @@ impl Repo {
         });
         ensure!(
             found || refs.is_empty(),
-            "origin has history but not the current branch {branch}; clone its vault instead of creating another history"
+            Exit::conflict(format!(
+                "origin has history but not the current branch {branch}; clone its vault instead \
+                 of creating another history"
+            ))
         );
         Ok(found)
     }
@@ -545,10 +551,7 @@ pub fn init(p: &Paths, remote: Option<&str>) -> Result<()> {
         "no regular {VAULT} to initialize"
     );
     if let Some(url) = remote {
-        ensure!(
-            !url.trim().is_empty() && !url.contains(['\n', '\r']),
-            "invalid Git remote URL"
-        );
+        check_url(url)?;
     }
     match fs::symlink_metadata(p.repo.join(".git")) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -567,10 +570,18 @@ pub fn init(p: &Paths, remote: Option<&str>) -> Result<()> {
         } else {
             ensure!(
                 line(checked(existing, "config")?)? == url,
-                "origin already has a different URL; refusing to replace it"
+                Exit::input("origin already has a different URL; refusing to replace it")
             );
         }
     }
+    Ok(())
+}
+
+fn check_url(url: &str) -> Result<()> {
+    ensure!(
+        !url.trim().is_empty() && !url.contains(['\n', '\r']),
+        Exit::input("invalid Git remote URL")
+    );
     Ok(())
 }
 
@@ -614,10 +625,7 @@ fn clone_into(url: &str, checkout: &Path, branch: Option<&str>) -> Result<Repo> 
 /// Validate a clone privately and publish it only after the entire checkout is ready.
 pub fn clone_repo(p: &Paths, url: &str) -> Result<()> {
     let _lock = p.lock_repo()?;
-    ensure!(
-        !url.trim().is_empty() && !url.contains(['\n', '\r']),
-        "invalid Git remote URL"
-    );
+    check_url(url)?;
     require_empty_destination(&p.repo)?;
     let temp = tempdir_in(
         p.repo
@@ -656,21 +664,107 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Display the branch and working/index status without contacting the remote.
-pub fn status(p: &Paths) -> Result<()> {
-    let repo = Repo::open(&p.repo)?;
-    let out = repo.checked(&[
+/// The branch and working/index status in Git's short format, without
+/// contacting the remote.
+pub fn status(p: &Paths) -> Result<Vec<u8>> {
+    Repo::open(&p.repo)?.checked(&[
         "status",
         "--porcelain=v1",
         "--branch",
         "--ignore-submodules=all",
+    ])
+}
+
+/// What `vault status --json` reports. Local only: ahead/behind compare
+/// with the last fetched state of the upstream.
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub repository: PathBuf,
+    /// The checked-out branch; null for a detached HEAD.
+    pub branch: Option<String>,
+    /// The branch tip; null before the first commit.
+    pub commit: Option<String>,
+    /// The tracked upstream, e.g. origin/main; null before the first push.
+    pub upstream: Option<String>,
+    pub ahead: Option<u64>,
+    pub behind: Option<u64>,
+    /// No changed, staged or untracked files.
+    pub clean: bool,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Change {
+    pub path: String,
+    /// Git's two-letter short status, e.g. " M" or "??".
+    pub status: String,
+}
+
+pub fn status_info(p: &Paths) -> Result<Status> {
+    let repo = Repo::open(&p.repo)?;
+    let out = repo.checked(&[
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ignore-submodules=all",
+        "-z",
     ])?;
-    io::stdout().lock().write_all(&out)?;
-    Ok(())
+    let mut status = Status {
+        repository: p.repo.clone(),
+        branch: None,
+        commit: None,
+        upstream: None,
+        ahead: None,
+        behind: None,
+        clean: true,
+        changes: Vec::new(),
+    };
+    let mut records = out
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .map(String::from_utf8_lossy);
+    while let Some(record) = records.next() {
+        let (kind, rest) = record.split_once(' ').unwrap_or((&record, ""));
+        // Changed entries: <XY> and further fields, then the path.
+        let changed = |fields: usize| {
+            let parts: Vec<_> = rest.splitn(fields, ' ').collect();
+            Change {
+                status: parts[0].replace('.', " "),
+                path: parts.last().copied().unwrap_or_default().to_owned(),
+            }
+        };
+        match kind {
+            "#" => match rest.split_once(' ').unwrap_or((rest, "")) {
+                ("branch.oid", oid) if oid != "(initial)" => status.commit = Some(oid.into()),
+                ("branch.head", head) if head != "(detached)" => status.branch = Some(head.into()),
+                ("branch.upstream", upstream) => status.upstream = Some(upstream.into()),
+                ("branch.ab", counts) => {
+                    let (ahead, behind) = counts.split_once(' ').unwrap_or_default();
+                    status.ahead = ahead.trim_start_matches('+').parse().ok();
+                    status.behind = behind.trim_start_matches('-').parse().ok();
+                }
+                _ => {}
+            },
+            "1" => status.changes.push(changed(8)),
+            "2" => {
+                status.changes.push(changed(9));
+                records.next(); // the path it was renamed or copied from
+            }
+            "u" => status.changes.push(changed(10)),
+            "?" | "!" => status.changes.push(Change {
+                status: format!("{kind}{kind}"),
+                path: rest.to_owned(),
+            }),
+            _ => {}
+        }
+    }
+    status.clean = status.changes.is_empty();
+    Ok(status)
 }
 
 /// Accept only a validated fast-forward, preserving unpublished local changes.
-pub fn pull(p: &Paths) -> Result<()> {
+/// Returns the commit the branch is at.
+pub fn pull(p: &Paths) -> Result<String> {
     let _lock = p.lock_repo()?;
     let repo = Repo::open(&p.repo)?;
     let head = repo.head()?;
@@ -683,13 +777,13 @@ pub fn pull(p: &Paths) -> Result<()> {
 
     if local.contains(&fetched) {
         repo.track(&head.branch, &fetched)?;
-        return Ok(());
+        return Ok(head.commit.clone().unwrap_or(fetched));
     }
     let remote = History::read(&repo, Some(&fetched))?;
     if let Some(current) = &head.commit {
         ensure!(
             remote.contains(current),
-            "local and remote vault histories have diverged; refusing to merge"
+            Exit::conflict("local and remote vault histories have diverged; refusing to merge")
         );
     }
     let working = read_vault(&repo.dir)?;
@@ -700,7 +794,7 @@ pub fn pull(p: &Paths) -> Result<()> {
     ensure!(
         working == previous
             || (head.commit.is_none() && working.as_deref() == Some(candidate.as_slice())),
-        "working vault has unpublished changes; refusing to overwrite it"
+        Exit::conflict("working vault has unpublished changes; refusing to overwrite it")
     );
     remote.validate_new(&repo, head.commit.as_deref())?;
     advance(
@@ -711,11 +805,12 @@ pub fn pull(p: &Paths) -> Result<()> {
         Some((&candidate, working.as_deref())),
     )?;
     repo.track(&head.branch, &fetched)?;
-    Ok(())
+    Ok(fetched)
 }
 
 /// Snapshot just the vault into Git and publish the branch without force.
-pub fn push(p: &Paths) -> Result<()> {
+/// Returns the pushed commit.
+pub fn push(p: &Paths) -> Result<String> {
     let _lock = p.lock_repo()?;
     let repo = Repo::open(&p.repo)?;
     let head = repo.head()?;
@@ -728,7 +823,7 @@ pub fn push(p: &Paths) -> Result<()> {
         let tip = repo.fetch(&head.branch)?;
         ensure!(
             local.contains(&tip),
-            "remote is ahead or has diverged; pull before pushing (no force push)"
+            Exit::conflict("remote is ahead or has diverged; pull before pushing (no force push)")
         );
         Some(tip)
     } else {
@@ -777,5 +872,5 @@ pub fn push(p: &Paths) -> Result<()> {
         &format!("{commit}:{}", head.branch),
     ])?;
     repo.track(&head.branch, &commit)?;
-    Ok(())
+    Ok(commit)
 }

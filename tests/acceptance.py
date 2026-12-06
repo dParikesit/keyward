@@ -200,7 +200,7 @@ def edit_alias(env):
     pid, term = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
-        os.execve(CLI, [str(CLI), "tui"], {**env, "TERM": "xterm-256color"})
+        os.execve(CLI, [str(CLI)], {**env, "TERM": "xterm-256color"})
     display = bytearray()
     sent = False
     try:
@@ -321,7 +321,7 @@ def main():
             alias = "sshp-example-hidden"
             remote = d / "sync.git"
             run("git", "init", "--bare", "-q", remote, env=env)
-            run(CLI, "init", "--recipient", recipient, "--remote", remote, env=env)
+            run(CLI, "vault", "init", "--recipient", recipient, "--remote", remote, env=env)
             fixture = d / "source.conf"
             fixture.write_bytes(f"""# private fixture round trip
 Host {alias}
@@ -340,35 +340,35 @@ Host *.example.invalid !excluded.example.invalid
 Match originalhost another.invalid
     ConnectTimeout 2""".replace("\n", "\r\n").encode())
             fixture.write_bytes(fixture.read_bytes().replace(b"round trip", b"round trip \xff"))
-            run(CLI, "config", "import", fixture, env=env)
-            assert run(CLI, "config", "export", env=env).stdout == fixture.read_bytes()
+            run(CLI, "host", "import", fixture, env=env)
+            assert run(CLI, "host", "export", env=env).stdout == fixture.read_bytes()
             edit_alias(env)
             alias += "-edited"
             expected = fixture.read_bytes().replace(b"Host sshp-example-hidden\r\n",
                                                     b"Host " + alias.encode() + b"\r\n", 1)
-            assert run(CLI, "config", "export", env=env).stdout == expected
-            selected = run(CLI, "config", "export", "--entry", "2", env=env)
+            assert run(CLI, "host", "export", env=env).stdout == expected
+            selected = run(CLI, "host", "export", "--entry", "2", env=env)
             assert b"warning:" in selected.stderr and b"Include " in selected.stderr
-            run(CLI, "config", "export", "--entry", "2", "--install", env=env)
+            run(CLI, "host", "export", "--entry", "2", "--install", env=env)
             assert (d / "first/.ssh/sshp-selected.conf").read_bytes() == selected.stdout
             original = (d / "assigned").read_bytes()
             run(CLI, "key", "import", "work", d / "assigned", "--passphrase-stdin",
                 env=env, data=b"fixture passphrase\n")
             assert (d / "assigned").read_bytes() == original
-            run(CLI, "key", "associate", fingerprint(d / "assigned.pub"), alias, env=env)
+            run(CLI, "host", "link", alias, "--key", fingerprint(d / "assigned.pub"), env=env)
             run(CLI, "key", "import", "other", d / "unrelated", env=env)
             backup = d / "portable-backup"
             run(CLI, "vault", "export", backup, env=env)
             restored = client_env(d / "restored", tools, d / "r4")
             run(CLI, "settings", "set", "age-key-file", identity, env=restored)
             run(CLI, "vault", "import", backup, env=restored)
-            assert run(CLI, "config", "export", env=restored).stdout == expected
+            assert run(CLI, "host", "export", env=restored).stdout == expected
             assert not (P(restored["SSHP_REPO"]) / ".git").exists()
             corrupt = d / "broken-backup"
             corrupt.write_bytes(backup.read_bytes() + b"\n# accidental plaintext\n")
             assert run(CLI, "vault", "import", corrupt, env=restored, code=None).returncode
             assert (P(restored["SSHP_REPO"]) / "vault.toml").read_bytes() == backup.read_bytes()
-            run(CLI, "install-config", "--apply", env=env)
+            run(CLI, "settings", "include", "--apply", env=env)
             run(CLI, "agent", "start", env=env)
             cleanup.callback(run, CLI, "agent", "stop", env=env, code=None)
             protected_unlock(env, d, identity, age)
@@ -397,14 +397,14 @@ Match originalhost another.invalid
             run("ssh-add", "-T", d / "assigned.pub", env=client)
             if not args.agent_only:
                 transports(d, env, d / "first/.ssh/config", alias, args.native_login)
-            run(CLI, "push", env=env)
+            run(CLI, "vault", "push", env=env)
             inspect_history(remote, [alias.encode(), b"HostName 127.0.0.1", b"fixture-assigned",
                                      b"OPENSSH PRIVATE KEY", (d/"assigned").read_bytes().splitlines()[2]], env)
             env2 = client_env(d / "second", tools, d / "r2")
             second_key = d / "second/identity"
             shutil.copyfile(identity, second_key)
-            run(CLI, "clone", remote, "--age-key-file", second_key, env=env2)
-            run(CLI, "install-config", "--apply", env=env2)
+            run(CLI, "vault", "clone", remote, "--age-key-file", second_key, env=env2)
+            run(CLI, "settings", "include", "--apply", env=env2)
             run(BIN / "sshp-agent", "start", "--idle-timeout", "2", env=env2)
             cleanup.callback(run, BIN / "sshp-agent", "stop", env=env2, code=None)
             run(CLI, "agent", "unlock", env=env2)
@@ -436,16 +436,16 @@ end }
                                        'value = "fixture-item"\nenv = false\n')
             available = {**env, "FIXTURE_SESSION": "fixture-only",
                          "FNOX_PROFILE": "fixture", "SSHP_FNOX_CONFIG": str(external_config)}
-            run(CLI, "key", "add", "ext", "--fnox-secret", "WORK_SSH", env=available)
-            run(CLI, "key", "associate", "ext", "external-host", env=available)
+            run(CLI, "key", "import", "ext", "--fnox-secret", "WORK_SSH", env=available)
+            run(CLI, "host", "link", "external-host", "--key", "ext", env=available)
             sources = run(CLI, "key", "list", env=available).stdout
             assert b"encrypted in Git (age)" in sources and b"external (fnox)" in sources
-            run(CLI, "push", env=available)
+            run(CLI, "vault", "push", env=available)
             inspect_history(remote, [b"WORK_SSH", b"fixture-item", b"external-host", b"OPENSSH PRIVATE KEY",
                                      (d / "external").read_bytes().splitlines()[2]], env)
-            run(CLI, "pull", env=env2)
+            run(CLI, "vault", "pull", env=env2)
             env3 = client_env(d / "third", tools, d / "r3")
-            run(CLI, "clone", remote, "--age-key-file", identity, env=env3)
+            run(CLI, "vault", "clone", remote, "--age-key-file", identity, env=env3)
             # A stale pre-upgrade shell export cannot override the saved path,
             # even when fnox uses age for an external secret.
             env3["FNOX_AGE_KEY_FILE"] = str(d / "nonexistent-old-path")
@@ -490,19 +490,20 @@ end }
             record["keys"]["other"]["hosts"] = ["legacy-alias"]
             run(*vault_fnox, "set", "SSHP_VAULT", "--provider", "age", env=direct_fnox,
                 data=json.dumps(record).encode())
-            assert b"legacy (needs key relink)" in run(CLI, "key", "list", env=restored).stdout
+            assert b"legacy (needs key import --replace)" in run(CLI, "key", "list", env=restored).stdout
             restore_cfg = {**restored, "SSHP_FNOX_CONFIG": str(cfg)}
             before = vf.read_bytes()
-            wrong = run(CLI, "key", "relink", "other", "--fnox-secret", "WORK_SSH", env=restore_cfg, code=None)
+            relink = [CLI, "key", "import", "other", "--fnox-secret", "WORK_SSH", "--replace", "--yes"]
+            wrong = run(*relink, env=restore_cfg, code=None)
             assert wrong.returncode and b"pinned public key" in wrong.stderr and before == vf.read_bytes()
             run(*store, d / "unrelated", env=env3)
-            run(CLI, "key", "relink", "other", "--fnox-secret", "WORK_SSH", env=restore_cfg)
+            run(*relink, env=restore_cfg)
             migrated = run(CLI, "key", "list", env=restore_cfg).stdout
             assert b"external (fnox)\tlegacy-alias" in migrated and b"encrypted in Git (age)" in migrated
             updated = json.loads(run(*vault_fnox, "get", "SSHP_VAULT", env=direct_fnox).stdout)
             assert updated["version"] == 2 and "providers" not in updated
             assert updated["keys"]["other"]["source"] == {"type":"fnox","secret":"WORK_SSH"}
-            assert run(CLI, "config", "export", env=restore_cfg).stdout == expected
+            assert run(CLI, "host", "export", env=restore_cfg).stdout == expected
             print("Passed: lossless config round trip, TUI edit, selected export, "
                   "agent list/sign/lock/unlock/idle, passphrase-protected identity, encrypted Git restore"
                   ", named fnox secrets across providers, missing/changed keys and v1 relink"

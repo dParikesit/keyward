@@ -1,6 +1,7 @@
 //! Per-machine preferences: a clone must never select local credentials or lock policy.
+use crate::error::Exit;
 use anyhow::{Context, Result, ensure};
-use clap::{Subcommand, ValueEnum};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -9,23 +10,29 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 pub enum AgentLock {
+    /// Lock 15 minutes after unlock or the last signature (default)
     #[default]
     #[serde(rename = "15m")]
     #[value(name = "15m")]
     Minutes15,
+    /// Lock 1 hour after unlock or the last signature
     #[serde(rename = "1h")]
     #[value(name = "1h")]
     Hour1,
+    /// Lock 4 hours after unlock or the last signature
     #[serde(rename = "4h")]
     #[value(name = "4h")]
     Hours4,
+    /// Lock 24 hours after unlock or the last signature
     #[serde(rename = "24h")]
     #[value(name = "24h")]
     Hours24,
+    /// Lock when the desktop session locks
     #[serde(rename = "machine-lock")]
     MachineLock,
+    /// No timer: keys last until the agent stops
     #[serde(rename = "restart")]
     Restart,
 }
@@ -71,40 +78,70 @@ pub fn load() -> Result<Settings> {
 }
 
 pub fn identity_path() -> Result<PathBuf> {
-    Ok(load()?
-        .age_key_file
-        .unwrap_or(config_home()?.join("fnox/age.txt")))
+    identity_or_default(&load()?)
 }
 
-#[derive(Subcommand)]
-pub enum SettingsCommand {
-    /// Show local settings without opening the vault
-    Show,
-    /// Save a setting on this machine
-    Set {
-        #[command(subcommand)]
-        setting: Setting,
-    },
+/// The saved identity path, or the default one.
+pub fn identity_or_default(settings: &Settings) -> Result<PathBuf> {
+    match &settings.age_key_file {
+        Some(path) => Ok(path.clone()),
+        None => default_identity(),
+    }
 }
 
-#[derive(Subcommand)]
-pub enum Setting {
-    /// Local plaintext or passphrase-protected age identity file
-    AgeKeyFile { path: PathBuf },
-    /// Auto-lock policy (effective on the next agent start)
-    AgentLock { policy: AgentLock },
+/// Where sshp looks for the age identity when no path is saved.
+pub fn default_identity() -> Result<PathBuf> {
+    Ok(config_home()?.join("fnox/age.txt"))
 }
 
+/// The settings file of this machine.
+pub fn path() -> Result<PathBuf> {
+    file()
+}
+
+impl AgentLock {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Minutes15 => "15m",
+            Self::Hour1 => "1h",
+            Self::Hours4 => "4h",
+            Self::Hours24 => "24h",
+            Self::MachineLock => "machine-lock",
+            Self::Restart => "restart",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Minutes15 => "lock after 15 minutes without signing (default)",
+            Self::Hour1 => "lock after 1 hour without signing",
+            Self::Hours4 => "lock after 4 hours without signing",
+            Self::Hours24 => "lock after 24 hours without signing",
+            Self::MachineLock => "lock when the desktop locks",
+            Self::Restart => "no timer; lock when the agent stops",
+        }
+    }
+}
+
+/// Saves the age identity path, made absolute; the file must exist.
 pub fn set_identity(p: &crate::Paths, path: &Path) -> Result<()> {
-    set(
-        p,
-        Setting::AgeKeyFile {
-            path: path.to_owned(),
-        },
-    )
+    let absolute = std::path::absolute(path)?;
+    ensure!(
+        absolute.is_file(),
+        Exit::input(format!(
+            "age identity is not a regular file: {}",
+            absolute.display()
+        ))
+    );
+    update(p, |settings| settings.age_key_file = Some(absolute))
 }
 
-fn set(p: &crate::Paths, setting: Setting) -> Result<()> {
+/// Saves the auto-lock policy (used from the next agent start).
+pub fn set_agent_lock(p: &crate::Paths, policy: AgentLock) -> Result<()> {
+    update(p, |settings| settings.agent_lock = policy)
+}
+
+fn update(p: &crate::Paths, change: impl FnOnce(&mut Settings)) -> Result<()> {
     let path = file()?;
     let dir = path.parent().unwrap();
     ensure!(
@@ -123,35 +160,10 @@ fn set(p: &crate::Paths, setting: Setting) -> Result<()> {
     );
     let _lock = crate::lock_file(&dir.join(".settings.lock"))?;
     let mut settings = load()?;
-    match setting {
-        Setting::AgeKeyFile { path } => {
-            let absolute = std::path::absolute(path)?;
-            ensure!(
-                absolute.is_file(),
-                "age identity is not a regular file: {}",
-                absolute.display()
-            );
-            settings.age_key_file = Some(absolute);
-        }
-        Setting::AgentLock { policy } => settings.agent_lock = policy,
-    }
+    change(&mut settings);
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(toml::to_string(&settings)?.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
-}
-
-pub fn run(p: &crate::Paths, cmd: SettingsCommand) -> Result<()> {
-    match cmd {
-        SettingsCommand::Show => {
-            let mut settings = load()?;
-            settings
-                .age_key_file
-                .get_or_insert(config_home()?.join("fnox/age.txt"));
-            print!("{}", toml::to_string(&settings)?);
-            Ok(())
-        }
-        SettingsCommand::Set { setting } => set(p, setting),
-    }
 }

@@ -1,9 +1,9 @@
-use anyhow::Result;
 use clap::Parser;
 use sshp::{
     Paths,
     agent::{AgentCommand, standalone_cmd},
 };
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(version, about = "Run or control the sshp OpenSSH signing agent")]
@@ -12,7 +12,10 @@ struct Cli {
     command: AgentCommand,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let command = Cli::parse().command;
-    standalone_cmd(&Paths::discover()?, command)
+    sshp::cli::finish(
+        Paths::discover().and_then(|p| standalone_cmd(&p, command)),
+        false,
+    )
 }

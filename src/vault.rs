@@ -9,12 +9,12 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
 };
 
 use age::x25519;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use clap::Subcommand;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, MapAccess, Visitor},
@@ -23,7 +23,7 @@ use ssh_key::{Algorithm, HashAlg, Kdf, LineEnding, PrivateKey, PublicKey};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use crate::{Identity, Paths};
+use crate::{Identity, Paths, error::Exit};
 
 const FILE: &str = "vault.toml";
 const SSH_VERSION: u32 = 2;
@@ -33,7 +33,6 @@ pub(crate) const MAX_VAULT: usize = 12 * 1024 * 1024;
 const MAX_CONFIG: usize = 1024 * 1024;
 const MAX_KEY: usize = 32 * 1024;
 const MAX_REFERENCE: usize = 1024;
-const MAX_PASSPHRASE: usize = 4096;
 
 // Strict outer schema: no hooks, imports, profiles, extra secrets, identity
 // overrides, backend switches or executable age plugins.
@@ -266,8 +265,30 @@ fn validate_age_header(ciphertext: &[u8]) -> Result<()> {
     bail!("invalid vault age header")
 }
 
+/// The plaintext record of the last vault this process decrypted, by digest
+/// of its ciphertext. A command that reads the vault (say, to offer choices)
+/// and then edits the same ciphertext decrypts it once, so a protected
+/// identity asks for its passphrase once.
+static OPENED: Mutex<Option<Opened>> = Mutex::new(None);
+type Opened = ([u8; 32], Zeroizing<Vec<u8>>);
+
 fn open_snapshot(bytes: &[u8]) -> Result<Snapshot> {
-    open_snapshot_with_identity(bytes, crate::settings::identity_path)
+    let revision = digest(bytes);
+    if let Some((opened, record)) = &*OPENED.lock().unwrap()
+        && *opened == revision
+    {
+        let (_, recipient) = parse_envelope(bytes, false)?;
+        let vault: Vault = serde_json::from_slice(record)
+            .map_err(|_| anyhow!("invalid encrypted vault schema"))?;
+        return Ok(Snapshot { recipient, vault });
+    }
+    let snapshot = open_snapshot_with_identity(bytes, crate::settings::identity_path)?;
+    let record = Zeroizing::new(
+        serde_json::to_vec(&snapshot.vault)
+            .map_err(|_| anyhow!("could not encode vault record"))?,
+    );
+    *OPENED.lock().unwrap() = Some((revision, record));
+    Ok(snapshot)
 }
 
 fn open_snapshot_with_identity(
@@ -276,8 +297,12 @@ fn open_snapshot_with_identity(
 ) -> Result<Snapshot> {
     let (envelope, recipient) = parse_envelope(bytes, false)?;
     let identity = identity_path()?;
-    let meta = fs::metadata(&identity)
-        .context("select your local identity with `sshp settings set age-key-file PATH`")?;
+    let meta = fs::metadata(&identity).map_err(|_| {
+        Exit::input(format!(
+            "no age identity at {}; select yours with `sshp settings set age-key-file PATH`",
+            identity.display()
+        ))
+    })?;
     ensure!(
         meta.is_file() && meta.len() <= 64 * 1024,
         "invalid age identity file"
@@ -378,7 +403,13 @@ impl Fnox {
         if let Some(identity) = identity {
             command.env("FNOX_AGE_KEY_FILE", identity);
         }
-        if identity.is_some() && io::stdin().is_terminal() && io::stderr().is_terminal() {
+        // fnox may ask for a protected identity's passphrase on the terminal,
+        // unless the user ruled prompts out (--no-input, SSHP_NO_INPUT, CI).
+        if identity.is_some()
+            && !crate::ui::no_input()
+            && io::stdin().is_terminal()
+            && io::stderr().is_terminal()
+        {
             command.stderr(Stdio::inherit());
             if let Some(value) = env::var_os("FNOX_NON_INTERACTIVE") {
                 command.env("FNOX_NON_INTERACTIVE", value);
@@ -514,20 +545,46 @@ fn ensure_repo_directory(p: &Paths, create: bool) -> Result<()> {
     if create {
         fs::create_dir_all(&p.repo).context("could not create vault repository")?;
     }
-    ensure!(
-        fs::symlink_metadata(&p.repo)
-            .context("could not inspect vault repository")?
-            .is_dir(),
-        "vault repository must be a real directory"
-    );
+    let meta = match fs::symlink_metadata(&p.repo) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(no_vault(p)),
+        meta => meta.context("could not inspect vault repository")?,
+    };
+    ensure!(meta.is_dir(), "vault repository must be a real directory");
     Ok(())
+}
+
+fn no_vault(p: &Paths) -> Exit {
+    Exit::not_found(format!(
+        "no vault at {}; run `sshp vault init` or `sshp vault clone`",
+        p.repo.display()
+    ))
+}
+
+/// The working vault file, which must exist.
+fn working(p: &Paths) -> Result<PathBuf> {
+    ensure_repo_directory(p, false)?;
+    let path = p.repo.join(FILE);
+    if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        bail!(no_vault(p));
+    }
+    Ok(path)
+}
+
+/// Whether a working vault file exists (it may still be invalid).
+pub fn exists(p: &Paths) -> bool {
+    fs::symlink_metadata(p.repo.join(FILE)).is_ok()
+}
+
+/// Parses a native age recipient (age1…).
+pub fn parse_recipient(recipient: &str) -> Result<x25519::Recipient> {
+    Ok(recipient.parse().map_err(|_| {
+        Exit::input("the vault needs a native public age recipient (age1…) for --recipient")
+    })?)
 }
 
 pub fn init(p: &Paths, recipient: &str) -> Result<()> {
     let _lock = p.lock_repo()?;
-    let recipient: x25519::Recipient = recipient
-        .parse()
-        .map_err(|_| anyhow!("init requires a native public age recipient (age1…)"))?;
+    let recipient = parse_recipient(recipient)?;
     ensure_repo_directory(p, true)?;
     let path = p.repo.join(FILE);
     match fs::symlink_metadata(&path) {
@@ -535,7 +592,7 @@ pub fn init(p: &Paths, recipient: &str) -> Result<()> {
             let (_, current) = snapshot_file(&path)?;
             ensure!(
                 current.recipient.to_string() == recipient.to_string(),
-                "vault already exists for a different age recipient"
+                Exit::input("vault already exists for a different age recipient")
             );
             return Ok(());
         }
@@ -557,13 +614,12 @@ pub fn init(p: &Paths, recipient: &str) -> Result<()> {
 }
 
 pub fn load(p: &Paths) -> Result<Vault> {
-    ensure_repo_directory(p, false)?;
-    Ok(snapshot_file(&p.repo.join(FILE))?.1.vault)
+    Ok(snapshot_file(&working(p)?)?.1.vault)
 }
 
 /// Cheap cache key for lazy OpenPGP loads; no decryption or fnox lookup.
 pub(crate) fn revision(p: &Paths) -> Result<[u8; 32]> {
-    let bytes = read_regular(&p.repo.join(FILE), MAX_VAULT, "encrypted vault", false)?;
+    let bytes = read_regular(&working(p)?, MAX_VAULT, "encrypted vault", false)?;
     Ok(digest(&bytes))
 }
 
@@ -574,8 +630,7 @@ fn digest(ciphertext: &[u8]) -> [u8; 32] {
 
 /// Decrypt the vault, with the revision of exactly the ciphertext decrypted.
 pub(crate) fn load_revision(p: &Paths) -> Result<(Vault, [u8; 32])> {
-    ensure_repo_directory(p, false)?;
-    let (bytes, snapshot) = snapshot_file(&p.repo.join(FILE))?;
+    let (bytes, snapshot) = snapshot_file(&working(p)?)?;
     Ok((snapshot.vault, digest(&bytes)))
 }
 
@@ -589,8 +644,7 @@ pub fn edit_config(p: &Paths, f: impl FnOnce(&mut String) -> Result<()>) -> Resu
 
 pub(crate) fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
     let _lock = p.lock_repo()?;
-    ensure_repo_directory(p, false)?;
-    let path = p.repo.join(FILE);
+    let path = working(p)?;
     let (_, mut snapshot) = snapshot_file(&path)?;
     f(&mut snapshot.vault)?;
     snapshot.vault.version = if snapshot.vault.gpg.is_empty() {
@@ -674,16 +728,99 @@ impl Vault {
     }
 
     fn new_key(&self, name: &str, key: &Key) -> Result<()> {
-        ensure!(valid_label(name), "invalid key label");
-        ensure!(!self.keys.contains_key(name), "key label already exists");
+        check_label(name, "key")?;
         ensure!(
-            !self
-                .keys
-                .values()
-                .any(|other| other.fingerprint == key.fingerprint),
-            "SSH key is already registered"
+            !self.keys.contains_key(name),
+            Exit::input(format!(
+                "key label {name} already exists; add --replace to change where its key is stored"
+            ))
         );
+        if let Some((label, _)) = self
+            .keys
+            .iter()
+            .find(|(_, other)| other.fingerprint == key.fingerprint)
+        {
+            bail!(Exit::input(format!(
+                "SSH key {} is already registered as {label}",
+                key.fingerprint
+            )));
+        }
         Ok(())
+    }
+
+    /// The label of a key named by label or SHA256 fingerprint.
+    fn key_label(&self, name: &str) -> Result<String> {
+        let found = if name.starts_with("SHA256:") {
+            self.keys
+                .iter()
+                .find(|(_, key)| key.fingerprint == name)
+                .map(|(label, _)| label)
+        } else {
+            self.keys.get_key_value(name).map(|(label, _)| label)
+        };
+        Ok(found
+            .ok_or_else(|| Exit::not_found(format!("no SSH key with label or fingerprint {name}")))?
+            .clone())
+    }
+
+    /// Every SSH key, ordered by label.
+    pub fn keys(&self) -> Vec<KeyInfo> {
+        self.keys
+            .iter()
+            .map(|(label, key)| key.info(label))
+            .collect()
+    }
+
+    /// A key by label or SHA256 fingerprint.
+    pub fn key(&self, name: &str) -> Result<KeyInfo> {
+        let label = self.key_label(name)?;
+        Ok(self.keys[&label].info(&label))
+    }
+}
+
+/// Fails with exit code 2 unless `label` is a valid key or GPG label.
+pub(crate) fn check_label(label: &str, kind: &str) -> Result<()> {
+    ensure!(
+        valid_label(label),
+        Exit::input(format!(
+            "invalid {kind} label {label:?}: use up to 64 letters, digits, '-', '_' or '.', \
+             starting with a letter or digit"
+        ))
+    );
+    Ok(())
+}
+
+/// What `key list`, `key show` and `--json` report about an SSH key. No
+/// secret, provider reference or fnox secret name.
+#[derive(Clone, Debug, Serialize)]
+pub struct KeyInfo {
+    pub label: String,
+    /// OpenSSH algorithm name: ssh-ed25519 or ssh-rsa.
+    pub algorithm: String,
+    pub bits: usize,
+    pub fingerprint: String,
+    pub hosts: Vec<String>,
+    /// age (encrypted in the vault), fnox (external secret) or legacy.
+    pub storage: &'static str,
+    /// The OpenSSH public key line, without a comment.
+    pub public_key: String,
+}
+
+impl KeyInfo {
+    pub fn storage_text(&self) -> &'static str {
+        match self.storage {
+            "age" => "encrypted in Git (age)",
+            "fnox" => "external (fnox)",
+            _ => "legacy (needs key import --replace)",
+        }
+    }
+
+    pub fn type_text(&self) -> String {
+        match self.algorithm.as_str() {
+            "ssh-ed25519" => "ED25519".into(),
+            "ssh-rsa" => format!("RSA {}", self.bits),
+            other => other.to_owned(),
+        }
     }
 }
 
@@ -715,7 +852,7 @@ pub(crate) fn resolve_fnox_secret(secret: &str, max: usize) -> Result<Zeroizing<
     if let Some(identity) = crate::settings::load()?.age_key_file {
         cmd.env("FNOX_AGE_KEY_FILE", identity);
     }
-    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+    if crate::ui::no_input() || !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
         cmd.arg("--non-interactive")
             .stdin(Stdio::null())
             .stderr(Stdio::null());
@@ -743,6 +880,26 @@ fn resolve_fnox_key(secret: &str) -> Result<PrivateKey> {
 }
 
 impl Key {
+    fn info(&self, label: &str) -> KeyInfo {
+        // Validated on load: the public key parses and is Ed25519 or RSA.
+        let public = PublicKey::from_openssh(&self.public).ok();
+        KeyInfo {
+            label: label.to_owned(),
+            algorithm: public
+                .as_ref()
+                .map_or_else(String::new, |k| k.algorithm().as_str().to_owned()),
+            bits: public.as_ref().map_or(0, key_bits),
+            fingerprint: self.fingerprint.clone(),
+            hosts: self.hosts.clone(),
+            storage: match self.source {
+                Source::Age { .. } => "age",
+                Source::Fnox { .. } => "fnox",
+                Source::Provider { .. } => "legacy",
+            },
+            public_key: self.public.clone(),
+        }
+    }
+
     fn from_material(key: &PrivateKey, source: Source) -> Result<Self> {
         let (public, fingerprint) = public_metadata(key.public_key())?;
         Ok(Self {
@@ -805,7 +962,10 @@ impl Key {
             Source::Age { pem } => parse_private(pem.as_str().as_bytes())?,
             Source::Fnox { secret } => resolve_fnox_key(secret)?,
             Source::Provider { .. } => {
-                bail!("legacy provider key; use sshp key relink LABEL --fnox-secret NAME")
+                bail!(
+                    "legacy provider key; move it with \
+                     `sshp key import LABEL --fnox-secret NAME --replace`"
+                )
             }
         };
         ensure!(
@@ -827,13 +987,9 @@ fn public_metadata(key: &PublicKey) -> Result<(String, String)> {
         acceptable_algorithm(key.algorithm()),
         "only Ed25519 and RSA SSH keys are supported"
     );
-    if let Some(rsa) = key.key_data().rsa() {
-        let modulus = rsa.n.as_positive_bytes().unwrap_or_default();
-        let bits = modulus.first().map_or(0, |first| {
-            modulus.len() * 8 - first.leading_zeros() as usize
-        });
+    if key.key_data().rsa().is_some() {
         ensure!(
-            (2048..=8192).contains(&bits),
+            (2048..=8192).contains(&key_bits(key)),
             "RSA SSH keys must have a 2048–8192 bit modulus"
         );
     }
@@ -843,6 +999,19 @@ fn public_metadata(key: &PublicKey) -> Result<(String, String)> {
         .to_openssh()
         .map_err(|_| anyhow!("could not encode SSH public key"))?;
     Ok((public, key.fingerprint(HashAlg::Sha256).to_string()))
+}
+
+/// RSA modulus size; 256 for Ed25519.
+fn key_bits(key: &PublicKey) -> usize {
+    match key.key_data().rsa() {
+        Some(rsa) => {
+            let modulus = rsa.n.as_positive_bytes().unwrap_or_default();
+            modulus.first().map_or(0, |first| {
+                modulus.len() * 8 - first.leading_zeros() as usize
+            })
+        }
+        None => 256,
+    }
 }
 
 fn parse_private(bytes: &[u8]) -> Result<PrivateKey> {
@@ -909,115 +1078,84 @@ pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<Str
     Ok((config, keys, pins))
 }
 
-#[derive(Subcommand)]
-pub enum VaultCommand {
-    /// Export an encrypted, validated copy. Use - for stdout.
-    Export { file: PathBuf },
-    /// Verify and atomically install an encrypted vault. Use - for stdin.
-    Import { file: PathBuf },
-}
-
-#[derive(Subcommand)]
-pub enum KeyCommand {
-    /// Import an OpenSSH private key from a file, or from stdin with -.
-    Import {
-        name: String,
-        file: PathBuf,
-        /// Read the key passphrase from stdin instead of using a hidden prompt.
-        #[arg(long)]
-        passphrase_stdin: bool,
-    },
-    /// Register a named secret from the local fnox config and pin its public key.
-    Add {
-        name: String,
-        #[arg(long)]
-        fnox_secret: String,
-    },
-    /// Move an existing label to a fnox secret with the same public key; keep its hosts.
-    Relink {
-        name: String,
-        #[arg(long)]
-        fnox_secret: String,
-    },
-    /// List key labels, fingerprints, hosts, and source types (not references).
-    List,
-    /// Delete a key from the vault; does not delete any external item.
-    #[command(alias = "remove")]
-    Delete { name: String },
-    /// Associate a key (by label or SHA256 fingerprint) with literal SSH host aliases.
-    Associate {
-        name: String,
-        #[arg(required = true, num_args = 1..)]
-        hosts: Vec<String>,
-    },
-    /// Remove associations for a key selected by label or SHA256 fingerprint.
-    Disassociate {
-        name: String,
-        #[arg(required = true, num_args = 1..)]
-        hosts: Vec<String>,
-    },
-}
-
-pub fn vault_cmd(p: &Paths, command: VaultCommand) -> Result<()> {
-    match command {
-        VaultCommand::Export { file } => {
-            ensure_repo_directory(p, false)?;
-            let (bytes, _) = snapshot_file(&p.repo.join(FILE))?;
-            if file == Path::new("-") {
-                io::stdout().lock().write_all(&bytes)?;
-                Ok(())
-            } else {
-                atomic_write(&file, &bytes, false)
-            }
-        }
-        VaultCommand::Import { file } => {
-            let _lock = p.lock_repo()?;
-            let bytes = if file == Path::new("-") {
-                let bytes = bounded_read(io::stdin().lock(), MAX_VAULT, "encrypted vault")?;
-                open_snapshot(&bytes)?;
-                bytes
-            } else {
-                snapshot_file(&file)?.0
-            };
-            ensure_repo_directory(p, true)?;
-            atomic_write(&p.repo.join(FILE), &bytes, true)
-        }
-    }
-}
-
-fn hidden(prompt: &str, stdin: bool, max: usize) -> Result<Zeroizing<String>> {
-    if !stdin {
-        let value = Zeroizing::new(
-            rpassword::prompt_password(prompt).context("could not read hidden input")?,
-        );
-        ensure!(value.len() <= max, "hidden input is too large");
-        return Ok(value);
-    }
-    let mut bytes = bounded_read(io::stdin().lock(), max + 2, "hidden input from stdin")?;
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-        if bytes.last() == Some(&b'\r') {
-            bytes.pop();
-        }
-    }
-    ensure!(bytes.len() <= max, "hidden input is too large");
-    let text = std::str::from_utf8(&bytes).map_err(|_| anyhow!("hidden input must be UTF-8"))?;
-    Ok(Zeroizing::new(text.to_owned()))
-}
-
-fn read_private(file: &Path, passphrase_stdin: bool) -> Result<PrivateKey> {
-    let bytes = if file == Path::new("-") {
-        ensure!(
-            !passphrase_stdin,
-            "key and passphrase cannot both be read from stdin"
-        );
-        bounded_read(io::stdin().lock(), MAX_KEY, "SSH key from stdin")?
+/// Writes an encrypted, validated copy of the working vault; `-` is stdout.
+pub fn export(p: &Paths, file: &Path) -> Result<()> {
+    let (bytes, _) = snapshot_file(&working(p)?)?;
+    if file == Path::new("-") {
+        io::stdout().lock().write_all(&bytes)?;
+        Ok(())
     } else {
-        read_regular(file, MAX_KEY, "SSH key file", true)?
+        atomic_write(file, &bytes, false).map_err(|e| {
+            if e.to_string() == "vault destination already exists" {
+                Exit::input(format!(
+                    "{} already exists; choose a new file",
+                    file.display()
+                ))
+                .into()
+            } else {
+                e
+            }
+        })
+    }
+}
+
+/// Validates an encrypted vault file (`-` is stdin) with this machine's
+/// identity, then installs it as the working vault. `confirm` runs before an
+/// existing working vault is replaced.
+pub fn import(p: &Paths, file: &Path, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
+    let bytes = if file == Path::new("-") {
+        let bytes = bounded_read(io::stdin().lock(), MAX_VAULT, "encrypted vault")?;
+        open_snapshot(&bytes)?;
+        bytes
+    } else {
+        if fs::symlink_metadata(file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            bail!(Exit::not_found(format!(
+                "{} does not exist",
+                file.display()
+            )));
+        }
+        snapshot_file(file)?.0
     };
-    let key = parse_private(&bytes)?;
+    if exists(p) {
+        confirm()?;
+    }
+    let _lock = p.lock_repo()?;
+    ensure_repo_directory(p, true)?;
+    atomic_write(&p.repo.join(FILE), &bytes, true)
+}
+
+/// The SSH keys in the vault.
+pub fn keys(p: &Paths) -> Result<Vec<KeyInfo>> {
+    Ok(load(p)?.keys())
+}
+
+/// Reads a private key file, or stdin for `-`.
+pub fn read_key_file(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    if file == Path::new("-") {
+        return bounded_read(io::stdin().lock(), MAX_KEY, "SSH key from stdin");
+    }
+    if fs::symlink_metadata(file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        bail!(Exit::not_found(format!(
+            "{} does not exist",
+            file.display()
+        )));
+    }
+    read_regular(file, MAX_KEY, "SSH key file", true)
+}
+
+/// Decodes an OpenSSH private key. A protected key uses `given`, else asks
+/// `passphrase`; `given` for an unprotected key is an error.
+pub fn decode_private(
+    bytes: &[u8],
+    given: Option<Zeroizing<String>>,
+    passphrase: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<PrivateKey> {
+    let key = parse_private(bytes).map_err(|e| Exit::input(format!("{e:#}")))?;
     if !key.is_encrypted() {
-        ensure!(!passphrase_stdin, "SSH key does not require a passphrase");
+        ensure!(
+            given.is_none(),
+            Exit::input("SSH key does not require a passphrase")
+        );
         return Ok(key);
     }
     ensure!(
@@ -1030,111 +1168,133 @@ fn read_private(file: &Path, passphrase_stdin: bool) -> Result<PrivateKey> {
         ),
         "SSH key uses an unsupported passphrase work factor"
     );
-    let passphrase = hidden("SSH key passphrase: ", passphrase_stdin, MAX_PASSPHRASE)?;
+    let passphrase = match given {
+        Some(given) => given,
+        None => passphrase()?,
+    };
     let key = key.decrypt(passphrase.as_bytes()).map_err(|_| {
-        anyhow!("could not decrypt SSH key (wrong passphrase or unsupported format)")
+        Exit::input("could not decrypt SSH key (wrong passphrase or unsupported format)")
     })?;
     validate_keypair(&key)?;
     Ok(key)
 }
 
-pub fn key_cmd(p: &Paths, command: KeyCommand) -> Result<()> {
-    match command {
-        KeyCommand::Import {
-            name,
-            file,
-            passphrase_stdin,
-        } => {
-            let key = read_private(&file, passphrase_stdin)?;
-            let (public, fingerprint) = public_metadata(key.public_key())?;
-            let pem = Secret(normalized_pem(key)?);
-            mutate(p, |vault| {
-                let key = Key {
-                    public,
-                    fingerprint,
-                    hosts: Vec::new(),
-                    source: Source::Age { pem },
-                };
-                vault.new_key(&name, &key)?;
-                vault.keys.insert(name, key);
-                Ok(())
-            })
-        }
-        KeyCommand::Add { name, fnox_secret } => {
-            let material = resolve_fnox_key(&fnox_secret)?;
-            let key = Key::from_material(
-                &material,
-                Source::Fnox {
-                    secret: fnox_secret,
-                },
-            )?;
-            mutate(p, |vault| {
-                vault.new_key(&name, &key)?;
-                vault.keys.insert(name, key);
-                Ok(())
-            })
-        }
-        KeyCommand::Relink { name, fnox_secret } => {
-            let material = resolve_fnox_key(&fnox_secret)?;
-            mutate(p, |vault| {
-                let key = vault.keys.get_mut(&name).context("unknown key")?;
-                key.check_material(&material)?;
-                key.source = Source::Fnox {
-                    secret: fnox_secret,
-                };
-                Ok(())
-            })
-        }
-        KeyCommand::List => {
-            let vault = load(p)?;
-            let mut out = io::stdout().lock();
-            for (name, key) in &vault.keys {
-                let source = match &key.source {
-                    Source::Age { .. } => "encrypted in Git (age)",
-                    Source::Fnox { .. } => "external (fnox)",
-                    Source::Provider { .. } => "legacy (needs key relink)",
-                };
-                writeln!(
-                    out,
-                    "{name}\t{}\t{source}\t{}",
-                    key.fingerprint,
-                    key.hosts.join(",")
-                )?;
-            }
-            Ok(())
-        }
-        KeyCommand::Delete { name } => mutate(p, |vault| {
-            vault.keys.remove(&name).context("unknown key")?;
-            Ok(())
-        }),
-        KeyCommand::Associate { name, hosts } => associate(p, &name, hosts, true),
-        KeyCommand::Disassociate { name, hosts } => associate(p, &name, hosts, false),
+/// Resolves a private key from a named secret in the local fnox config.
+pub fn fnox_key(secret: &str) -> Result<PrivateKey> {
+    validate_secret_name(secret).map_err(|e| Exit::input(e.to_string()))?;
+    resolve_fnox_key(secret)
+}
+
+/// Where a key's private half lives.
+pub enum Storage {
+    /// Encrypted inside the vault.
+    Age,
+    /// In the named secret of each machine's local fnox config.
+    Fnox(String),
+}
+
+impl Storage {
+    fn source(self, key: &PrivateKey) -> Result<Source> {
+        Ok(match self {
+            Self::Age => Source::Age {
+                pem: Secret(normalized_pem(key.clone())?),
+            },
+            Self::Fnox(secret) => Source::Fnox { secret },
+        })
     }
 }
 
-fn associate(p: &Paths, name: &str, hosts: Vec<String>, add: bool) -> Result<()> {
-    ensure!(
-        !hosts.is_empty() && hosts.iter().all(|host| valid_host(host)),
-        "host associations must be literal SSH aliases, not patterns or options"
-    );
+/// Adds a new key under `label`.
+pub fn add_key(p: &Paths, label: &str, key: &PrivateKey, storage: Storage) -> Result<KeyInfo> {
+    check_label(label, "key")?;
+    let record = Key::from_material(key, storage.source(key)?)?;
+    let mut info = None;
     mutate(p, |vault| {
-        let key = if name.starts_with("SHA256:") {
-            vault.keys.values_mut().find(|key| key.fingerprint == name)
-        } else {
-            vault.keys.get_mut(name)
-        }
-        .context("unknown SSH key label or SHA256 fingerprint")?;
+        vault.new_key(label, &record)?;
+        info = Some(record.info(label));
+        vault.keys.insert(label.to_owned(), record);
+        Ok(())
+    })?;
+    Ok(info.expect("set by mutate"))
+}
+
+/// Moves an existing key to different storage. The key must match the one
+/// pinned for the label; label and host links stay. `confirm` sees the key
+/// before anything changes.
+pub fn replace_key(
+    p: &Paths,
+    name: &str,
+    key: &PrivateKey,
+    storage: Storage,
+    confirm: impl FnOnce(&KeyInfo) -> Result<()>,
+) -> Result<KeyInfo> {
+    let source = storage.source(key)?;
+    let mut info = None;
+    mutate(p, |vault| {
+        let label = vault.key_label(name)?;
+        let record = vault.keys.get_mut(&label).expect("label exists");
+        record.check_material(key)?;
+        confirm(&record.info(&label))?;
+        record.source = source;
+        info = Some(record.info(&label));
+        Ok(())
+    })?;
+    Ok(info.expect("set by mutate"))
+}
+
+/// Removes a key (by label or fingerprint) after `confirm` accepts it.
+pub fn remove_key(
+    p: &Paths,
+    name: &str,
+    confirm: impl FnOnce(&KeyInfo) -> Result<()>,
+) -> Result<KeyInfo> {
+    let mut info = None;
+    mutate(p, |vault| {
+        let label = vault.key_label(name)?;
+        let removed = vault.keys[&label].info(&label);
+        confirm(&removed)?;
+        vault.keys.remove(&label);
+        info = Some(removed);
+        Ok(())
+    })?;
+    Ok(info.expect("set by mutate"))
+}
+
+/// Fails with exit code 2 unless every host is a literal SSH alias.
+pub fn check_hosts(hosts: &[String]) -> Result<()> {
+    if let Some(host) = hosts.iter().find(|host| !valid_host(host)) {
+        bail!(Exit::input(format!(
+            "{host:?} is not a literal SSH host alias (letters, digits, '-', '_' and '.'; \
+             no patterns or options)"
+        )));
+    }
+    ensure!(
+        !hosts.is_empty(),
+        Exit::input("name at least one host alias")
+    );
+    Ok(())
+}
+
+/// Links (or unlinks) a key, by label or fingerprint, to literal host aliases.
+pub fn link_hosts(p: &Paths, name: &str, hosts: &[String], link: bool) -> Result<KeyInfo> {
+    check_hosts(hosts)?;
+    let mut info = None;
+    mutate(p, |vault| {
+        let label = vault.key_label(name)?;
+        let key = vault.keys.get_mut(&label).expect("label exists");
         for host in hosts {
-            if let Some(index) = key.hosts.iter().position(|h| h.eq_ignore_ascii_case(&host)) {
-                if !add {
+            match key.hosts.iter().position(|h| h.eq_ignore_ascii_case(host)) {
+                Some(index) if !link => {
                     key.hosts.remove(index);
                 }
-            } else if add {
-                key.hosts.push(host);
+                None if link => key.hosts.push(host.clone()),
+                _ => {}
             }
         }
+        info = Some(key.info(&label));
         Ok(())
-    })
+    })?;
+    Ok(info.expect("set by mutate"))
 }
 
 #[cfg(test)]
