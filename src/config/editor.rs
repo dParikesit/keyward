@@ -123,11 +123,20 @@ impl App {
 
     fn save(&mut self, p: &Paths) -> Result<()> {
         if self.dirty() {
-            vault::edit_config(p, |current| {
-                replace_if_current(current, &self.original, &self.draft)
+            let ((), refreshed) = vault::change(p, |vault| {
+                replace_if_current(&mut vault.config, &self.original, &self.draft)
             })?;
             self.original.clone_from(&self.draft);
-            self.notice = "Saved to the encrypted vault.".into();
+            self.notice = match refreshed {
+                crate::agent::Refreshed::Updated(_) => {
+                    "Saved to the encrypted vault; the unlocked agent has it.".into()
+                }
+                crate::agent::Refreshed::Failed(reason) => format!(
+                    "Saved to the encrypted vault; the agent did not take it ({reason}); run kw \
+                     agent unlock."
+                ),
+                _ => "Saved to the encrypted vault.".into(),
+            };
         } else {
             self.notice = "No changes to save.".into();
         }

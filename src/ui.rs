@@ -201,6 +201,57 @@ impl Ui {
         }
     }
 
+    /// One of `choices`, by number; Enter takes the choice at index
+    /// `default`. Returns the index. Only for a terminal session.
+    pub fn menu(&self, prompt: &str, choices: &[Choice], default: usize) -> Result<usize> {
+        if !self.interactive || choices.is_empty() {
+            bail!(Exit::input(format!("{prompt}: needs a terminal")));
+        }
+        let default = default.min(choices.len() - 1);
+        let width = choices.iter().map(|c| c.value.len()).max().unwrap_or(0);
+        let mut err = io::stderr().lock();
+        writeln!(err, "{prompt}:")?;
+        for (i, choice) in choices.iter().enumerate() {
+            let line = format!("  {:>2}) {:width$}  {}", i + 1, choice.value, choice.detail);
+            writeln!(err, "{}", line.trim_end())?;
+        }
+        drop(err);
+        let hint = format!("Number [1-{}, Enter for {}]: ", choices.len(), default + 1);
+        loop {
+            let answer = self.ask(&hint)?;
+            if answer.is_empty() {
+                return Ok(default);
+            }
+            if let Ok(n) = answer.parse::<usize>()
+                && (1..=choices.len()).contains(&n)
+            {
+                return Ok(n - 1);
+            }
+            eprintln!("Choose one of the listed numbers.");
+        }
+    }
+
+    /// A yes-or-no question; Enter takes `default`. Only for a terminal
+    /// session (use `confirm` for steps that need --yes without one).
+    pub fn yes_no(&self, question: &str, default: bool) -> Result<bool> {
+        if !self.interactive {
+            bail!(Exit::input(format!("{question} needs a terminal")));
+        }
+        let hint = if default { "[Y/n]" } else { "[y/N]" };
+        loop {
+            match self
+                .ask(&format!("{question} {hint} "))?
+                .to_lowercase()
+                .as_str()
+            {
+                "" => return Ok(default),
+                "y" | "yes" => return Ok(true),
+                "n" | "no" => return Ok(false),
+                _ => eprintln!("Answer y or n."),
+            }
+        }
+    }
+
     /// Ask before a destructive or replacing step. `action` completes "Do you
     /// want to …", e.g. "remove SSH key work". Without a terminal, `yes` must
     /// be set; a declined prompt changes nothing and fails.

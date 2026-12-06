@@ -5,6 +5,7 @@ mod agent;
 mod gpg;
 mod host;
 mod key;
+mod pubkey;
 mod settings;
 mod vault;
 

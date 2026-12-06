@@ -22,49 +22,8 @@ use std::{
 };
 
 mod editor;
+pub mod hosts;
 pub use editor::tui;
-
-/// Reads an OpenSSH config file (`-` is stdin) as editor text.
-pub fn read_source(file: &Path) -> Result<String> {
-    let bytes = if file == Path::new("-") {
-        let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
-            .read_to_end(&mut bytes)
-            .context("read SSH config from stdin")?;
-        bytes
-    } else {
-        match fs::read(file) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                bail!(Exit::not_found(format!(
-                    "{} does not exist",
-                    file.display()
-                )))
-            }
-            bytes => bytes.with_context(|| format!("read SSH config from {}", file.display()))?,
-        }
-    };
-    Ok(crate::source::from_bytes(&bytes))
-}
-
-/// Replaces the whole configuration with `text`. `confirm` sees the number
-/// of current and new entries before a non-empty, different configuration
-/// is replaced. Returns the new number of entries.
-pub fn import(
-    p: &Paths,
-    text: String,
-    confirm: impl FnOnce(usize, usize) -> Result<()>,
-) -> Result<usize> {
-    let count = blocks(&text).len();
-    vault::edit_config(p, |config| {
-        if !config.is_empty() && *config != text {
-            confirm(blocks(config).len(), count)?;
-        }
-        *config = text;
-        Ok(())
-    })?;
-    Ok(count)
-}
 
 /// One numbered entry of the configuration, as `host list` shows it.
 #[derive(Debug, Serialize)]

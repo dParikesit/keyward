@@ -61,7 +61,7 @@ fn sorted(mut keys: Vec<&str>) -> Vec<&str> {
     keys
 }
 
-const KEY_FIELDS: [&str; 7] = [
+const KEY_FIELDS: [&str; 9] = [
     "label",
     "algorithm",
     "bits",
@@ -69,6 +69,8 @@ const KEY_FIELDS: [&str; 7] = [
     "hosts",
     "storage",
     "public_key",
+    "comment",
+    "replaces",
 ];
 const GPG_FIELDS: [&str; 7] = [
     "label",
@@ -342,13 +344,17 @@ fn destructive_commands_need_yes_and_change_nothing_without_it() {
     env.ok(&["vault", "export", text(&backup)]);
     let other = env.path("other_config");
     fs::write(&other, "Host other\n").unwrap();
+    let changed = env.path("changed_config");
+    fs::write(&changed, "Host work\n    HostName elsewhere.example\n").unwrap();
     let file = env.path("work_ed25519");
     fs::write(&file, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
     let before = env.vault_bytes();
     let refusals: &[&[&str]] = &[
-        &["key", "rm", "work"],
+        &["key", "rm", "work", "--unlink"],
         &["gpg", "rm", "release"],
-        &["host", "import", text(&other)],
+        &["host", "import", text(&other), "--replace"],
+        &["host", "import", text(&changed)],
+        &["host", "rm", "work"],
         &["vault", "import", text(&backup)],
         &["key", "import", "work", text(&file), "--replace"],
     ];
@@ -356,16 +362,25 @@ fn destructive_commands_need_yes_and_change_nothing_without_it() {
         env.fails(args, 2, "pass --yes");
         assert_eq!(env.vault_bytes(), before, "{args:?} changed the vault");
     }
-    env.ok(&["key", "rm", "work", "--yes"]);
+    // A linked key also needs --unlink, even with --yes.
+    env.fails(&["key", "rm", "work", "--yes"], 2, "pass --unlink");
+    assert_eq!(env.vault_bytes(), before);
+    env.ok(&["key", "rm", "work", "--yes", "--unlink"]);
     env.ok(&["gpg", "rm", "release", "-y"]);
     assert_eq!(env.json(&["key", "list"])["keys"], serde_json::json!([]));
-    env.ok(&["host", "import", text(&other), "--yes"]);
+    env.ok(&["host", "import", text(&other), "--replace", "--yes"]);
     assert_eq!(env.ok(&["host", "export"]), "Host other\n");
     env.ok(&["vault", "import", text(&backup), "--yes"]);
     assert_eq!(env.vault_bytes(), fs::read(&backup).unwrap());
     let moved = env.json(&["key", "import", "work", text(&file), "--replace", "--yes"]);
     assert_eq!(moved["storage"], "age");
     assert_eq!(moved["hosts"], serde_json::json!(["work"]));
+    // Merging a changed entry replaces the vault's once confirmed.
+    env.ok(&["host", "import", text(&changed), "--yes"]);
+    assert!(
+        env.ok(&["host", "export"])
+            .contains("HostName elsewhere.example")
+    );
 }
 
 #[test]
@@ -397,7 +412,15 @@ fn a_vault_saved_by_sshp_opens_as_is_and_is_saved_as_keyward_vault() {
     assert_eq!(env.vault_bytes(), former.as_bytes());
 
     // The next save writes the record as KEYWARD_VAULT, with the same contents.
-    env.ok(&["host", "link", "work", "spare", "--key", "work"]);
+    env.ok(&[
+        "host",
+        "add",
+        "spare",
+        "--hostname",
+        "spare.example",
+        "--key",
+        "work",
+    ]);
     let saved = String::from_utf8(env.vault_bytes()).unwrap();
     assert!(
         saved.contains(header) && !saved.contains("SSHP_VAULT"),
@@ -469,11 +492,13 @@ fn json_output_follows_the_documented_schema() {
     let imported = env.json(&["key", "import", "second", text(&file)]);
     assert_eq!(fields(&imported), sorted(KEY_FIELDS.to_vec()));
     assert_eq!(imported["hosts"], serde_json::json!([]));
+    env.ok(&["host", "add", "a.example", "--hostname", "a.example"]);
+    env.ok(&["host", "add", "b", "--hostname", "b.example"]);
     let linked = env.json(&["host", "link", "a.example", "b", "--key", "second"]);
     assert_eq!(linked["hosts"], serde_json::json!(["a.example", "b"]));
     let unlinked = env.json(&["host", "unlink", "b", "--key", "second"]);
     assert_eq!(unlinked["hosts"], serde_json::json!(["a.example"]));
-    let removed = env.json(&["key", "rm", "second", "--yes"]);
+    let removed = env.json(&["key", "rm", "second", "--yes", "--unlink"]);
     assert_eq!(fields(&removed), ["removed"]);
     assert_eq!(removed["removed"]["label"], "second");
 

@@ -23,11 +23,14 @@ use ssh_key::{Algorithm, HashAlg, Kdf, LineEnding, PrivateKey, PublicKey};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use crate::{Identity, Paths, error::Exit};
+use crate::{Identity, Paths, agent::Refreshed, error::Exit};
 
 const FILE: &str = "vault.toml";
 const SSH_VERSION: u32 = 2;
 const GPG_VERSION: u32 = 3;
+/// A key with a comment (`key new`) or a pending rotation (`key rotate`).
+const KEY_META_VERSION: u32 = 4;
+const MAX_COMMENT: usize = 256;
 const MAX_RECORD: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_VAULT: usize = 12 * 1024 * 1024;
 const MAX_CONFIG: usize = 1024 * 1024;
@@ -183,8 +186,25 @@ where
 struct Key {
     public: String,
     fingerprint: String,
+    /// The host aliases the key is offered for. Every host change keeps them
+    /// to aliases the configuration defines (older vaults may still dangle).
     hosts: Vec<String>,
     source: Source,
+    /// The public key's comment, given to `key new --comment`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
+    /// While `key rotate` is in progress: the key this one replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<Replaced>,
+}
+
+/// The key a rotation replaces: its label, and its fingerprint, so that a
+/// different key that took the label meanwhile is never retired instead.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replaced {
+    label: String,
+    fingerprint: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -681,12 +701,68 @@ pub fn edit_config(p: &Paths, f: impl FnOnce(&mut String) -> Result<()>) -> Resu
 }
 
 pub(crate) fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
+    save(p, f, |_| {})
+}
+
+/// Like `mutate`, for SSH host and key changes: returns what `f` returned
+/// and what an unlocked agent did with the saved vault (see
+/// `agent::refresh`), which it gets without the vault being decrypted
+/// again.
+pub(crate) fn change<T>(
+    p: &Paths,
+    f: impl FnOnce(&mut Vault) -> Result<T>,
+) -> Result<(T, Refreshed)> {
+    change_providing(p, &[], f)
+}
+
+/// Like `change`; the agent also gets the private halves of `keys`, which
+/// this process holds (keys just resolved from fnox, which the agent may
+/// not hold yet).
+pub(crate) fn change_providing<T>(
+    p: &Paths,
+    keys: &[&PrivateKey],
+    f: impl FnOnce(&mut Vault) -> Result<T>,
+) -> Result<(T, Refreshed)> {
+    let mut out = None;
+    let mut refreshed = None;
+    save(
+        p,
+        |vault| {
+            out = Some(f(vault)?);
+            Ok(())
+        },
+        |vault| {
+            // Still under the vault lock: agents get changes in the order
+            // they were saved, never an older snapshot after a newer one.
+            let mut snapshot = vault.agent_snapshot();
+            let provided = keys.iter().try_for_each(|key| snapshot.provide(key));
+            refreshed = Some(match provided {
+                Ok(()) => crate::agent::refresh(p, &snapshot),
+                Err(e) => Refreshed::Failed(format!("{e:#}")),
+            });
+        },
+    )?;
+    Ok((
+        out.expect("set by save"),
+        refreshed.expect("set after saving"),
+    ))
+}
+
+/// Applies `f` to the working vault, saves it, and runs `after` with the
+/// saved vault before the vault lock is released.
+fn save(
+    p: &Paths,
+    f: impl FnOnce(&mut Vault) -> Result<()>,
+    after: impl FnOnce(&Vault),
+) -> Result<()> {
     let _lock = p.lock_repo()?;
     let path = working(p)?;
     let (_, mut snapshot) = snapshot_file(&path)?;
     forget();
     f(&mut snapshot.vault)?;
-    snapshot.vault.version = if snapshot.vault.gpg.is_empty() {
+    snapshot.vault.version = if snapshot.vault.uses_key_metadata() {
+        KEY_META_VERSION
+    } else if snapshot.vault.gpg.is_empty() {
         SSH_VERSION
     } else {
         GPG_VERSION
@@ -696,7 +772,9 @@ pub(crate) fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Res
             |key| matches!(&key.source, Source::Provider { provider, .. } if provider == label),
         )
     });
-    atomic_write(&path, seal(&snapshot)?.as_bytes(), true)
+    atomic_write(&path, seal(&snapshot)?.as_bytes(), true)?;
+    after(&snapshot.vault);
+    Ok(())
 }
 
 pub(crate) fn valid_label(label: &str) -> bool {
@@ -731,10 +809,18 @@ fn acceptable_algorithm(algorithm: Algorithm) -> bool {
 }
 
 impl Vault {
+    /// Whether a key has a comment or a pending rotation (schema v4).
+    fn uses_key_metadata(&self) -> bool {
+        self.keys
+            .values()
+            .any(|key| key.comment.is_some() || key.replaces.is_some())
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=GPG_VERSION).contains(&self.version)
-                && (self.gpg.is_empty() || self.version >= GPG_VERSION),
+            (1..=KEY_META_VERSION).contains(&self.version)
+                && (self.gpg.is_empty() || self.version >= GPG_VERSION)
+                && (!self.uses_key_metadata() || self.version >= KEY_META_VERSION),
             "unsupported vault schema version"
         );
         ensure!(
@@ -757,6 +843,10 @@ impl Vault {
         fingerprints.clear();
         for (name, key) in &self.keys {
             ensure!(valid_label(name), "invalid key label");
+            ensure!(
+                key.replaces.as_ref().is_none_or(|r| r.label != *name),
+                "an SSH key cannot replace itself"
+            );
             key.validate(self)?;
             ensure!(
                 fingerprints.insert(&key.fingerprint),
@@ -771,7 +861,8 @@ impl Vault {
         ensure!(
             !self.keys.contains_key(name),
             Exit::input(format!(
-                "key label {name} already exists; add --replace to change where its key is stored"
+                "key label {name} already exists; choose another label (to move this key to \
+                 other storage, use key import with --replace)"
             ))
         );
         if let Some((label, _)) = self
@@ -815,6 +906,430 @@ impl Vault {
         let label = self.key_label(name)?;
         Ok(self.keys[&label].info(&label))
     }
+
+    /// The key with this fingerprint, if the vault has it.
+    pub fn key_by_fingerprint(&self, fingerprint: &str) -> Option<KeyInfo> {
+        self.keys
+            .iter()
+            .find(|(_, key)| key.fingerprint == fingerprint)
+            .map(|(label, key)| key.info(label))
+    }
+
+    /// Whether a key has this label.
+    pub fn has_label(&self, label: &str) -> bool {
+        self.keys.contains_key(label)
+    }
+
+    /// The keys linked to a host alias (case-insensitively).
+    pub fn linked(&self, alias: &str) -> Vec<KeyInfo> {
+        self.keys
+            .iter()
+            .filter(|(_, key)| key.hosts.iter().any(|h| h.eq_ignore_ascii_case(alias)))
+            .map(|(label, key)| key.info(label))
+            .collect()
+    }
+
+    /// Whether the SSH configuration names `alias` on a Host line.
+    pub fn defines(&self, alias: &str) -> bool {
+        crate::config::aliases(&self.config)
+            .iter()
+            .any(|defined| defined.eq_ignore_ascii_case(alias))
+    }
+
+    /// Fails with exit code 5 unless the configuration defines every alias.
+    pub(crate) fn check_defined(&self, hosts: &[String]) -> Result<()> {
+        if let Some(host) = hosts.iter().find(|host| !self.defines(host)) {
+            bail!(Exit::not_found(format!(
+                "no Host line names {host}; add it first with `kw host add {host}`"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Adds a key under a new label, linked to `hosts` (which must be defined).
+    pub(crate) fn insert_key(
+        &mut self,
+        label: &str,
+        key: &PrivateKey,
+        storage: Storage,
+        comment: Option<String>,
+        hosts: &[String],
+    ) -> Result<KeyInfo> {
+        check_label(label, "key")?;
+        if let Some(comment) = &comment {
+            check_comment(comment)?;
+        }
+        check_hosts_or_none(hosts)?;
+        self.check_defined(hosts)?;
+        let mut record = Key::from_material(key, storage.source(key)?)?;
+        record.comment = comment;
+        self.new_key(label, &record)?;
+        for host in hosts {
+            if !record.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                record.hosts.push(host.clone());
+            }
+        }
+        let info = record.info(label);
+        self.keys.insert(label.to_owned(), record);
+        Ok(info)
+    }
+
+    /// Links (or unlinks) a key, by label or fingerprint, to literal host
+    /// aliases. Linking needs an alias the configuration defines (exit 5);
+    /// unlinking also clears links an older vault left dangling.
+    pub(crate) fn link(&mut self, name: &str, hosts: &[String], link: bool) -> Result<KeyInfo> {
+        check_hosts(hosts)?;
+        let label = self.key_label(name)?;
+        if link {
+            self.check_defined(hosts)?;
+        }
+        let key = self.keys.get_mut(&label).expect("label exists");
+        for host in hosts {
+            match key.hosts.iter().position(|h| h.eq_ignore_ascii_case(host)) {
+                Some(index) if !link => {
+                    key.hosts.remove(index);
+                }
+                None if link => key.hosts.push(host.clone()),
+                _ => {}
+            }
+        }
+        Ok(key.info(&label))
+    }
+
+    /// Follows a host rename: links to `old` now name `new`.
+    pub(crate) fn rename_links(&mut self, old: &str, new: &str) {
+        for key in self.keys.values_mut() {
+            for host in &mut key.hosts {
+                if host.eq_ignore_ascii_case(old) {
+                    *host = new.to_owned();
+                }
+            }
+            let mut seen = BTreeSet::new();
+            key.hosts.retain(|h| seen.insert(h.to_ascii_lowercase()));
+        }
+    }
+
+    /// After the configuration was replaced: drops the links to aliases
+    /// that `before` defined and the configuration no longer does (links an
+    /// older vault left dangling stay). Returns "label → alias" for each.
+    pub(crate) fn drop_removed_links(&mut self, before: &str) -> Vec<String> {
+        let now: BTreeSet<String> = crate::config::aliases(&self.config)
+            .iter()
+            .map(|a| a.to_ascii_lowercase())
+            .collect();
+        let gone: BTreeSet<String> = crate::config::aliases(before)
+            .iter()
+            .map(|a| a.to_ascii_lowercase())
+            .filter(|a| !now.contains(a))
+            .collect();
+        let mut dropped = Vec::new();
+        for (label, key) in &mut self.keys {
+            key.hosts.retain(|host| {
+                let keep = !gone.contains(&host.to_ascii_lowercase());
+                if !keep {
+                    dropped.push(format!("{label} → {host}"));
+                }
+                keep
+            });
+        }
+        dropped
+    }
+
+    /// Drops links to an alias the configuration no longer defines. Returns
+    /// the labels of the keys that were linked to it.
+    pub(crate) fn drop_links(&mut self, alias: &str) -> Vec<String> {
+        if self.defines(alias) {
+            return Vec::new();
+        }
+        let mut labels = Vec::new();
+        for (label, key) in &mut self.keys {
+            let before = key.hosts.len();
+            key.hosts.retain(|h| !h.eq_ignore_ascii_case(alias));
+            if key.hosts.len() != before {
+                labels.push(label.clone());
+            }
+        }
+        labels
+    }
+
+    /// Removes a key by label or fingerprint.
+    pub(crate) fn delete_key(&mut self, name: &str) -> Result<KeyInfo> {
+        let label = self.key_label(name)?;
+        let removed = self.keys.remove(&label).expect("label exists");
+        Ok(removed.info(&label))
+    }
+
+    /// The label of the key that replaces `label` in a rotation in progress.
+    pub fn replacement_of(&self, label: &str) -> Option<String> {
+        self.keys
+            .iter()
+            .find(|(_, key)| key.replaces.as_ref().is_some_and(|r| r.label == label))
+            .map(|(new, _)| new.clone())
+    }
+
+    /// Starts a rotation: a new key under `new_label`, linked to the hosts of
+    /// `old` (which stays linked too), remembered as its replacement.
+    pub(crate) fn start_rotation(
+        &mut self,
+        old: &str,
+        new_label: &str,
+        key: &PrivateKey,
+        comment: Option<String>,
+    ) -> Result<(KeyInfo, KeyInfo)> {
+        let old_label = self.key_label(old)?;
+        if let Some(replaced) = &self.keys[&old_label].replaces {
+            bail!(Exit::input(format!(
+                "{old_label} is the new key of a rotation in progress; finish it with \
+                 `kw key rotate {} --finish`",
+                replaced.label
+            )));
+        }
+        if let Some(pending) = self.replacement_of(&old_label) {
+            bail!(Exit::input(format!(
+                "a rotation of {old_label} is in progress (new key {pending}); finish it with \
+                 `kw key rotate {old_label} --finish`, or cancel it with `kw key rm {pending} \
+                 --unlink`"
+            )));
+        }
+        let hosts: Vec<String> = self.keys[&old_label]
+            .hosts
+            .iter()
+            .filter(|h| self.defines(h))
+            .cloned()
+            .collect();
+        self.insert_key(new_label, key, Storage::Age, comment, &hosts)?;
+        self.keys.get_mut(new_label).expect("inserted").replaces = Some(Replaced {
+            label: old_label.clone(),
+            fingerprint: self.keys[&old_label].fingerprint.clone(),
+        });
+        Ok((
+            self.keys[&old_label].info(&old_label),
+            self.keys[new_label].info(new_label),
+        ))
+    }
+
+    /// Finishes the rotation of `old`: removes it and gives its label to its
+    /// replacement, with the links the old key gained meanwhile. Returns the
+    /// removed key (if it still existed) and the new one.
+    pub(crate) fn finish_rotation(&mut self, old: &str) -> Result<(Option<KeyInfo>, KeyInfo)> {
+        let old_label = match self.key_label(old) {
+            Ok(label) => label,
+            Err(_) if valid_label(old) => old.to_owned(),
+            Err(e) => return Err(e),
+        };
+        let new_label = self.replacement_of(&old_label).ok_or_else(|| {
+            Exit::not_found(format!(
+                "no rotation of {old_label} is in progress; start one with \
+                 `kw key rotate {old_label}`"
+            ))
+        })?;
+        let replaced = self.keys[&new_label]
+            .replaces
+            .clone()
+            .expect("a replacement");
+        let removed = match self.keys.get(&old_label) {
+            Some(old) if old.fingerprint != replaced.fingerprint => bail!(Exit::input(format!(
+                "key {old_label} ({}) is not the key this rotation replaces ({}); remove it, or \
+                 cancel the rotation with `kw key rm {new_label} --unlink`",
+                old.fingerprint, replaced.fingerprint
+            ))),
+            Some(_) => self.keys.remove(&old_label),
+            None => None,
+        };
+        let mut key = self.keys.remove(&new_label).expect("replacement exists");
+        key.replaces = None;
+        if let Some(old) = &removed {
+            for host in &old.hosts {
+                if self.defines(host) && !key.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                    key.hosts.push(host.clone());
+                }
+            }
+        }
+        let info = key.info(&old_label);
+        let removed = removed.map(|old| old.info(&old_label));
+        self.keys.insert(old_label, key);
+        Ok((removed, info))
+    }
+
+    /// What the agent needs after a change: the configuration, every key
+    /// (private material only for keys stored in the vault; the agent keeps
+    /// what it holds of the others) and the OpenPGP pins.
+    fn agent_snapshot(&self) -> AgentSnapshot {
+        let keys = self
+            .keys
+            .values()
+            .map(|key| Identity {
+                // Stored normalized; the agent checks it against the public key.
+                pem: match &key.source {
+                    Source::Age { pem } => Zeroizing::new(pem.as_str().to_owned()),
+                    Source::Fnox { .. } | Source::Provider { .. } => Zeroizing::default(),
+                },
+                public: key.public_line(),
+                fingerprint: key.fingerprint.clone(),
+                hosts: key.hosts.clone(),
+            })
+            .collect();
+        AgentSnapshot {
+            config: self.config.clone(),
+            keys,
+            pins: signing_pins(&self.gpg),
+        }
+    }
+}
+
+/// The vault state an unlocked agent follows after a host or key change.
+pub struct AgentSnapshot {
+    pub config: String,
+    /// An empty `pem` means: keep the key the agent already holds.
+    pub keys: Vec<Identity>,
+    pub pins: BTreeMap<String, String>,
+}
+
+impl AgentSnapshot {
+    /// Hands the agent the private half of a key this process holds (one
+    /// just resolved from fnox, say), so it need not hold it already.
+    pub fn provide(&mut self, key: &PrivateKey) -> Result<()> {
+        let fingerprint = fingerprint(key)?;
+        for identity in &mut self.keys {
+            if identity.fingerprint == fingerprint && identity.pem.is_empty() {
+                identity.pem = normalized_pem(key.clone())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The primary fingerprint pinned for each OpenPGP signing label.
+fn signing_pins(gpg: &BTreeMap<String, crate::gpg::Record>) -> BTreeMap<String, String> {
+    gpg.iter()
+        .filter(|(_, record)| record.can_sign())
+        .map(|(label, record)| (label.clone(), record.fingerprint.clone()))
+        .collect()
+}
+
+/// Fails with exit code 2 unless `comment` fits a public key line.
+pub(crate) fn check_comment(comment: &str) -> Result<()> {
+    ensure!(
+        !comment.trim().is_empty()
+            && comment.len() <= MAX_COMMENT
+            && !comment.chars().any(char::is_control),
+        Exit::input(format!(
+            "invalid key comment {comment:?}: use up to {MAX_COMMENT} printable characters"
+        ))
+    );
+    Ok(())
+}
+
+/// Like `check_hosts`, but no hosts is fine.
+fn check_hosts_or_none(hosts: &[String]) -> Result<()> {
+    if hosts.is_empty() {
+        Ok(())
+    } else {
+        check_hosts(hosts)
+    }
+}
+
+/// The kind of SSH key `key new` creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KeyKind {
+    /// Ed25519 (recommended)
+    Ed25519,
+    /// RSA, for servers that do not accept Ed25519
+    Rsa,
+}
+
+/// RSA size when none is given.
+pub const DEFAULT_RSA_BITS: usize = 4096;
+
+/// A new key pair, generated in memory. It is never written to disk.
+pub fn generate(kind: KeyKind, bits: Option<usize>) -> Result<PrivateKey> {
+    use ssh_key::{
+        private::{KeypairData, RsaKeypair},
+        rand_core::OsRng,
+    };
+    let key = match kind {
+        KeyKind::Ed25519 => {
+            ensure!(
+                bits.is_none(),
+                Exit::input("--bits applies only to RSA keys")
+            );
+            PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+                .map_err(|_| anyhow!("could not generate an Ed25519 key"))?
+        }
+        KeyKind::Rsa => {
+            let bits = bits.unwrap_or(DEFAULT_RSA_BITS);
+            ensure!(
+                (2048..=8192).contains(&bits) && bits.is_multiple_of(8),
+                Exit::input("RSA keys need --bits between 2048 and 8192, a multiple of 8")
+            );
+            let pair = RsaKeypair::random(&mut OsRng, bits)
+                .map_err(|_| anyhow!("could not generate an RSA key"))?;
+            PrivateKey::new(KeypairData::from(pair), "")
+                .map_err(|_| anyhow!("could not generate an RSA key"))?
+        }
+    };
+    validate_keypair(&key)?;
+    public_metadata(key.public_key())?;
+    Ok(key)
+}
+
+/// The OpenSSH public key line of a private key, with `comment`.
+pub fn public_line(key: &PrivateKey, comment: Option<&str>) -> Result<String> {
+    let (public, _) = public_metadata(key.public_key())?;
+    Ok(match comment {
+        Some(comment) => format!("{public} {comment}"),
+        None => public,
+    })
+}
+
+/// The SHA256 fingerprint of a private key's public half.
+pub fn fingerprint(key: &PrivateKey) -> Result<String> {
+    Ok(public_metadata(key.public_key())?.1)
+}
+
+/// What a private key file holds, without its passphrase: the fingerprint,
+/// "ED25519" or "RSA 3072", and whether it is passphrase-protected.
+pub fn peek_key(bytes: &[u8]) -> Result<(String, String, bool)> {
+    let key = parse_private(bytes)?;
+    let (_, fingerprint) = public_metadata(key.public_key())?;
+    let kind = match key.public_key().key_data().rsa() {
+        Some(_) => format!("RSA {}", key_bits(key.public_key())),
+        None => "ED25519".into(),
+    };
+    Ok((fingerprint, kind, key.is_encrypted()))
+}
+
+/// A label from a name such as a key file or host alias: id_ed25519 for
+/// ~/.ssh/id_ed25519. None if nothing usable is left.
+pub(crate) fn suggest_label(source: &str) -> Option<String> {
+    let label: String = source
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let label = label.trim_start_matches(['-', '_', '.']);
+    let label = &label[..label.len().min(64)];
+    (!label.is_empty() && valid_label(label)).then(|| label.to_owned())
+}
+
+/// `base` (a valid label), or base-2, base-3… if a key or `taken` has it.
+pub(crate) fn free_label(vault: &Vault, base: &str, taken: &[String]) -> String {
+    let used = |label: &str| vault.has_label(label) || taken.iter().any(|t| t == label);
+    if !used(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| {
+            let suffix = format!("-{n}");
+            format!("{}{suffix}", &base[..base.len().min(64 - suffix.len())])
+        })
+        .find(|label| !used(label))
+        .expect("a free label")
 }
 
 /// Fails with exit code 2 unless `label` is a valid key or GPG label.
@@ -843,9 +1358,26 @@ pub struct KeyInfo {
     pub storage: &'static str,
     /// The OpenSSH public key line, without a comment.
     pub public_key: String,
+    /// The key's comment (keys made by `key new`), or null.
+    pub comment: Option<String>,
+    /// During `key rotate`: the label of the key this one replaces, or null.
+    pub replaces: Option<String>,
 }
 
 impl KeyInfo {
+    /// The public key line with its comment, as authorized_keys takes it.
+    pub fn public_line(&self) -> String {
+        match &self.comment {
+            Some(comment) => format!("{} {comment}", self.public_key),
+            None => self.public_key.clone(),
+        }
+    }
+
+    /// "ED25519 SHA256:…", for one-line summaries.
+    pub fn summary(&self) -> String {
+        format!("{} {}", self.type_text(), self.fingerprint)
+    }
+
     pub fn storage_text(&self) -> &'static str {
         match self.storage {
             "age" => "encrypted in Git (age)",
@@ -936,6 +1468,16 @@ impl Key {
                 Source::Provider { .. } => "legacy",
             },
             public_key: self.public.clone(),
+            comment: self.comment.clone(),
+            replaces: self.replaces.as_ref().map(|r| r.label.clone()),
+        }
+    }
+
+    /// The public key line with its comment, for the agent's identity list.
+    fn public_line(&self) -> String {
+        match &self.comment {
+            Some(comment) => format!("{} {comment}", self.public),
+            None => self.public.clone(),
         }
     }
 
@@ -946,6 +1488,8 @@ impl Key {
             fingerprint,
             hosts: Vec::new(),
             source,
+            comment: None,
+            replaces: None,
         })
     }
 
@@ -964,6 +1508,17 @@ impl Key {
                 "invalid or duplicate SSH host association"
             );
         }
+        ensure!(
+            self.comment
+                .as_deref()
+                .is_none_or(|c| check_comment(c).is_ok())
+                && self.replaces.as_ref().is_none_or(|r| {
+                    valid_label(&r.label)
+                        && r.fingerprint.starts_with("SHA256:")
+                        && r.fingerprint != self.fingerprint
+                }),
+            "invalid SSH key comment or rotation"
+        );
         match &self.source {
             Source::Age { pem } => {
                 let key = parse_private(pem.as_str().as_bytes())?;
@@ -1014,7 +1569,7 @@ impl Key {
         self.check_material(&key)?;
         Ok(Identity {
             pem: normalized_pem(key)?,
-            public: self.public.clone(),
+            public: self.public_line(),
             fingerprint: self.fingerprint.clone(),
             hosts: self.hosts.clone(),
         })
@@ -1110,12 +1665,7 @@ pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<Str
                 .with_context(|| format!("could not unlock key {name}"))
         })
         .collect::<Result<_>>()?;
-    let pins = gpg
-        .into_iter()
-        .filter(|(_, record)| record.can_sign())
-        .map(|(label, record)| (label, record.fingerprint))
-        .collect();
-    Ok((config, keys, pins))
+    Ok((config, keys, signing_pins(&gpg)))
 }
 
 /// Writes an encrypted, validated copy of the working vault; `-` is stdout.
@@ -1244,18 +1794,18 @@ impl Storage {
     }
 }
 
-/// Adds a new key under `label`.
-pub fn add_key(p: &Paths, label: &str, key: &PrivateKey, storage: Storage) -> Result<KeyInfo> {
+/// Adds a new key under `label`. An unlocked agent gets it from here, also
+/// when it is kept in fnox.
+pub fn add_key(
+    p: &Paths,
+    label: &str,
+    key: &PrivateKey,
+    storage: Storage,
+) -> Result<(KeyInfo, Refreshed)> {
     check_label(label, "key")?;
-    let record = Key::from_material(key, storage.source(key)?)?;
-    let mut info = None;
-    mutate(p, |vault| {
-        vault.new_key(label, &record)?;
-        info = Some(record.info(label));
-        vault.keys.insert(label.to_owned(), record);
-        Ok(())
-    })?;
-    Ok(info.expect("set by mutate"))
+    change_providing(p, &[key], |vault| {
+        vault.insert_key(label, key, storage, None, &[])
+    })
 }
 
 /// Moves an existing key to different storage. The key must match the one
@@ -1267,19 +1817,16 @@ pub fn replace_key(
     key: &PrivateKey,
     storage: Storage,
     confirm: impl FnOnce(&KeyInfo) -> Result<()>,
-) -> Result<KeyInfo> {
+) -> Result<(KeyInfo, Refreshed)> {
     let source = storage.source(key)?;
-    let mut info = None;
-    mutate(p, |vault| {
+    change_providing(p, &[key], |vault| {
         let label = vault.key_label(name)?;
         let record = vault.keys.get_mut(&label).expect("label exists");
         record.check_material(key)?;
         confirm(&record.info(&label))?;
         record.source = source;
-        info = Some(record.info(&label));
-        Ok(())
-    })?;
-    Ok(info.expect("set by mutate"))
+        Ok(record.info(&label))
+    })
 }
 
 /// Removes a key (by label or fingerprint) after `confirm` accepts it.
@@ -1287,17 +1834,12 @@ pub fn remove_key(
     p: &Paths,
     name: &str,
     confirm: impl FnOnce(&KeyInfo) -> Result<()>,
-) -> Result<KeyInfo> {
-    let mut info = None;
-    mutate(p, |vault| {
+) -> Result<(KeyInfo, Refreshed)> {
+    change(p, |vault| {
         let label = vault.key_label(name)?;
-        let removed = vault.keys[&label].info(&label);
-        confirm(&removed)?;
-        vault.keys.remove(&label);
-        info = Some(removed);
-        Ok(())
-    })?;
-    Ok(info.expect("set by mutate"))
+        confirm(&vault.keys[&label].info(&label))?;
+        vault.delete_key(&label)
+    })
 }
 
 /// Fails with exit code 2 unless every host is a literal SSH alias.
@@ -1315,26 +1857,16 @@ pub fn check_hosts(hosts: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Links (or unlinks) a key, by label or fingerprint, to literal host aliases.
-pub fn link_hosts(p: &Paths, name: &str, hosts: &[String], link: bool) -> Result<KeyInfo> {
+/// Links (or unlinks) a key, by label or fingerprint, to literal host
+/// aliases; linking needs aliases the configuration defines (exit 5).
+pub fn link_hosts(
+    p: &Paths,
+    name: &str,
+    hosts: &[String],
+    link: bool,
+) -> Result<(KeyInfo, Refreshed)> {
     check_hosts(hosts)?;
-    let mut info = None;
-    mutate(p, |vault| {
-        let label = vault.key_label(name)?;
-        let key = vault.keys.get_mut(&label).expect("label exists");
-        for host in hosts {
-            match key.hosts.iter().position(|h| h.eq_ignore_ascii_case(host)) {
-                Some(index) if !link => {
-                    key.hosts.remove(index);
-                }
-                None if link => key.hosts.push(host.clone()),
-                _ => {}
-            }
-        }
-        info = Some(key.info(&label));
-        Ok(())
-    })?;
-    Ok(info.expect("set by mutate"))
+    change(p, |vault| vault.link(name, hosts, link))
 }
 
 #[cfg(test)]
@@ -1514,6 +2046,54 @@ mod tests {
         envelope.providers.age.recipients = [false_claim.recipient.to_string()];
         let forged = toml::to_string(&envelope).unwrap();
         assert!(open_snapshot_with_identity(forged.as_bytes(), || Ok(path.path().into())).is_err());
+    }
+
+    #[test]
+    fn a_rotation_retires_only_the_key_it_replaces() {
+        use ssh_key::rand_core::OsRng;
+        let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let mut snapshot = example(x25519::Identity::generate().to_public());
+        let v = &mut snapshot.vault;
+        v.config.push_str("Host other\n");
+        let (old, new, unrelated) = (random(), random(), random());
+        v.insert_key("web", &old, Storage::Age, None, &["demo".into()])
+            .unwrap();
+        assert!(
+            v.insert_key("x", &random(), Storage::Age, None, &["nowhere".into()])
+                .is_err(),
+            "links need a Host line"
+        );
+        let (_, started) = v.start_rotation("web", "web.new", &new, None).unwrap();
+        assert_eq!(started.replaces.as_deref(), Some("web"));
+        assert_eq!(started.hosts, ["demo"]);
+        assert!(v.start_rotation("web", "web.2", &random(), None).is_err());
+        assert!(
+            v.start_rotation("web.new", "web.3", &random(), None)
+                .is_err()
+        );
+        // A link the old key gains meanwhile follows the rotation.
+        v.link("web", &["other".into()], true).unwrap();
+        let (removed, key) = v.finish_rotation("web").unwrap();
+        assert_eq!(removed.unwrap().fingerprint, fingerprint(&old).unwrap());
+        assert_eq!(key.label, "web");
+        assert_eq!(key.fingerprint, fingerprint(&new).unwrap());
+        assert_eq!(key.hosts, ["demo", "other"]);
+        assert!(v.replacement_of("web").is_none() && !v.has_label("web.new"));
+        // Another key under the old label is never retired in its place.
+        v.start_rotation("web", "web.new", &random(), None).unwrap();
+        v.delete_key("web").unwrap();
+        v.insert_key("web", &unrelated, Storage::Age, None, &[])
+            .unwrap();
+        assert!(v.finish_rotation("web").is_err());
+        assert!(v.has_label("web") && v.has_label("web.new"));
+        // A record naming itself is no vault.
+        v.version = KEY_META_VERSION;
+        v.validate().unwrap();
+        v.keys.get_mut("web").unwrap().replaces = Some(Replaced {
+            label: "web".into(),
+            fingerprint: fingerprint(&old).unwrap(),
+        });
+        assert!(v.validate().is_err());
     }
 
     #[test]
