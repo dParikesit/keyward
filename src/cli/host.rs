@@ -1,5 +1,5 @@
 //! `kw host`: the SSH configuration and the keys linked to each host.
-mod import;
+pub(crate) mod import;
 
 use super::{Yes, pubkey, visible};
 use crate::{

@@ -44,19 +44,42 @@ Use stock OpenSSH for SSH, Git, scp and sftp.
 
 ## First vault
 
+Run `kw vault init` in a terminal. It asks:
+
+1. **Age key**: create a new one, or use an existing key file. A new key is
+   an X25519 age identity encrypted with a passphrase you choose, like
+   `age -p`, written with mode 0600 to `~/.config/keyward/age.txt.age`. Its
+   path is saved in settings. The vault always needs the key file and its
+   passphrase.
+2. **Sync to GitHub**: create a public repository `<you>/keyward-vault` with
+   the [GitHub CLI](https://cli.github.com) (`gh`), use an existing Git URL,
+   or not now. If Git asks for a password when you push over HTTPS, run
+   `gh auth setup-git` once.
+3. Then it reminds you to keep a copy of the age key file and its
+   passphrase outside the vault (without them nobody can open the vault, not
+   even from GitHub), and offers to import `~/.ssh/config` and to add the
+   Include for the agent's runtime config.
+
 Keep the age **identity** outside the repository; the public **recipient** may
-be shared. Back up the identity separately. For a new identity:
+be shared. Without a terminal, every answer is a flag:
 
 ```sh
-mkdir -p -m 700 ~/.config/keyward
-age-keygen -o ~/.config/keyward/age.txt
-kw settings set age-key-file ~/.config/keyward/age.txt
-kw vault init --recipient "$(age-keygen -y ~/.config/keyward/age.txt)" --remote <git-url>
+kw vault init --new-age-key --passphrase-fd 3 --github keyward-vault --yes 3<passphrase-file
+kw vault init --age-key-file ~/.config/keyward/age.txt --remote <git-url>
+kw vault init --recipient age1… --remote <git-url>   # key set up separately
 ```
+
+`--new-age-key` takes the passphrase from `--passphrase-stdin` or
+`--passphrase-fd`; `--age-key-file PATH` names where to create it, or
+without `--new-age-key` an existing key file (a passphrase-protected one
+needs its passphrase too, or `--recipient`). `--github NAME` creates a public
+repository with `gh` and needs `--yes`. On an existing vault, `init` keeps
+its age key: it only adds Git and the remote, and refuses a different key
+(exit code 2; move the vault to another key with `kw vault rekey`).
 
 `KEYWARD_REPO` selects a dedicated vault repository (default
 `$XDG_DATA_HOME/keyward/vault`, usually `~/.local/share/keyward/vault`). Omit
-`--remote` for local use. Git operations are explicit.
+the remote for local use. Git operations are explicit.
 
 ```sh
 kw host import ./my-openssh-config
@@ -117,7 +140,7 @@ every argument and flag.
 | `key` | `list`, `show`, `pub`, `new`, `import`, `rotate`, `rm` |
 | `gpg` | `list`, `show`, `new`, `import`, `rm`, `pub`, `use`, `revoke`, `subkey list\|new\|use\|revoke`, `sign`, `verify` |
 | `git` | `setup`, `status`, `reset` |
-| `vault` | `init`, `clone`, `status`, `push`, `pull`, `export`, `import` |
+| `vault` | `init`, `clone`, `status`, `push`, `pull`, `export`, `import`, `rekey` |
 | `agent` | `start`, `stop`, `status`, `unlock`, `lock` (also `kw-agent VERB`) |
 | `settings` | `show` (the default), `set`, `include` |
 
@@ -140,13 +163,18 @@ data, only when stdin and stdout are both a terminal. `--no-input`,
 turn prompts off even then. Without prompts:
 
 * a missing required argument fails with exit code 2 and names it;
-* replacing or deleting data needs `--yes`: `host import` when it updates
-  changed entries (and `--replace` over a different configuration,
+* replacing, publishing or deleting data needs `--yes`: `host import` when
+  it updates changed entries (and `--replace` over a different configuration,
   `--remove-imported`, `--delete-key-files`), `host rm`, `vault import` over
-  an existing vault, `key import --replace`, `key rm` (a key linked to hosts
-  also needs `--unlink`), `gpg rm`, `gpg revoke`, `gpg subkey revoke`,
+  an existing vault, `vault push`, `vault rekey`, `vault export --plaintext`,
+  `vault init --github`, `key import --replace`, `key rm` (a key linked to
+  hosts also needs `--unlink`), `gpg rm`, `gpg revoke`, `gpg subkey revoke`,
   `git setup` and `git reset`. Without it the command fails with exit code 2
   and changes nothing;
+* a conflict while merging a pull needs `--prefer mine` or
+  `--prefer theirs`; without it `vault pull` fails with exit code 4 and
+  changes nothing. A push over a remote version without this vault's sync
+  key also needs `--replace-unverified`;
 * a key passphrase is the first line of piped stdin (`--passphrase-stdin`)
   or of a descriptor (`--passphrase-fd 3 3<passphrase-file`). A passphrase-protected
   age identity is fnox's prompt: it appears whenever stdin and stderr are a
@@ -160,7 +188,7 @@ turn prompts off even then. Without prompts:
 | 1 | Failed (including a declined confirmation) |
 | 2 | Missing or invalid input, or a confirmation that needs `--yes` |
 | 3 | The agent is locked or not running |
-| 4 | Sync conflict: the vault and its remote diverged, the remote is newer, or the working vault has unpublished changes |
+| 4 | Sync conflict: the remote holds a version this machine has not merged, a pull found conflicting changes, or the remote's revision is older than one this machine has seen (a rollback) |
 | 5 | Not found: no vault, or no such key, host, entry or file |
 
 With `--json`, a command prints exactly one JSON object on stdout. On
@@ -169,8 +197,9 @@ failure stdout stays empty and stderr holds
 is `failed`, `input`, `agent_locked`, `conflict` or `not_found`. The schema
 is stable: new fields may appear, existing ones keep their names and
 meaning. Commands that print a file format (`host export` without
-`--install`, `key pub`, `gpg pub`, `vault export -`, `gpg sign` to stdout)
-and the editor refuse `--json` with exit code 2.
+`--install`, `key pub`, `gpg pub`, `vault export -`,
+`vault export --plaintext` to stdout, `gpg sign` to stdout) and the editor
+refuse `--json` with exit code 2.
 
 * **Key**: `label`; `algorithm` (`ssh-ed25519` or `ssh-rsa`); `bits`;
   `fingerprint` (`SHA256:…`); `hosts` (linked aliases); `storage` (`age`,
@@ -204,6 +233,12 @@ and the editor refuse `--json` with exit code 2.
   true when the vault changed since the agent got its keys); `not_loaded`
   (OpenPGP keys without a loaded signing key: `label`, `primary`,
   `reason`).
+* **Change**: `change` (`+` added, `-` removed, `~` changed); `kind`
+  (`global`, `host`, `match`, `key`, `gpg`, `provider`, `order` for the
+  order of the SSH config entries, or `recipient` for another age key);
+  `name` (the Host or Match arguments, the label, or the new recipient);
+  `fields` (what changed inside a changed entry, e.g. `["Port"]` or
+  `["hosts"]`).
 
 | Command | JSON |
 | --- | --- |
@@ -233,19 +268,34 @@ and the editor refuse `--json` with exit code 2.
 | `git setup` | see [Git signing](#git-signing) |
 | `git status` | `{"agent", "global", "repository", "github"}` |
 | `git reset` | `{"scope", "removed", "restored", "kept"}` |
-| `vault init` | `{"repository", "recipient", "remote"}` (`remote` only if given) |
-| `vault clone` | `{"repository", "remote", "age_key_file"}` |
-| `vault status` | `{"repository", "branch", "commit", "upstream", "ahead", "behind", "clean", "changes": [{"path", "status"}]}` |
-| `vault push`, `vault pull` | `{"commit"}` |
-| `vault export FILE`, `vault import` | `{"file"}`, `{"repository"}` |
+| `vault init` | `{"repository", "recipient", "remote", "age_key_file", "created_age_key", "revision"}` (`remote` and `age_key_file` only if set) |
+| `vault clone` | `{"repository", "remote", "age_key_file", "revision", "commit"}` |
+| `vault status` | `{"repository", "branch", "commit", "upstream", "ahead", "behind", "clean", "changes": [{"path", "status"}], "revision", "synced_revision", "seen_revision", "unpushed": [Change], "remote", "agent"}` |
+| `vault push` | `{"commit", "revision", "replaced", "pushed", "changes": [Change]}` |
+| `vault pull` | `{"result", "commit", "revision", "remote_revision", "changes": [Change], "unpushed"}` |
+| `vault export FILE` | `{"file"}`; with `--plaintext`: `{"file", "plaintext", "secrets_revealed"}` |
+| `vault import` | `{"repository", "file", "revision", "replaced", "changes": [Change]}` |
+| `vault rekey` | `{"recipient", "previous", "revision", "age_key_file", "created_age_key"}` |
 | `agent start`, `stop`, `status`, `unlock`, `lock` | Agent status after the command |
 | `settings`, `settings set` | `{"file", "age_key_file", "age_key_file_saved", "agent_lock"}` |
 | `settings include` | `{"include", "file", "applied"}` |
 | `migrate` | `{"applied", "backup", "actions", "kept", "warnings"}` (see [Moving from sshp](#moving-from-sshp)) |
 
-`vault status` is local: `ahead` and `behind` compare with the last fetched
+In `vault status`, `revision` is the working vault's, `synced_revision` the
+one this machine last pushed or pulled (null before), `seen_revision` the
+highest one it has seen on the remote, and `unpushed` what the working vault
+changes compared with the last synced version (every entry, before the first
+sync). `remote` is null without a remote, else `{"url", "state", "revision",
+"commit", "error"}` (`url` without credentials): `state` is `synced` (it
+holds the version this machine last synced), `newer` (pull it), `older` (a
+rollback, see below), `unverified` (a version without this vault's sync key,
+see below), `empty` (no vault yet) or `unknown` (with `--offline`, which never
+contacts it, or with `error` when it could not be read, e.g. after a rekey
+elsewhere). `agent` is the agent status. The Git
+fields stay Git's view: `ahead` and `behind` compare with the last fetched
 upstream, `commit` and `upstream` are null before the first push, and each
-change's `status` is Git's two-letter short code (`??`, ` M`, …).
+change's `status` is Git's two-letter short code (`??`, ` M`, …). `vault pull`
+reports `result` as `up-to-date`, `updated` or `merged`.
 
 ## How OpenSSH chooses settings
 
@@ -577,12 +627,27 @@ works to move an age-stored key to a provider after provisioning the same key
 there; it does not remove the key from older encrypted backups or Git history.
 
 `kw vault export backup.toml` creates an encrypted standalone snapshot;
-`kw vault import backup.toml` validates it with your age identity before
-replacing the working file (asking first, or with `--yes`). Neither command requires Git. Back up provider
-items separately. The portable file uses one fixed fnox record name independent
-of its contents. The public recipient, ciphertext size, Git author and history
-are not secret; host names, labels, public fingerprints, references and keys
-are inside the encrypted payload. The portable vault itself always uses age.
+`kw vault import backup.toml` validates it with your age identity, shows
+which entries it adds (`+`), removes (`-`) or changes (`~`) compared with
+the working vault, and replaces the working file with it as it is (asking
+first, or with `--yes`). Neither command requires Git. Back up provider
+items separately.
+
+`kw vault export --plaintext [FILE]` prints the vault decrypted, as TOML
+for reading: its revision, the SSH configuration, every key with type,
+fingerprint, hosts and public key, and every GPG key with fingerprints and
+subkeys. Private keys appear as `(hidden; add --reveal-secrets)` unless you
+add `--reveal-secrets`. It asks first in a terminal, otherwise needs
+`--yes`. A FILE is created new with mode 0600 and never inside the vault's
+repository. keyward cannot import a plaintext export.
+
+The portable file uses one fixed fnox record name independent of its
+contents. The public recipient is not secret, nor are the commit time and
+the neutral author `keyward` of the remote's only commit. Host names,
+labels, public fingerprints, references and keys are inside the encrypted
+payload, which is padded to a multiple of 64 KiB: the ciphertext's size shows
+only which 64 KiB step the vault fills, not how many hosts or keys it holds.
+The portable vault itself always uses age.
 
 ## OpenPGP keys and signatures
 
@@ -821,31 +886,128 @@ since. Vault links stay (`kw host unlink`).
 ## Synchronization and recovery
 
 ```sh
-kw vault status
-kw vault push
-# On another machine: install keyward/fnox, provision the authorized age identity,
-# then save its local path during the first clone:
-kw vault clone <git-url> --age-key-file ~/.config/keyward/age.txt.age
-kw settings include --apply
-kw agent start
-kw agent unlock
+kw vault status                  # revision, unpushed changes, the remote's revision, the agent
+kw vault push                    # shows what it replaces, then asks (or --yes)
+# On another machine: install keyward/fnox and copy the age key file, then:
+kw vault clone https://github.com/<you>/keyward-vault    # asks for the key file
+kw vault pull                    # merges unpushed changes into a newer version
 ```
 
-For the first clone, use HTTPS with your credential manager, a separate
-bootstrap SSH key, or an already-unlocked external agent. The vault cannot
-provide the key needed to fetch itself. Provision external provider access
-separately on each machine. `kw vault pull` reuses the saved local identity
-path; use `kw vault pull --age-key-file PATH` if you moved it. Treat a
-divergence as two valuable versions: keep both, export an encrypted backup,
-and reconcile deliberately; keyward never force-pushes. For example, leave the
-diverged checkout intact, `KEYWARD_REPO=/absolute/new/vault kw vault clone <git-url>`
-into a second checkout, then reapply the intended local edits there and push
-that fast-forward. Keep the original checkout or backup until you've verified
-the result. The sync format is a linear history of regular `vault.toml` files;
-it doesn't merge encrypted blobs or accept merge commits. An unlocked agent
-represents a snapshot: `kw host` and `kw key` changes reach it at once (see
-[Hosts and keys](#hosts-and-keys)), but after other changes, such as a pull,
-run `kw agent unlock` again.
+**The remote keeps only the latest version.** Every push replaces the
+remote branch with a single commit of `vault.toml`, by the author and
+committer `keyward <keyward@users.noreply.invalid>`, dated in UTC, with the
+message "Update encrypted vault". A push first fetches the remote's tip and
+checks it: normally it must hold the version this machine last pushed or
+pulled, else push refuses (exit code 4: run `kw vault pull` first). The push
+is then forced only with a lease on that fetched tip, so a version that
+arrives meanwhile is never replaced (exit code 4 again). In a terminal it
+shows what it changes and asks:
+
+```text
+Replace GitHub v13 with v14:
+  + host vps
+  + key vps
+  ~ host bastion (Port)
+Push? [Y/n]
+```
+
+The first push to a remote with older history (from keyward before this
+version, or a vault published with plain Git) warns that it replaces that
+history with one commit. Older versions may stay reachable by their commit
+hash on GitHub, and in existing clones and forks: rotate a key you no longer
+want in an old version. A vault never pushed before needs nothing; its first
+push publishes one commit, whatever its local history.
+
+**Revisions, rollbacks and forgeries.** Every save increments a revision
+counter inside the encrypted payload (`v14`). This machine remembers the
+highest revision it has seen and the version it last pushed or pulled (its
+ciphertext, so it can be decrypted later), in a state file beside the
+repository that is never pushed (`vault.keyward-sync.toml` next to the
+default vault). A pull or clone refuses a remote revision older than one
+this machine has seen (exit code 4): someone rolled the remote back.
+`kw vault push` then restores the newest version, as a new revision; changes
+someone made on top of the rolled-back version are not merged, and show in
+its list as removed or changed. If you restored an older version on
+purpose, delete the state file first. A push always publishes a revision
+above every one this machine has seen, also after `kw vault import` of an
+older backup.
+
+The age recipient is public, so anyone who can push to the repository can
+encrypt a vault of their own to it, with any revision and contents (a
+`ProxyCommand`, say). Every vault therefore also carries a random sync key
+inside its encryption, the same in all its versions until a rekey; only
+holders of the age key can read it. This machine keeps a digest of it in the
+state file: a pull or clone refuses a remote version without that key (exit
+code 4), and status reports it as `unverified`. `kw vault push` replaces such
+a version only with `--replace-unverified` (or a `y` in a terminal), since it
+may also be another vault encrypted to the same key. A machine without state
+for the vault, such as a first clone, cannot tell and trusts the first key it
+sees; a machine that only ever saw versions without a key takes the first one
+with a key as the vault. Vaults saved before sync keys get one at their next
+save.
+
+**Merging.** When the remote holds a newer version and this machine has
+unpushed changes, `kw vault pull` merges them entry by entry: the SSH
+configuration's global settings and each Host or Match block by its header,
+SSH keys and GPG keys by label. The base is the version this machine last
+synced. Changes to different entries merge on their own, in the remote's
+order with your new entries after the ones they followed. When both sides
+changed the same entry, a terminal asks:
+
+```text
+conflict: host bastion  Port 2222 (yours) vs 2223 (theirs)
+Keep:
+   1) yours   keep this machine's version
+   2) theirs  keep the remote's version
+   3) edit    edit both versions in your editor
+```
+
+`edit` opens both versions of a configuration block in `$VISUAL` or
+`$EDITOR` (keys and GPG records offer only yours or theirs). Without a
+terminal, `--prefer mine` or `--prefer theirs` settles every conflict;
+without it the pull fails with exit code 4, lists the conflicts and changes
+nothing. A merge saves a new revision above both sides ("✓ Merged as v16.
+Run `kw vault push` to publish it."). Without local changes a pull simply
+installs the remote's version.
+
+**Clone and keys.** A clone fetches and validates only the latest version,
+so a public repository clones over HTTPS without a login (the SSH keys stay
+locked in the vault). It needs this machine's copy of the age key file: one
+shared key opens the vault on every machine. In a terminal, clone asks for
+the key file, then offers the Include and to start and unlock the agent.
+`kw vault pull` reuses the saved key path; use `--age-key-file PATH` if you
+moved it. `clone` and `pull` save that path only once it opened the vault.
+Sync accepts `https`, `ssh`, `git` and local remotes, not plain `http`.
+Provision external provider access separately on each machine.
+
+`kw vault rekey` re-encrypts the vault to another age key, as a new
+revision: create one (`--new-age-key`, protected with a passphrase) or use
+an existing key file (`--age-key-file PATH`). The current key must still open
+the vault; the new key's path is saved in settings, and this machine's copy
+of the last synced version moves to the new key too. A rekey also chooses a
+new sync key; the new version keeps the old one as its previous key, which
+only holders of the new age key can read, so machines that knew the old one
+follow the rekey. After `kw vault push`, every other machine needs the new
+key file: without local changes, `kw vault pull --age-key-file PATH` takes
+the new version (with the old key, pull and push explain that the remote was
+rekeyed, exit code 4). A machine with unpushed changes runs
+`kw vault rekey --age-key-file PATH` first (its current key still opens
+them), then `kw vault pull` merges as usual. A machine that missed two
+rekeys must delete its state file and pull again. Rekey on one machine at a
+time.
+
+The old key still opens older copies: backups, clones, and old versions
+GitHub may keep reachable by hash. If it leaked, rekey at once and pull on
+every machine soon after: until a machine has followed the rekey, whoever
+holds the old key can still make it accept a version of their own (they can
+read the old sync key from old copies); once it has, they cannot.
+
+The format is still a single regular `vault.toml` per commit; history is
+never merged or published.
+
+**Compatibility.** The first save by this version adds the revision counter
+and the sync key to the encrypted record. Older keyward versions cannot open
+such a vault: upgrade every machine before you push from an upgraded one.
 
 ## Moving from sshp
 
@@ -855,7 +1017,7 @@ are now `kw` and `kw-agent`, the `SSHP_*` environment variables are
 `sshp`. There are no aliases or fallbacks for the old names.
 
 Vaults need no conversion. keyward opens a vault saved by sshp as it is, and
-validates a Git history with commits from both: reading never re-encrypts the
+syncs with a remote that has commits from both: reading never re-encrypts the
 vault. The first change keyward saves stores the vault record as
 `KEYWARD_VAULT` instead of `SSHP_VAULT`, which sshp cannot read: install
 keyward on every machine that shares the vault before you push a change made
@@ -970,7 +1132,8 @@ managed Include; it works with stock OpenSSH.
 ## Verification
 
 ```sh
-cargo test --locked          # includes tests/cli.rs: prompts in a PTY, --json, exit codes
+cargo test --locked          # includes tests/cli.rs: prompts in a PTY, --json, exit codes,
+                             # and tests/vault.rs: each vault flow in a PTY and without one
 cargo build --locked
 python3 tests/acceptance.py
 python3 tests/openpgp.py     # requires gpg and gpgconf; uses throwaway keyrings
@@ -983,6 +1146,12 @@ verifies real git commits and tags with OpenPGP and SSH keys, in a throwaway
 home with stub `gh` and `ssh` (it needs a real fnox binary: set
 `KEYWARD_TEST_FNOX` for a shim). With `KEYWARD_TEST_TRANSCRIPTS=DIR` it saves
 each terminal session there.
+
+`tests/vault.rs` gives every machine a throwaway HOME, serves
+`https://github.com/tester/…` from local bare repositories through a Git
+`insteadOf` (any other remote URL leads nowhere) and replaces `gh` with a
+stub; it needs a real fnox executable (`KEYWARD_TEST_FNOX` for a shim). Set
+`KEYWARD_TRANSCRIPTS=DIR` to keep every terminal session it drives.
 
 The acceptance runner uses throwaway keys, repositories, client homes and a
 loopback-only `sshd` on a high port. It uses `-F` with the temporary users'

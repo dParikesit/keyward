@@ -129,6 +129,22 @@ impl<'de> Deserialize<'de> for Secret {
 #[serde(deny_unknown_fields)]
 pub struct Vault {
     version: u32,
+    /// Monotonic counter, incremented on every save. Vaults saved before it
+    /// existed read as 0. Sync uses it to refuse rollbacks.
+    #[serde(default)]
+    revision: u64,
+    /// 32 random bytes (base64), the same in every version of this vault.
+    /// Anyone can encrypt to the public recipient; only a holder of the age
+    /// key can read this, so sync accepts a remote version only with the key
+    /// it has seen before. Absent in vaults saved before it existed; the
+    /// next save adds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync_key: Option<Secret>,
+    /// The sync key before the last rekey, which chose a new one: machines
+    /// that knew it follow the rekey. Only holders of the new age key can
+    /// read it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_sync_key: Option<Secret>,
     recipient: String,
     pub config: String,
     // Inert v1 metadata: retain until its last key is explicitly relinked.
@@ -352,7 +368,20 @@ fn open_snapshot_with_identity(
     bytes: &[u8],
     identity_path: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Snapshot> {
-    let (envelope, recipient) = parse_envelope(bytes, false)?;
+    let mut opened = open_with_identity(&[bytes], identity_path)?;
+    Ok(opened.pop().expect("one vault per ciphertext"))
+}
+
+/// Decrypts several encrypted vaults with one fnox run, so a protected
+/// identity asks for its passphrase once. Each must be a valid vault.
+fn open_with_identity(
+    files: &[&[u8]],
+    identity_path: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Vec<Snapshot>> {
+    let envelopes = files
+        .iter()
+        .map(|bytes| parse_envelope(bytes, false))
+        .collect::<Result<Vec<_>>>()?;
     let identity = identity_path()?;
     let meta = fs::metadata(&identity).map_err(|_| {
         Exit::input(format!(
@@ -364,13 +393,37 @@ fn open_snapshot_with_identity(
         meta.is_file() && meta.len() <= 64 * 1024,
         "invalid age identity file"
     );
-    let vault = Fnox::new()?.open_vault(&envelope, &recipient, &identity)?;
-    ensure!(
-        vault.recipient == recipient.to_string(),
-        "declared age recipient does not match the encrypted vault record"
-    );
-    vault.validate()?;
-    Ok(Snapshot { recipient, vault })
+    let vaults = Fnox::new()?.open_vaults(&envelopes, &identity)?;
+    envelopes
+        .into_iter()
+        .zip(vaults)
+        .map(|((_, recipient), vault)| {
+            ensure!(
+                vault.recipient == recipient.to_string(),
+                "declared age recipient does not match the encrypted vault record"
+            );
+            vault.validate()?;
+            Ok(Snapshot { recipient, vault })
+        })
+        .collect()
+}
+
+/// Decrypts and validates encrypted vaults (the contents of vault.toml
+/// files) with this machine's identity, in one fnox run.
+pub(crate) fn open_all(files: &[&[u8]]) -> Result<Vec<Vault>> {
+    if let [bytes] = files {
+        return Ok(vec![open_snapshot(bytes)?.vault]);
+    }
+    Ok(open_with_identity(files, crate::settings::identity_path)?
+        .into_iter()
+        .map(|snapshot| snapshot.vault)
+        .collect())
+}
+
+/// Keeps `vault`, the plaintext of `bytes`, for a following read of the
+/// same ciphertext in this process (see `OPENED`).
+pub(crate) fn remember(bytes: &[u8], vault: &Vault) {
+    *OPENED.lock().unwrap() = Some((digest(bytes), vault.clone()));
 }
 
 fn snapshot_file(path: &Path) -> Result<(Zeroizing<Vec<u8>>, Snapshot)> {
@@ -379,16 +432,34 @@ fn snapshot_file(path: &Path) -> Result<(Zeroizing<Vec<u8>>, Snapshot)> {
     Ok((bytes, snapshot))
 }
 
+/// The encrypted record is padded to a multiple of this size, so the size of
+/// the ciphertext reveals only the step, not how many hosts or keys it holds.
+pub(crate) const PAD_STEP: usize = 64 * 1024;
+
+/// The vault's JSON record, padded with spaces before its closing brace to
+/// the next multiple of `PAD_STEP`. JSON ignores the whitespace; fnox trims
+/// only leading and trailing whitespace from a secret, so it stays inside.
+fn padded_record(vault: &Vault) -> Result<Zeroizing<Vec<u8>>> {
+    let json = Zeroizing::new(
+        serde_json::to_vec(vault).map_err(|_| anyhow!("could not encode vault record"))?,
+    );
+    ensure!(json.len() <= MAX_RECORD, "vault record is too large");
+    ensure!(json.last() == Some(&b'}'), "could not encode vault record");
+    let size = json.len().div_ceil(PAD_STEP) * PAD_STEP;
+    let mut record = Zeroizing::new(Vec::with_capacity(size));
+    record.extend_from_slice(&json[..json.len() - 1]);
+    record.resize(size - 1, b' ');
+    record.push(b'}');
+    Ok(record)
+}
+
 fn seal(snapshot: &Snapshot) -> Result<String> {
     snapshot.vault.validate()?;
     ensure!(
         snapshot.vault.recipient == snapshot.recipient.to_string(),
         "invalid vault recipient"
     );
-    let record = Zeroizing::new(
-        serde_json::to_vec(&snapshot.vault)
-            .map_err(|_| anyhow!("could not encode vault record"))?,
-    );
+    let record = padded_record(&snapshot.vault)?;
     ensure!(record.len() <= MAX_RECORD, "vault record is too large");
     let isolated = Fnox::new()?;
     let config = isolated.directory.path().join(FILE);
@@ -477,60 +548,106 @@ impl Fnox {
         command
     }
 
-    fn open_vault(
+    /// Decrypts the records of `envelopes`, in order, in one fnox run.
+    fn open_vaults(
         &self,
-        envelope: &Envelope,
-        recipient: &x25519::Recipient,
+        envelopes: &[(Envelope, x25519::Recipient)],
         identity: &Path,
-    ) -> Result<Vault> {
+    ) -> Result<Vec<Vault>> {
         // Anyone can encrypt a record to us while naming *their* recipient in
         // both the manifest and its payload. Before trusting that recipient for
         // future writes, prove fnox can decrypt a fresh message addressed to it.
-        // Resolve both records together so fnox unlocks the identity only once.
+        // Resolve every record together so fnox unlocks the identity only once.
         const CHECK: &str = "keyward recipient check";
-        let probe = age::encrypt(recipient, CHECK.as_bytes())?;
-        // Always names the record KEYWARD_VAULT, also for a vault read as SSHP_VAULT.
-        let mut config = toml::to_string(envelope)?;
-        config.push_str(&format!(
-            "\n[secrets.KEYWARD_RECIPIENT_CHECK]\nprovider = \"age\"\nenv = false\nvalue = \"{}\"\n",
-            STANDARD.encode(probe)
-        ));
+        let (first, _) = envelopes.first().context("no vault to open")?;
+        let mut secrets = BTreeMap::new();
+        let mut names = Vec::new();
+        let mut checks = BTreeMap::<String, String>::new();
+        for (index, (envelope, recipient)) in envelopes.iter().enumerate() {
+            // Always named KEYWARD_VAULT…, also for a vault read as SSHP_VAULT.
+            let name = if envelopes.len() == 1 {
+                "KEYWARD_VAULT".to_owned()
+            } else {
+                format!("KEYWARD_VAULT_{index}")
+            };
+            secrets.insert(
+                name.clone(),
+                AgeSecret {
+                    provider: "age".into(),
+                    value: envelope.secrets.record.value.clone(),
+                    env: Some(false),
+                },
+            );
+            names.push(name);
+            let recipient = recipient.to_string();
+            if !checks.contains_key(&recipient) {
+                let check = format!("KEYWARD_RECIPIENT_CHECK_{}", checks.len());
+                checks.insert(recipient, check);
+            }
+        }
+        for (recipient, name) in &checks {
+            let recipient: x25519::Recipient = recipient
+                .parse()
+                .map_err(|_| anyhow!("vault must use one native age recipient"))?;
+            let probe = age::encrypt(&recipient, CHECK.as_bytes())?;
+            secrets.insert(
+                name.clone(),
+                AgeSecret {
+                    provider: "age".into(),
+                    value: STANDARD.encode(probe),
+                    env: Some(false),
+                },
+            );
+        }
+        #[derive(Serialize)]
+        struct Batch<'a> {
+            default_provider: &'static str,
+            providers: &'a AgeProviders,
+            secrets: BTreeMap<String, AgeSecret>,
+        }
+        let config = toml::to_string(&Batch {
+            default_provider: "age",
+            providers: &first.providers,
+            secrets,
+        })?;
         // This private file contains ciphertext only. Leave stdin available to
         // fnox for a terminal prompt; its plaintext stdout is a separate pipe.
         let path = self.directory.path().join(FILE);
         fs::write(&path, config)?;
+        let mut command = self.command(&path, Some(identity));
+        command.args(["export", "--format", "json", "--if-missing", "error"]);
+        command.args(&names).args(checks.values());
         let output = Self::run(
-            self.command(&path, Some(identity)).args([
-                "export",
-                "--format",
-                "json",
-                "--if-missing",
-                "error",
-                "KEYWARD_VAULT",
-                "KEYWARD_RECIPIENT_CHECK",
-            ]),
+            &mut command,
             None,
-            2 * MAX_RECORD + 4096, // JSON escaping of the serialized record
+            // JSON escaping of each serialized record
+            envelopes.len() * (2 * MAX_RECORD + 1024) + 4096,
         ).context("could not decrypt the vault and verify its recipient; check the age identity (a protected identity needs a terminal)")?;
         #[derive(Deserialize)]
         struct Export {
-            secrets: Records,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-        struct Records {
-            keyward_vault: Secret,
-            keyward_recipient_check: String,
+            secrets: BTreeMap<String, Secret>,
         }
         let Export { secrets } = serde_json::from_slice(&output)
-            .map_err(|_| anyhow!("fnox did not return both requested vault records"))?;
-        ensure!(
-            secrets.keyward_recipient_check == CHECK,
-            "age identity does not match the vault recipient"
-        );
-        let record = secrets.keyward_vault.as_str();
-        ensure!(record.len() <= MAX_RECORD, "vault record is too large");
-        serde_json::from_str(record).map_err(|_| anyhow!("invalid encrypted vault schema"))
+            .map_err(|_| anyhow!("fnox did not return the requested vault records"))?;
+        for name in checks.values() {
+            ensure!(
+                secrets
+                    .get(name)
+                    .is_some_and(|check| check.as_str() == CHECK),
+                "age identity does not match the vault recipient"
+            );
+        }
+        names
+            .iter()
+            .map(|name| {
+                let record = secrets
+                    .get(name)
+                    .context("fnox did not return the requested vault records")?
+                    .as_str();
+                ensure!(record.len() <= MAX_RECORD, "vault record is too large");
+                serde_json::from_str(record).map_err(|_| anyhow!("invalid encrypted vault schema"))
+            })
+            .collect()
     }
 
     fn run(command: &mut Command, input: Option<&[u8]>, max: usize) -> Result<Zeroizing<Vec<u8>>> {
@@ -633,6 +750,21 @@ pub fn exists(p: &Paths) -> bool {
     fs::symlink_metadata(p.repo.join(FILE)).is_ok()
 }
 
+/// The age recipient an encrypted vault declares (public; not decrypted).
+pub(crate) fn declared_recipient(bytes: &[u8]) -> Result<String> {
+    Ok(parse_envelope(bytes, false)?.1.to_string())
+}
+
+/// The age recipient the working vault declares, without decrypting it.
+pub fn working_recipient(p: &Paths) -> Result<String> {
+    declared_recipient(&read_regular(
+        &working(p)?,
+        MAX_VAULT,
+        "working vault",
+        false,
+    )?)
+}
+
 /// Parses a native age recipient (age1…).
 pub fn parse_recipient(recipient: &str) -> Result<x25519::Recipient> {
     Ok(recipient.parse().map_err(|_| {
@@ -640,7 +772,9 @@ pub fn parse_recipient(recipient: &str) -> Result<x25519::Recipient> {
     })?)
 }
 
-pub fn init(p: &Paths, recipient: &str) -> Result<()> {
+/// Creates an empty vault (v1) for `recipient`; true if it did. An existing
+/// vault must use the same recipient.
+pub fn init(p: &Paths, recipient: &str) -> Result<bool> {
     let _lock = p.lock_repo()?;
     let recipient = parse_recipient(recipient)?;
     ensure_repo_directory(p, true)?;
@@ -652,7 +786,7 @@ pub fn init(p: &Paths, recipient: &str) -> Result<()> {
                 current.recipient.to_string() == recipient.to_string(),
                 Exit::input("vault already exists for a different age recipient")
             );
-            return Ok(());
+            return Ok(false);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e).context("could not check for an existing vault"),
@@ -660,6 +794,9 @@ pub fn init(p: &Paths, recipient: &str) -> Result<()> {
     let snapshot = Snapshot {
         vault: Vault {
             version: SSH_VERSION,
+            revision: 1,
+            sync_key: Some(new_sync_key()),
+            previous_sync_key: None,
             recipient: recipient.to_string(),
             config: String::new(),
             legacy_providers: BTreeMap::new(),
@@ -668,7 +805,58 @@ pub fn init(p: &Paths, recipient: &str) -> Result<()> {
         },
         recipient,
     };
-    atomic_write(&path, seal(&snapshot)?.as_bytes(), false)
+    let sealed = seal(&snapshot)?;
+    atomic_write(&path, sealed.as_bytes(), false)?;
+    // This process knows the plaintext: a following edit in the same
+    // command (vault init offers host import) needs no passphrase.
+    remember(sealed.as_bytes(), &snapshot.vault);
+    Ok(true)
+}
+
+const SYNC_KEY_BYTES: usize = 32;
+/// The largest revision: an exact integer in every JSON reader.
+const MAX_REVISION: u64 = (1 << 53) - 1;
+
+/// The revision after `revision`; fails rather than wrap.
+pub(crate) fn next_revision(revision: u64) -> Result<u64> {
+    revision
+        .checked_add(1)
+        .filter(|next| *next <= MAX_REVISION)
+        .context("vault revision counter overflow")
+}
+
+fn new_sync_key() -> Secret {
+    use ssh_key::rand_core::{OsRng, RngCore};
+    let mut bytes = Zeroizing::new([0u8; SYNC_KEY_BYTES]);
+    OsRng.fill_bytes(&mut *bytes);
+    Secret(Zeroizing::new(STANDARD.encode(*bytes)))
+}
+
+/// The hex SHA-256 of a sync key's bytes.
+fn check(key: &Secret) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = Zeroizing::new(STANDARD.decode(key.as_str()).ok()?);
+    Some(
+        Sha256::digest(&*bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// Encrypts `vault` to its own recipient, padded (see `PAD_STEP`).
+pub(crate) fn seal_vault(vault: &Vault) -> Result<String> {
+    let snapshot = Snapshot {
+        recipient: parse_recipient(&vault.recipient)?,
+        vault: vault.clone(),
+    };
+    seal(&snapshot)
+}
+
+/// Replaces the working vault file. The caller holds the repository lock.
+pub(crate) fn write_working(p: &Paths, bytes: &[u8]) -> Result<()> {
+    ensure_repo_directory(p, false)?;
+    atomic_write(&p.repo.join(FILE), bytes, true)
 }
 
 pub fn load(p: &Paths) -> Result<Vault> {
@@ -760,18 +948,8 @@ fn save(
     let (_, mut snapshot) = snapshot_file(&path)?;
     forget();
     f(&mut snapshot.vault)?;
-    snapshot.vault.version = if snapshot.vault.uses_key_metadata() {
-        KEY_META_VERSION
-    } else if snapshot.vault.gpg.is_empty() {
-        SSH_VERSION
-    } else {
-        GPG_VERSION
-    };
-    snapshot.vault.legacy_providers.retain(|label, _| {
-        snapshot.vault.keys.values().any(
-            |key| matches!(&key.source, Source::Provider { provider, .. } if provider == label),
-        )
-    });
+    snapshot.vault.schema();
+    snapshot.vault.revision = snapshot.vault.next_revision()?;
     atomic_write(&path, seal(&snapshot)?.as_bytes(), true)?;
     after(&snapshot.vault);
     Ok(())
@@ -822,6 +1000,23 @@ impl Vault {
                 && (self.gpg.is_empty() || self.version >= GPG_VERSION)
                 && (!self.uses_key_metadata() || self.version >= KEY_META_VERSION),
             "unsupported vault schema version"
+        );
+        ensure!(
+            self.revision <= MAX_REVISION,
+            "invalid vault revision counter"
+        );
+        for key in self.sync_key.iter().chain(&self.previous_sync_key) {
+            ensure!(
+                STANDARD
+                    .decode(key.as_str())
+                    .map(Zeroizing::new)
+                    .is_ok_and(|bytes| bytes.len() == SYNC_KEY_BYTES),
+                "invalid vault sync key"
+            );
+        }
+        ensure!(
+            self.sync_key.is_some() || self.previous_sync_key.is_none(),
+            "invalid vault sync key"
         );
         ensure!(
             self.config.len() <= MAX_CONFIG
@@ -905,6 +1100,233 @@ impl Vault {
     pub fn key(&self, name: &str) -> Result<KeyInfo> {
         let label = self.key_label(name)?;
         Ok(self.keys[&label].info(&label))
+    }
+
+    /// The schema version for the contents, a sync key, and no unreferenced
+    /// legacy data.
+    fn schema(&mut self) {
+        self.version = if self.uses_key_metadata() {
+            KEY_META_VERSION
+        } else if self.gpg.is_empty() {
+            SSH_VERSION
+        } else {
+            GPG_VERSION
+        };
+        if self.sync_key.is_none() {
+            self.sync_key = Some(new_sync_key());
+        }
+        let keys = &self.keys;
+        self.legacy_providers.retain(|label, _| {
+            keys.values().any(
+                |key| matches!(&key.source, Source::Provider { provider, .. } if provider == label),
+            )
+        });
+    }
+
+    fn next_revision(&self) -> Result<u64> {
+        next_revision(self.revision)
+    }
+
+    /// A digest of the sync key, to recognize this vault's versions without
+    /// keeping the key itself; none for a vault saved before sync keys.
+    pub(crate) fn sync_check(&self) -> Option<String> {
+        check(self.sync_key.as_ref()?)
+    }
+
+    /// The digest of the sync key before the last rekey.
+    pub(crate) fn previous_check(&self) -> Option<String> {
+        check(self.previous_sync_key.as_ref()?)
+    }
+
+    /// Gives a vault saved before sync keys one. True if it changed.
+    pub(crate) fn ensure_sync_key(&mut self) -> bool {
+        let missing = self.sync_key.is_none();
+        if missing {
+            self.sync_key = Some(new_sync_key());
+        }
+        missing
+    }
+
+    /// A new sync key for a rekey: whoever holds only the old age key can
+    /// read the old one from old copies. The key other machines know, that
+    /// of `synced` (the version this machine last synced; else this one's),
+    /// stays as the previous one, so they can follow, also after several
+    /// rekeys before a push.
+    pub(crate) fn rotate_sync_key(&mut self, synced: Option<&Vault>) {
+        let known = synced.and_then(|base| base.sync_key.clone());
+        let own = self.sync_key.take();
+        self.previous_sync_key = known.or(own);
+        self.sync_key = Some(new_sync_key());
+    }
+
+    /// Takes the sync key of `base` (the remote's version as last synced),
+    /// so a version this machine publishes belongs to the remote's vault,
+    /// unless this machine rekeyed from it. True if it changed.
+    pub(crate) fn adopt_sync_key(&mut self, base: &Vault) -> bool {
+        let Some(key) = &base.sync_key else {
+            return self.ensure_sync_key();
+        };
+        let same = |own: &Option<Secret>| own.as_ref().map(Secret::as_str) == Some(key.as_str());
+        if same(&self.sync_key) || same(&self.previous_sync_key) {
+            return false;
+        }
+        self.sync_key = Some(key.clone());
+        self.previous_sync_key = base.previous_sync_key.clone();
+        true
+    }
+
+    /// The save counter: every save increments it (0 for vaults saved
+    /// before keyward counted).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn set_revision(&mut self, revision: u64) {
+        self.revision = revision;
+    }
+
+    /// The public age recipient the vault is encrypted to.
+    pub fn recipient(&self) -> &str {
+        &self.recipient
+    }
+
+    /// Re-targets the vault to another age recipient (for rekey).
+    pub(crate) fn set_recipient(&mut self, recipient: &x25519::Recipient) {
+        self.recipient = recipient.to_string();
+    }
+
+    /// The entries that differ from `old` (none: an empty vault) to `self`.
+    pub(crate) fn changes_since(&self, old: Option<&Vault>) -> Vec<crate::merge::Change> {
+        let empty = BTreeMap::new();
+        let mut changes = Vec::new();
+        if let Some(old) = old
+            && old.recipient != self.recipient
+        {
+            changes.push(crate::merge::Change {
+                change: "~",
+                kind: "recipient",
+                name: self.recipient.clone(),
+                fields: Vec::new(),
+            });
+        }
+        changes.extend(crate::merge::config_changes(
+            old.map_or("", |o| &o.config),
+            &self.config,
+        ));
+        changes.extend(crate::merge::record_changes(
+            "key",
+            old.map_or(&empty, |o| &o.keys),
+            &self.keys,
+        ));
+        let empty = BTreeMap::new();
+        changes.extend(crate::merge::record_changes(
+            "gpg",
+            old.map_or(&empty, |o| &o.gpg),
+            &self.gpg,
+        ));
+        let empty = BTreeMap::new();
+        changes.extend(crate::merge::record_changes(
+            "provider",
+            old.map_or(&empty, |o| &o.legacy_providers),
+            &self.legacy_providers,
+        ));
+        changes
+    }
+
+    /// Three-way merge at entry level: host blocks by header, SSH keys and
+    /// GPG records by label. `base` is the last version both sides shared
+    /// (none: they share nothing). Conflicting entries go to `resolve`; the
+    /// ones it leaves open are returned as an error listing every one. The
+    /// result gets a revision above both sides.
+    pub(crate) fn merge(
+        base: Option<&Vault>,
+        mine: &Vault,
+        theirs: &Vault,
+        resolve: crate::merge::Resolver,
+    ) -> Result<Vault> {
+        ensure!(
+            mine.recipient == theirs.recipient,
+            Exit::conflict(
+                "the remote vault is encrypted to a different age key than yours (it was \
+                 rekeyed); push or export your changes, then clone it again with the new key"
+            )
+        );
+        let mut open = Vec::new();
+        let empty = BTreeMap::new();
+        let config = crate::merge::merge_config(
+            base.map_or("", |b| &b.config),
+            &mine.config,
+            &theirs.config,
+            resolve,
+            &mut open,
+        )?;
+        let keys = crate::merge::merge_records(
+            "key",
+            base.map_or(&empty, |b| &b.keys),
+            &mine.keys,
+            &theirs.keys,
+            resolve,
+            &mut open,
+        )?;
+        let empty = BTreeMap::new();
+        let gpg = crate::merge::merge_records(
+            "gpg",
+            base.map_or(&empty, |b| &b.gpg),
+            &mine.gpg,
+            &theirs.gpg,
+            resolve,
+            &mut open,
+        )?;
+        let empty = BTreeMap::new();
+        let legacy_providers = crate::merge::merge_records(
+            "provider",
+            base.map_or(&empty, |b| &b.legacy_providers),
+            &mine.legacy_providers,
+            &theirs.legacy_providers,
+            resolve,
+            &mut open,
+        )?;
+        crate::merge::unresolved(&open)?;
+        let mut merged = Vault {
+            version: SSH_VERSION,
+            revision: mine.revision.max(theirs.revision),
+            // The remote's vault: its keys, which other machines expect.
+            sync_key: theirs.sync_key.clone().or_else(|| mine.sync_key.clone()),
+            previous_sync_key: if theirs.sync_key.is_some() {
+                theirs.previous_sync_key.clone()
+            } else {
+                mine.previous_sync_key.clone()
+            },
+            recipient: theirs.recipient.clone(),
+            config,
+            legacy_providers,
+            keys,
+            gpg,
+        };
+        merged.schema();
+        merged.revision = merged.next_revision()?;
+        merged.validate().map_err(|e| {
+            Exit::conflict(format!(
+                "the merged vault would be invalid ({e:#}); pull with --prefer mine or \
+                 --prefer theirs, or fix the entry on one side"
+            ))
+        })?;
+        Ok(merged)
+    }
+
+    /// The private half of a key, for `vault export --plaintext`.
+    pub(crate) fn private_view(&self, label: &str) -> Option<PrivateView<'_>> {
+        Some(match &self.keys.get(label)?.source {
+            Source::Age { pem } => PrivateView::Age(pem.as_str()),
+            Source::Fnox { secret } => PrivateView::Fnox(secret),
+            Source::Provider {
+                provider,
+                reference,
+            } => PrivateView::Legacy {
+                provider,
+                reference: reference.as_str(),
+            },
+        })
     }
 
     /// The key with this fingerprint, if the vault has it.
@@ -1174,6 +1596,19 @@ impl Vault {
             keys,
         }
     }
+}
+
+/// Where a key's private half is, as `vault export --plaintext` shows it.
+pub(crate) enum PrivateView<'a> {
+    /// Encrypted in the vault: the OpenSSH private key.
+    Age(&'a str),
+    /// The name of a secret in each machine's fnox config.
+    Fnox(&'a str),
+    /// A v1 provider reference.
+    Legacy {
+        provider: &'a str,
+        reference: &'a str,
+    },
 }
 
 /// The vault state an unlocked agent follows after a host or key change.
@@ -1691,14 +2126,30 @@ pub fn export(p: &Paths, file: &Path) -> Result<()> {
     }
 }
 
+/// What `vault import` installs, and what it changes.
+pub struct Imported {
+    /// The revision of the backup.
+    pub revision: u64,
+    /// The revision of the vault it replaces; none without a working vault
+    /// (or one that cannot be opened).
+    pub replaced: Option<u64>,
+    /// The entries that change, from the current vault to the backup.
+    pub changes: Vec<crate::merge::Change>,
+    /// Why the current vault could not be compared, if it exists but cannot
+    /// be opened.
+    pub unreadable: Option<String>,
+}
+
 /// Validates an encrypted vault file (`-` is stdin) with this machine's
-/// identity, then installs it as the working vault. `confirm` runs before an
-/// existing working vault is replaced.
-pub fn import(p: &Paths, file: &Path, confirm: impl FnOnce() -> Result<()>) -> Result<()> {
+/// identity, then installs its exact bytes as the working vault. `confirm`
+/// sees the difference from the current vault before one is replaced.
+pub fn import(
+    p: &Paths,
+    file: &Path,
+    confirm: impl FnOnce(&Imported) -> Result<()>,
+) -> Result<Imported> {
     let bytes = if file == Path::new("-") {
-        let bytes = bounded_read(io::stdin().lock(), MAX_VAULT, "encrypted vault")?;
-        open_snapshot(&bytes)?;
-        bytes
+        bounded_read(io::stdin().lock(), MAX_VAULT, "encrypted vault")?
     } else {
         if fs::symlink_metadata(file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             bail!(Exit::not_found(format!(
@@ -1706,14 +2157,42 @@ pub fn import(p: &Paths, file: &Path, confirm: impl FnOnce() -> Result<()>) -> R
                 file.display()
             )));
         }
-        snapshot_file(file)?.0
+        read_regular(file, MAX_VAULT, "vault file", false)?
     };
-    if exists(p) {
-        confirm()?;
-    }
+    parse_envelope(&bytes, false)?;
     let _lock = p.lock_repo()?;
     ensure_repo_directory(p, true)?;
-    atomic_write(&p.repo.join(FILE), &bytes, true)
+    let path = p.repo.join(FILE);
+    let current = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        _ => Some(read_regular(&path, MAX_VAULT, "working vault", false)?),
+    };
+    let (old, new, unreadable) = match &current {
+        None => (None, open_all(&[&bytes])?.remove(0), None),
+        Some(current) => match open_all(&[current, &bytes]) {
+            Ok(mut opened) => {
+                let new = opened.pop().expect("two vaults");
+                (opened.pop(), new, None)
+            }
+            Err(err) => {
+                // Restoring a backup over a damaged vault must stay possible.
+                let new = open_all(&[&bytes])?.remove(0);
+                (None, new, Some(format!("{err:#}")))
+            }
+        },
+    };
+    forget();
+    let imported = Imported {
+        revision: new.revision,
+        replaced: old.as_ref().map(|old| old.revision),
+        changes: new.changes_since(old.as_ref()),
+        unreadable,
+    };
+    if current.is_some() {
+        confirm(&imported)?;
+    }
+    atomic_write(&path, &bytes, true)?;
+    Ok(imported)
 }
 
 /// The SSH keys in the vault.
@@ -1880,6 +2359,9 @@ mod tests {
         Snapshot {
             vault: Vault {
                 version: SSH_VERSION,
+                revision: 7,
+                sync_key: Some(new_sync_key()),
+                previous_sync_key: None,
                 recipient: recipient.to_string(),
                 config: "Host demo\n  HostName example.test\n".into(),
                 legacy_providers: BTreeMap::new(),

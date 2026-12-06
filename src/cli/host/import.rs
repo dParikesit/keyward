@@ -167,6 +167,26 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
 }
 
 pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
+    import(p, ui, args, false).map(drop)
+}
+
+/// For `kw vault init` in a terminal: the guided import of ~/.ssh/config,
+/// where declining is no failure. True if the vault changed.
+pub(crate) fn offer_user_config(p: &Paths, ui: &Ui) -> Result<bool> {
+    let args = ImportArgs {
+        file: None,
+        with_keys: false,
+        replace: false,
+        remove_imported: false,
+        delete_key_files: false,
+        yes: Yes::default(),
+    };
+    import(p, ui, args, true)
+}
+
+/// `offered`: the user did not ask for the import, so declining it is no
+/// failure. Returns whether the vault changed.
+fn import(p: &Paths, ui: &Ui, args: ImportArgs, offered: bool) -> Result<bool> {
     let home = crate::home()?;
     let user_config = home.join(".ssh/config");
     let file = args.file.clone().unwrap_or_else(|| user_config.clone());
@@ -184,7 +204,7 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
     let bytes = read(&file)?;
     let text = crate::source::from_bytes(&bytes);
     if args.replace {
-        return replace(p, ui, &file, text, args.yes.yes);
+        return replace(p, ui, &file, text, args.yes.yes).map(|()| true);
     }
     // ~/.ssh/config must be safe to rewrite before anything is saved.
     if args.remove_imported {
@@ -257,6 +277,10 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
                 )
             };
             if !ui.yes_no(&question, true)? {
+                if offered {
+                    eprintln!("Nothing was imported.");
+                    return Ok(false);
+                }
                 bail!(Exit::failed("cancelled; nothing was changed"));
             }
         } else {
@@ -474,7 +498,8 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
             Some(refreshed) => pubkey::report_agent(ui, out, refreshed, None),
             None => Ok(()),
         }
-    })
+    })?;
+    Ok(refreshed.is_some())
 }
 
 /// The keys IdentityFile lines of literal Host entries name, one per key.
