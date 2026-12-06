@@ -2,8 +2,9 @@
 # Runs .github/scripts/publish-releases.sh against a stub gh, in a temporary
 # Git repository: every commit published, a 403 on an older commit, a 403 on
 # the head, releases that already exist, commits whose workflows differ from
-# the default branch (the first push), another branch, a missing archive,
-# and a head that was not built. Nothing reaches GitHub.
+# the default branch (refused: the first push; or accepted), another
+# branch, a missing archive, and a head that was not built. Nothing reaches
+# GitHub.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -146,6 +147,7 @@ has "3 published, 0 skipped, 0 failed; the head commit: published"
 
 STUB_REFUSE=$(tag "$a") scenario "a 403 on an older commit" 0 main "$c" "$a" "$b" "$c"
 has "::warning title=Release failed::$(tag "$a") was refused by GitHub (HTTP 403)"
+lacks "::notice" # its workflows are main's: a real failure, not a skip
 has "gh release create $(tag "$b")"
 has "gh release create $(tag "$c")"
 has "2 published, 0 skipped, 1 failed; the head commit: published"
@@ -166,17 +168,25 @@ lacks "gh release create $(tag "$a")"
 lacks "gh release create $(tag "$b")"
 has "3 published, 0 skipped, 0 failed; the head commit: published"
 
-scenario "workflows that differ from main (the first push)" 0 main "$c" "$old" "$a" "$b" "$c"
-has "::notice title=Release skipped::$(tag "$old"): its .github/workflows differ from main's"
-lacks "gh release view $(tag "$old")"
+# The stub refuses only what STUB_REFUSE names, like GitHub refusing the
+# token a commit whose workflows differ from main's.
+STUB_REFUSE=$(tag "$old") \
+  scenario "workflows that differ from main (the first push)" 0 main "$c" "$old" "$a" "$b" "$c"
+has "::notice title=Release skipped::$(tag "$old") was refused by GitHub (HTTP 403): its .github/workflows differ from main's"
+lacks "::warning"
 has "gh release create $(tag "$a")"
 has "gh release create $(tag "$c")"
 has "3 published, 1 skipped, 0 failed; the head commit: published"
 
-scenario "another branch, its head changing workflows" 0 topic "$t" "$d" "$t"
+scenario "workflows that differ, yet GitHub accepts the commit" 0 main "$c" "$old" "$c"
+has "gh release create $(tag "$old")"
+lacks "::notice"
+has "2 published, 0 skipped, 0 failed; the head commit: published"
+
+STUB_REFUSE=$(tag "$t") scenario "another branch, its head changing workflows" 0 topic "$t" "$d" "$t"
 has "--target $d --title keyward 0.3.0+g$d --notes Built from $d. --latest=false --prerelease"
-has "::notice title=Release skipped::$(tag "$t")"
-lacks "gh release view $(tag "$t")"
+has "::notice title=Release skipped::$(tag "$t"), the pushed head commit, was refused by GitHub (HTTP 403)"
+lacks "::error"
 has "1 published, 1 skipped, 0 failed; the head commit: skipped"
 
 mv "$PACKAGES/$b/keyward-x86_64-apple-darwin.tar.gz" "$tmp/kept.tar.gz"

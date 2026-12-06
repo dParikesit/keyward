@@ -8,8 +8,10 @@
 #
 # GitHub refuses the workflow token (HTTP 403 "Resource not accessible by
 # integration") a release on a commit whose .github/workflows differ from
-# the default branch's. Such commits are skipped with a notice. The script
-# fails only when the pushed head commit's release cannot be published.
+# the default branch's. Every commit is tried; when GitHub refuses one whose
+# workflows differ, it is skipped with a notice. The script fails only when
+# the pushed head commit's release cannot be published (a head that GitHub
+# refuses for its workflows, on another branch, is skipped like the others).
 #
 # Run it in a clone holding the built commits and origin/$DEFAULT_BRANCH.
 # Environment:
@@ -29,9 +31,12 @@ targets=(aarch64-apple-darwin x86_64-apple-darwin
 # The tree of .github/workflows in commit $1: "none" without one, "unknown"
 # when this clone does not have the commit.
 workflows() {
+  local tree
   if ! git cat-file -e "$1^{commit}" 2>/dev/null; then
     echo unknown
-  elif ! git rev-parse --verify --quiet "$1:.github/workflows" 2>/dev/null; then
+  elif tree=$(git rev-parse --verify --quiet "$1:.github/workflows" 2>/dev/null); then
+    echo "$tree"
+  else
     echo none
   fi
 }
@@ -97,17 +102,9 @@ published=0 skipped=0 failed=0 head=missing
 while IFS=$'\t' read -r sha tag; do
   role="commit"
   [[ $sha == "$HEAD_SHA" ]] && role="head"
-  own=$(workflows "$sha")
-  if [[ $default_workflows != unknown && $own != unknown && $own != "$default_workflows" ]]; then
-    echo "::notice title=Release skipped::$tag: its .github/workflows differ from" \
-      "$DEFAULT_BRANCH's, and GitHub does not let the workflow token release such a" \
-      "commit. Publish it with a token that may change workflows, if it is needed."
-    skipped=$((skipped + 1))
-    [[ $role == head ]] && head=skipped
-    continue
-  fi
   echo "::group::$tag"
-  output=$(publish "$sha" "$tag" 2>&1)
+  # gh gets no stdin: it must not read the list of builds.
+  output=$(publish "$sha" "$tag" 2>&1 </dev/null)
   status=$?
   printf '%s\n' "$output"
   echo "::endgroup::"
@@ -117,9 +114,24 @@ while IFS=$'\t' read -r sha tag; do
     [[ $role == head ]] && head=published
     continue
   fi
+  refused=false
+  grep -q 'HTTP 403' <<<"$output" && refused=true
+  own=$(workflows "$sha")
+  if $refused && [[ $default_workflows != unknown && $own != unknown &&
+    $own != "$default_workflows" ]]; then
+    which=$tag
+    [[ $role == head ]] && which="$tag, the pushed head commit,"
+    echo "::notice title=Release skipped::$which was refused by GitHub (HTTP 403):" \
+      "its .github/workflows differ from $DEFAULT_BRANCH's, and the workflow token" \
+      "may not release such a commit. Publish it with a token that may change" \
+      "workflows, if it is needed."
+    skipped=$((skipped + 1))
+    [[ $role == head ]] && head=skipped
+    continue
+  fi
   failed=$((failed + 1))
   why="could not be published"
-  grep -q 'HTTP 403' <<<"$output" && why="was refused by GitHub (HTTP 403)"
+  $refused && why="was refused by GitHub (HTTP 403)"
   if [[ $role == head ]]; then
     head=failed
     echo "::error title=Release failed::$tag, the pushed head commit, $why."
