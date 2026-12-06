@@ -102,16 +102,16 @@ It moves the vault repository (with its Git history), settings.toml and \
 fnox.toml from sshp's default locations to keyward's, changes Includes of \
 sshp's files in ~/.ssh/config to keyward's (every other byte stays), moves \
 ~/.ssh/sshp-selected.conf, and removes sshp's stale lock files and agent \
-runtime directory. First it copies everything it changes into a private \
+runtime directories. First it copies everything it changes into a private \
 migration-backup-<UTC time> directory beside keyward's default vault and \
 checks the copies byte for byte.
 
 It never decrypts the vault and never moves age identities: settings keep \
 their age-key-file path. It refuses while an sshp agent or command runs, and \
-never replaces an existing keyward vault, settings or fnox config. Without \
---yes it shows the plan and asks in a terminal; otherwise it changes nothing. \
-Run it again to finish a migration that stopped; when nothing is left, it \
-does nothing.";
+never replaces an existing keyward vault, settings, fnox config or selected \
+export. Without --yes it shows the plan and asks in a terminal; otherwise it \
+changes nothing. Run it again to finish a migration that stopped; when \
+nothing is left, it does nothing.";
 
 /// Confirmation for commands that replace or delete data.
 #[derive(Args, Debug)]

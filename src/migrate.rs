@@ -6,18 +6,18 @@
 //! The migration moves the vault repository, settings.toml and fnox.toml from
 //! sshp's default locations to keyward's, points ~/.ssh/config Includes of
 //! sshp's files at keyward's, moves ~/.ssh/sshp-selected.conf, and removes
-//! sshp's lock files and its agent runtime directory. Before the first change
+//! sshp's lock files and agent runtime directories. Before the first change
 //! it copies everything it changes into a private backup directory and checks
 //! the copies byte for byte. It never decrypts the vault and never touches age
 //! identities or any other file. A migration that stops part way finishes when
 //! run again: what already moved is no longer found.
-use crate::{Paths, cli::visible, config, error::Exit, settings, ui::Ui};
+use crate::{Paths, agent::AGENT_SOCKET, cli::visible, config, error::Exit, settings, ui::Ui};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     env,
     ffi::CString,
-    fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError},
+    fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError},
     io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
@@ -42,7 +42,12 @@ const FORMER_VARIABLES: [(&str, &str); 5] = [
 /// What a stopped sshp agent leaves in its runtime directory.
 const DAEMON_LOCK: &str = "daemon.lock";
 /// Parts of the paths of sshp's files in any environment.
-const FORMER_MARKERS: [&str; 3] = ["/sshp/managed.conf", "/.sshp/run/", FORMER_SELECTED];
+const FORMER_MARKERS: [&str; 4] = [
+    "/sshp/managed.conf",
+    "/sshp/agent.sock",
+    "/.sshp/run/",
+    FORMER_SELECTED,
+];
 
 /// One change, as the plan shows it and `--json` reports it.
 #[derive(Serialize)]
@@ -58,7 +63,7 @@ enum Action {
         header: bool,
     },
     /// Changes one Include line of ~/.ssh/config; `to` is null when the line
-    /// goes because keyward's Include is already there.
+    /// goes because keyward's Include comes earlier.
     Edit {
         what: &'static str,
         file: PathBuf,
@@ -66,8 +71,8 @@ enum Action {
         from: String,
         to: Option<String>,
     },
-    /// Removes a lock file, sshp's agent runtime directory, or a directory
-    /// the migration leaves empty.
+    /// Removes a lock file, an sshp agent runtime directory, a directory the
+    /// migration leaves empty, or sshp's copy of an already moved file.
     Remove { what: &'static str, path: PathBuf },
 }
 
@@ -110,12 +115,12 @@ struct Plan {
 /// Runs `kw migrate`. Without `yes`, it asks in a terminal and is a dry run
 /// otherwise.
 pub fn run(p: &Paths, ui: &Ui, dry_run: bool, yes: bool) -> Result<()> {
-    let plan = Plan::new(p)?;
+    let mut plan = Plan::new(p)?;
     if plan.actions.is_empty() {
         return ui.emit(&plan.report(false, None), |out| {
             writeln!(
                 out,
-                "Nothing to migrate: no sshp setup found on this machine."
+                "Nothing to migrate: no sshp files are left at sshp's default locations."
             )?;
             plan.write_warnings(out)
         });
@@ -138,6 +143,18 @@ pub fn run(p: &Paths, ui: &Ui, dry_run: bool, yes: bool) -> Result<()> {
             plan.write(&mut io::stdout().lock())?;
         }
         ui.confirm(false, "migrate now")?;
+        // Plan again with sshp's locks taken afresh: the question may have
+        // been open for a while.
+        let shown = serde_json::to_value(&plan.actions)?;
+        drop(plan);
+        plan = Plan::new(p)?;
+        ensure!(
+            serde_json::to_value(&plan.actions)? == shown,
+            Exit::failed(
+                "the sshp setup changed while you were asked, so nothing was changed; run \
+                 kw migrate again"
+            )
+        );
     }
     let backup = plan.apply()?;
     ui.emit(&plan.report(true, Some(&backup)), |out| {
@@ -180,20 +197,15 @@ impl Plan {
             ));
         }
 
-        // A running agent or command holds one of sshp's lock files.
-        let mut runtimes = vec![crate::default_runtime(FORMER)?];
-        if let Some(dir) = env::var_os("SSHP_RUNTIME_DIR").map(PathBuf::from)
-            && dir.is_absolute()
-            && !runtimes.contains(&dir)
-        {
-            runtimes.push(dir);
-        }
-        for runtime in &runtimes {
+        // A running agent holds the daemon lock in its runtime directory,
+        // wherever it started; a running command holds one of the others.
+        let runtimes = runtimes(p, &home);
+        for (runtime, _) in &runtimes {
             let lock = runtime.join(DAEMON_LOCK);
             plan.hold(&lock, || {
                 format!(
                     "an sshp agent is running (it holds {}); stop it with `sshp agent stop`, \
-                     then run kw migrate again",
+                     and keep services from starting it again, then run kw migrate again",
                     lock.display()
                 )
             })?;
@@ -216,6 +228,28 @@ impl Plan {
                 stale.push(lock);
             }
         }
+        if let Some(socket) = env::var_os("SSH_AUTH_SOCK").map(PathBuf::from) {
+            let named = runtimes
+                .iter()
+                .find(|(old, _)| socket == old.join(AGENT_SOCKET));
+            if let Some((_, new)) = named {
+                plan.warnings.push(format!(
+                    "SSH_AUTH_SOCK is sshp's agent socket, {}: point it at keyward's, {}, where \
+                     you set it",
+                    socket.display(),
+                    new.join(AGENT_SOCKET).display()
+                ));
+            } else if FORMER_MARKERS
+                .iter()
+                .any(|marker| contains(socket.as_os_str().as_bytes(), marker.as_bytes()))
+            {
+                plan.warnings.push(format!(
+                    "SSH_AUTH_SOCK looks like an sshp agent socket, {}: point it at keyward's \
+                     where you set it",
+                    socket.display()
+                ));
+            }
+        }
 
         // The vault repository moves as a whole, with its Git history.
         let vault = former_data.join("vault");
@@ -223,7 +257,7 @@ impl Plan {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("inspect {}", vault.display())),
             Ok(meta) if !meta.is_dir() => bail!(Exit::failed(format!(
-                "{} is not a directory; move it by hand",
+                "{} is not a directory (sshp only used a real one); move it by hand",
                 vault.display()
             ))),
             Ok(_) if vault == p.repo => {}
@@ -234,7 +268,7 @@ impl Plan {
                         .push(format!("{} has no vault.toml", vault.display()));
                 }
                 copyable(&vault)?;
-                plan.moves(&vault, &p.repo, "vault repository", false);
+                plan.moves(&vault, &p.repo, "vault repository", false)?;
             }
         }
 
@@ -264,7 +298,7 @@ impl Plan {
                     to.display()
                 ));
             }
-            plan.moves(&from, &to, what, false);
+            plan.moves(&from, &to, what, false)?;
         }
 
         let selected = ssh.join(FORMER_SELECTED);
@@ -276,6 +310,10 @@ impl Plan {
                 "{} is not a regular file; move it by hand",
                 selected.display()
             ))),
+            Ok(_) if moved_before(&selected, &new_selected)? => {
+                // An earlier run stopped after it wrote keyward's copy.
+                plan.removes(selected.clone(), "selected export, already moved");
+            }
             Ok(_) => {
                 absent(&new_selected, "selected export")?;
                 let header = starts_with(&selected, FORMER_HEADER.as_bytes())?;
@@ -286,13 +324,13 @@ impl Plan {
                         selected.display()
                     ));
                 }
-                plan.moves(&selected, &new_selected, "selected export", header);
+                plan.moves(&selected, &new_selected, "selected export", header)?;
             }
         }
 
         let mut targets: Vec<_> = runtimes
             .iter()
-            .map(|runtime| (runtime.join("managed.conf"), p.managed_config()))
+            .map(|(old, new)| (old.join("managed.conf"), new.join("managed.conf")))
             .collect();
         targets.push((selected, new_selected));
         plan.includes(&ssh.join("config"), &home, &targets)?;
@@ -300,17 +338,15 @@ impl Plan {
         for lock in stale {
             plan.removes(lock, "lock file");
         }
-        for runtime in &runtimes {
-            if *runtime != p.runtime {
+        for (runtime, _) in &runtimes {
+            // Never keyward's own, whatever the environment says.
+            if *runtime != p.runtime && !runtimes.iter().any(|(_, new)| new == runtime) {
                 plan.runtime(runtime)?;
             }
         }
         plan.empty(&former_data)?;
         plan.empty(&former_config)?;
-        let fallback = home.join(format!(".{FORMER}"));
-        if runtimes.contains(&fallback.join("run")) {
-            plan.empty(&fallback)?;
-        }
+        plan.empty(&home.join(format!(".{FORMER}")))?;
         Ok(plan)
     }
 
@@ -342,7 +378,34 @@ impl Plan {
         }
     }
 
-    fn moves(&mut self, from: &Path, to: &Path, what: &'static str, header: bool) {
+    /// Plans a rename, which must stay on one file system and land in a
+    /// directory.
+    fn moves(&mut self, from: &Path, to: &Path, what: &'static str, header: bool) -> Result<()> {
+        let parent = to.parent().context("destination has no parent directory")?;
+        let (dir, meta) = existing_ancestor(parent)?;
+        ensure!(
+            meta.is_dir(),
+            Exit::failed(format!(
+                "{} is not a directory, so {} cannot move to {}",
+                dir.display(),
+                from.display(),
+                to.display()
+            ))
+        );
+        ensure!(
+            header || meta.dev() == fs::symlink_metadata(from)?.dev(),
+            Exit::failed(format!(
+                "{} and {} are on different file systems, and kw migrate only renames: move it \
+                 yourself{}",
+                from.display(),
+                to.display(),
+                if what == "vault repository" {
+                    " (or set KEYWARD_REPO to where it is)"
+                } else {
+                    ""
+                }
+            ))
+        );
         self.backup.push(from.to_owned());
         self.actions.push(Action::Move {
             what,
@@ -350,6 +413,7 @@ impl Plan {
             to: to.to_owned(),
             header,
         });
+        Ok(())
     }
 
     fn removes(&mut self, path: PathBuf, what: &'static str) {
@@ -382,8 +446,14 @@ impl Plan {
             meta => meta.with_context(|| format!("inspect {}", file.display()))?,
         };
         if !meta.is_file() {
-            // A symlink or anything else: never replace it with a file.
-            if mentions(&fs::read(file).unwrap_or_default()) {
+            // A symlink or anything else: never replace it with a file. Read
+            // it only if it leads to a regular file (not a FIFO, say).
+            let text = if fs::metadata(file).is_ok_and(|m| m.is_file()) {
+                fs::read(file).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if mentions(&text) {
                 self.warnings.push(format!(
                     "{} is not a regular file, so kw migrate leaves it; change its Includes by \
                      hand: {}",
@@ -395,13 +465,21 @@ impl Plan {
         }
         let before = read_nofollow(file)?;
         let lines: Vec<&[u8]> = before.split_inclusive(|b| *b == b'\n').collect();
-        let present = |group: &[(String, String)]| {
-            lines.iter().any(|line| {
-                include_path(line).is_some_and(|r| {
-                    group
-                        .iter()
-                        .any(|(_, new)| line[r.clone()] == *new.as_bytes())
-                })
+        // Lines before the first Host or Match apply to every host.
+        let global = lines
+            .iter()
+            .position(|line| {
+                let keyword = String::from_utf8_lossy(line);
+                let keyword = config::keyword(&keyword);
+                keyword.eq_ignore_ascii_case("host") || keyword.eq_ignore_ascii_case("match")
+            })
+            .unwrap_or(lines.len());
+        let includes_new = |index: usize, group: &[(String, String)]| {
+            let line = lines[index];
+            include_path(line).is_some_and(|r| {
+                group
+                    .iter()
+                    .any(|(_, new)| line[r.clone()] == *new.as_bytes())
             })
         };
         let shown =
@@ -430,28 +508,53 @@ impl Plan {
                 after.extend_from_slice(line);
                 continue;
             };
-            let to = if present(group) {
-                None
+            // keyward's Include, earlier and for every host, already does
+            // what this line would: drop it. Anywhere else, removing this
+            // line could change which value OpenSSH uses first.
+            if (0..index.min(global)).any(|i| includes_new(i, group)) {
+                edits.push(Action::Edit {
+                    what: "Include",
+                    file: file.to_owned(),
+                    line: index + 1,
+                    from: shown(line),
+                    to: None,
+                });
+                continue;
+            }
+            if !literal(new) {
+                self.warnings.push(format!(
+                    "{} line {}: OpenSSH would expand {new} in an Include, so kw migrate leaves \
+                     the line; change it by hand",
+                    file.display(),
+                    index + 1
+                ));
+                after.extend_from_slice(line);
+                continue;
+            }
+            if let Some(other) = (0..lines.len()).find(|&i| i != index && includes_new(i, group)) {
+                self.warnings.push(format!(
+                    "{} includes {new} at line {} too; OpenSSH reads it twice, so keep one",
+                    file.display(),
+                    other + 1
+                ));
+            }
+            let quoted = range.start > 0 && line[range.start - 1] == b'"';
+            let mut next = line[..range.start].to_vec();
+            if !quoted && new.contains([' ', '\t']) {
+                next.push(b'"');
+                next.extend_from_slice(new.as_bytes());
+                next.push(b'"');
             } else {
-                let quoted = range.start > 0 && line[range.start - 1] == b'"';
-                let mut next = line[..range.start].to_vec();
-                if !quoted && new.contains([' ', '\t']) {
-                    next.push(b'"');
-                    next.extend_from_slice(new.as_bytes());
-                    next.push(b'"');
-                } else {
-                    next.extend_from_slice(new.as_bytes());
-                }
-                next.extend_from_slice(&line[range.end..]);
-                after.extend_from_slice(&next);
-                Some(shown(&next))
-            };
+                next.extend_from_slice(new.as_bytes());
+            }
+            next.extend_from_slice(&line[range.end..]);
+            after.extend_from_slice(&next);
             edits.push(Action::Edit {
                 what: "Include",
                 file: file.to_owned(),
                 line: index + 1,
                 from: shown(line),
-                to,
+                to: Some(shown(&next)),
             });
         }
         if edits.is_empty() {
@@ -476,7 +579,7 @@ impl Plan {
         Ok(())
     }
 
-    /// sshp's agent runtime directory goes if it holds only the lock a
+    /// An sshp agent runtime directory goes if it holds only the lock a
     /// stopped agent leaves behind.
     fn runtime(&mut self, dir: &Path) -> Result<()> {
         let entries = match entries(dir)? {
@@ -520,9 +623,7 @@ impl Plan {
                 what: "empty directory",
                 path: dir.to_owned(),
             });
-        } else if !leaving.iter().any(|path| path.starts_with(dir)) {
-            // Nothing of the migration is here: not worth a mention.
-        } else {
+        } else if leaving.iter().any(|path| path.starts_with(dir)) {
             self.kept.extend(kept);
         }
         Ok(())
@@ -563,7 +664,7 @@ impl Plan {
                     file, line, from, ..
                 } => writeln!(
                     out,
-                    "  edit   {} line {line}: remove {from} (keyward's Include is already there)",
+                    "  edit   {} line {line}: remove {from} (keyward's Include comes earlier)",
                     file.display()
                 )?,
                 Action::Remove { what, path } => {
@@ -639,6 +740,35 @@ impl Plan {
     }
 }
 
+/// Each place sshp's agent kept its runtime directory in this environment,
+/// with the one keyward's agent uses instead: in the same private runtime
+/// parent, ~/.keyward/run for ~/.sshp/run, and keyward's own for
+/// `SSHP_RUNTIME_DIR` or when `KEYWARD_RUNTIME_DIR` is set.
+fn runtimes(p: &Paths, home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let custom = env::var_os("KEYWARD_RUNTIME_DIR").is_some();
+    let keyward = |default: PathBuf| if custom { p.runtime.clone() } else { default };
+    let mut pairs: Vec<_> = crate::runtime_parents()
+        .into_iter()
+        .map(|base| (base.join(FORMER), keyward(base.join("keyward"))))
+        .collect();
+    pairs.push((
+        home.join(format!(".{FORMER}/run")),
+        keyward(home.join(".keyward/run")),
+    ));
+    if let Some(dir) = env::var_os("SSHP_RUNTIME_DIR").map(PathBuf::from)
+        && dir.is_absolute()
+    {
+        pairs.push((dir, p.runtime.clone()));
+    }
+    let mut unique: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for pair in pairs {
+        if !unique.iter().any(|(old, _)| *old == pair.0) {
+            unique.push(pair);
+        }
+    }
+    unique
+}
+
 /// Fails unless nothing exists at a destination: no clobbering.
 fn absent(path: &Path, what: &str) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -650,6 +780,35 @@ fn absent(path: &Path, what: &str) -> Result<()> {
             path.display()
         ))),
     }
+}
+
+/// The nearest existing path at or above `path`, following symlinks.
+fn existing_ancestor(path: &Path) -> Result<(PathBuf, Metadata)> {
+    let mut dir = path;
+    loop {
+        match fs::metadata(dir) {
+            Ok(meta) => return Ok((dir.to_owned(), meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                dir = dir
+                    .parent()
+                    .with_context(|| format!("nothing of {} exists", path.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
+        }
+    }
+}
+
+/// Whether keyward's selected export is sshp's, written by an earlier run
+/// that stopped before it removed sshp's.
+fn moved_before(old: &Path, new: &Path) -> Result<bool> {
+    if !fs::symlink_metadata(new).is_ok_and(|m| m.is_file()) {
+        return Ok(false);
+    }
+    let old = read_nofollow(old)?;
+    let Some(body) = old.strip_prefix(FORMER_HEADER.as_bytes()) else {
+        return Ok(false);
+    };
+    Ok(read_nofollow(new)? == [config::MANAGED_HEADER.as_bytes(), body].concat())
 }
 
 /// The names in a real directory; None if there is none.
@@ -723,6 +882,17 @@ fn spellings(old: &Path, new: &Path, home: &Path) -> Vec<(String, String)> {
     }
     pairs.retain(|(old, new)| old != new);
     pairs
+}
+
+/// Whether OpenSSH reads `path` in an Include as written: no expansion, glob
+/// or quote characters (as `kw settings include` requires), apart from a
+/// leading ~/.
+fn literal(path: &str) -> bool {
+    let rest = path.strip_prefix("~/").unwrap_or(path);
+    !rest.is_empty()
+        && !rest
+            .chars()
+            .any(|c| c.is_control() || "\"'\\*?[]${}%`".contains(c))
 }
 
 fn describe(groups: &[Vec<(String, String)>]) -> String {
@@ -809,7 +979,7 @@ fn mirror(backup: &Path, path: &Path) -> Result<PathBuf> {
     ))
 }
 
-/// Copies a file, symlink or directory tree; files keep their owner bits.
+/// Copies a file, symlink or directory tree with its permission bits.
 fn copy(from: &Path, to: &Path) -> Result<()> {
     if let Some(parent) = to.parent() {
         DirBuilder::new()
@@ -818,6 +988,7 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
             .create(parent)?;
     }
     let meta = fs::symlink_metadata(from)?;
+    let mode = Permissions::from_mode(meta.mode() & 0o777);
     if meta.is_symlink() {
         symlink(fs::read_link(from)?, to)?;
     } else if meta.is_dir() {
@@ -826,6 +997,7 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
             let entry = entry?;
             copy(&entry.path(), &to.join(entry.file_name()))?;
         }
+        fs::set_permissions(to, mode)?;
     } else if meta.is_file() {
         let mut source = OpenOptions::new()
             .read(true)
@@ -834,9 +1006,10 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
         let mut target = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(meta.mode() & 0o700)
+            .mode(0o600)
             .open(to)?;
         io::copy(&mut source, &mut target)?;
+        target.set_permissions(mode)?;
         target.sync_all()?;
     } else {
         bail!("{} is not a file, directory or symlink", from.display());
@@ -902,9 +1075,13 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         return Ok(());
     }
     let error = io::Error::last_os_error();
-    // A file system without an exclusive rename: check, then rename.
+    // No exclusive rename here (a file system, kernel or sandbox without
+    // it): check, then rename.
     if cfg!(not(any(target_os = "macos", target_os = "linux")))
-        || matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP))
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)
+        )
     {
         if fs::symlink_metadata(to).is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -970,7 +1147,7 @@ fn remove(path: &Path) -> Result<()> {
         meta => meta?,
     };
     if meta.is_dir() {
-        // sshp's runtime directory holds only its daemon lock; an emptied
+        // An sshp runtime directory holds only its daemon lock; an emptied
         // directory holds nothing.
         let lock = path.join(DAEMON_LOCK);
         if fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file()) {
@@ -1034,6 +1211,27 @@ mod tests {
             "Include \"\"\n",
         ] {
             assert_eq!(path(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn literal_include_paths() {
+        for path in [
+            "/a b/keyward/managed.conf",
+            "~/.ssh/keyward-selected.conf",
+            "x.conf",
+        ] {
+            assert!(literal(path), "{path}");
+        }
+        for path in [
+            "/run/%u/x",
+            "/a/$HOME",
+            "/a/*.conf",
+            "/a\"b",
+            "~/",
+            "/a/~/\n",
+        ] {
+            assert!(!literal(path), "{path:?}");
         }
     }
 

@@ -292,7 +292,8 @@ fn keyword_span(line: &str) -> (Cow<'_, str>, Range<usize>) {
     }
 }
 
-fn keyword(line: &str) -> Cow<'_, str> {
+/// The keyword of an OpenSSH config line, as OpenSSH reads it.
+pub(crate) fn keyword(line: &str) -> Cow<'_, str> {
     keyword_span(line).0
 }
 

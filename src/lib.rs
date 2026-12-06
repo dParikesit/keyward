@@ -139,20 +139,30 @@ pub(crate) fn data_home() -> Result<PathBuf> {
 /// Include beneath shared /tmp would allow another user to claim the path
 /// after a reboot, before the first unlock.
 pub(crate) fn default_runtime(name: &str) -> Result<PathBuf> {
+    match runtime_parents().into_iter().next() {
+        Some(base) => Ok(base.join(name)),
+        None => Ok(home()?.join(format!(".{name}/run"))),
+    }
+}
+
+/// The private per-user runtime parents in this environment, preferred
+/// first: `$XDG_RUNTIME_DIR`, and on macOS `$TMPDIR`.
+pub(crate) fn runtime_parents() -> Vec<PathBuf> {
     let mut bases = vec![env::var_os("XDG_RUNTIME_DIR")];
     if cfg!(target_os = "macos") {
         bases.push(env::var_os("TMPDIR"));
     }
-    for base in bases.into_iter().flatten().map(PathBuf::from) {
-        if base.is_absolute()
-            && fs::metadata(&base).is_ok_and(|m| {
-                m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0
-            })
-        {
-            return Ok(base.join(name));
-        }
-    }
-    Ok(home()?.join(format!(".{name}/run")))
+    bases
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|base| {
+            base.is_absolute()
+                && fs::metadata(base).is_ok_and(|m| {
+                    m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0
+                })
+        })
+        .collect()
 }
 
 pub(crate) fn lock_file(path: &Path) -> Result<File> {

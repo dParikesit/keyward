@@ -7,20 +7,44 @@ use age::secrecy::ExposeSecret;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs::{self, File},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            fs::{MetadataExt, PermissionsExt, symlink},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 const OLD_HEADER: &str = "# sshp-managed selected SSH config; replace through sshp.\n";
 const NEW_HEADER: &str = "# keyward-managed selected SSH config; replace through kw.\n";
 
+/// Where sshp's agent kept its runtime directory.
+#[derive(Clone, Copy, PartialEq)]
+enum Runtime {
+    /// In `$XDG_RUNTIME_DIR`.
+    Xdg,
+    /// In `$TMPDIR`, as on a Mac.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    TmpDir,
+    /// In ~/.sshp/run, without a private runtime parent.
+    Fallback,
+}
+
 /// An sshp setup as sshp 0.1 left it: default locations, a stopped agent.
 struct Old {
     dir: tempfile::TempDir,
     home: PathBuf,
-    run: PathBuf,
+    /// sshp's agent runtime directory, and keyward's in its place.
+    runtime: (PathBuf, PathBuf),
+    /// The environment of `kw migrate` besides PATH, HOME and LC_ALL.
+    env: Vec<(&'static str, OsString)>,
 }
 
 fn text(path: &Path) -> &str {
@@ -44,6 +68,10 @@ fn stderr(out: &Output) -> String {
 fn ok(out: Output) -> String {
     assert!(out.status.success(), "{}", stderr(&out));
     String::from_utf8(out.stdout).unwrap()
+}
+
+fn gone(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err()
 }
 
 /// Every entry below `root`: its mode and its bytes or symlink target.
@@ -75,9 +103,22 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     out
 }
 
+fn kinds(report: &Value) -> Vec<&str> {
+    report["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["action"].as_str().unwrap())
+        .collect()
+}
+
 impl Old {
     fn new() -> Self {
-        // Short paths, like the other suites (socket paths elsewhere).
+        Self::with(Runtime::Xdg)
+    }
+
+    fn with(kind: Runtime) -> Self {
+        // Short paths, like the other suites.
         let dir = tempfile::Builder::new()
             .prefix("kw-migrate")
             .tempdir_in("/tmp")
@@ -86,7 +127,27 @@ impl Old {
         let run = dir.path().join("run");
         mkdir(&home);
         mkdir(&run);
-        let old = Self { dir, home, run };
+        let (runtime, env) = match kind {
+            Runtime::Xdg => (
+                (run.join("sshp"), run.join("keyward")),
+                vec![("XDG_RUNTIME_DIR", run.clone().into_os_string())],
+            ),
+            // macOS's TMPDIR ends with a slash.
+            Runtime::TmpDir => (
+                (run.join("sshp"), run.join("keyward")),
+                vec![("TMPDIR", format!("{}/", run.display()).into())],
+            ),
+            Runtime::Fallback => (
+                (home.join(".sshp/run"), home.join(".keyward/run")),
+                Vec::new(),
+            ),
+        };
+        let old = Self {
+            dir,
+            home,
+            runtime,
+            env,
+        };
 
         // The age identity where sshp's README suggested it: it must stay.
         let config = old.home.join(".config/sshp");
@@ -145,7 +206,7 @@ impl Old {
 
         let ssh = old.home.join(".ssh");
         mkdir(&ssh);
-        write(&ssh.join("config"), &old.user_config("sshp"), 0o644);
+        write(&ssh.join("config"), &old.user_config(true), 0o644);
         write(
             &ssh.join("sshp-selected.conf"),
             format!("{OLD_HEADER}Host chosen\n    Port 2200\n").as_bytes(),
@@ -153,8 +214,8 @@ impl Old {
         );
         write(&ssh.join(".sshp-config.lock"), b"", 0o600);
         write(&ssh.join(".sshp-selected.lock"), b"", 0o600);
-        mkdir(&old.run.join("sshp"));
-        write(&old.run.join("sshp/daemon.lock"), b"", 0o600);
+        mkdir(&old.runtime.0);
+        write(&old.runtime.0.join("daemon.lock"), b"", 0o600);
         old
     }
 
@@ -162,21 +223,21 @@ impl Old {
         self.home.join(".local/share/sshp/vault")
     }
 
-    /// ~/.ssh/config with the Includes sshp's commands add, among bytes that
-    /// must survive: CRLF, invalid UTF-8, comments and a missing final newline.
-    fn user_config(&self, name: &str) -> Vec<u8> {
+    /// ~/.ssh/config with the Includes sshp's commands add (`former`) or
+    /// keyward's in their place, among bytes that must survive: CRLF,
+    /// invalid UTF-8, comments and a missing final newline.
+    fn user_config(&self, former: bool) -> Vec<u8> {
+        let (runtime, selected) = if former {
+            (&self.runtime.0, "sshp-selected.conf")
+        } else {
+            (&self.runtime.1, "keyward-selected.conf")
+        };
         [
-            format!(
-                "Include \"{}\"\n",
-                self.run.join(name).join("managed.conf").display()
-            )
-            .as_bytes(),
+            format!("Include \"{}\"\n", runtime.join("managed.conf").display()).as_bytes(),
             b"# mine \xff\r\nHost a\n  HostName a.example\r\n",
             format!(
                 "Include \"{}\"\n",
-                self.home
-                    .join(format!(".ssh/{name}-selected.conf"))
-                    .display()
+                self.home.join(".ssh").join(selected).display()
             )
             .as_bytes(),
             b"Host *\n\tServerAliveInterval 9",
@@ -214,19 +275,22 @@ impl Old {
             .unwrap()
     }
 
-    /// `kw migrate` with the throwaway home as HOME and nothing else set.
-    fn migrate(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_kw"))
-            .env_clear()
+    /// `kw migrate` with the throwaway home as HOME and little else.
+    fn migrate_command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kw"));
+        cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.home)
-            .env("XDG_RUNTIME_DIR", &self.run)
             .env("LC_ALL", "C")
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .arg("migrate")
             .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn migrate(&self, args: &[&str]) -> Output {
+        self.migrate_command(args).output().unwrap()
     }
 
     fn json(&self, args: &[&str]) -> Value {
@@ -250,6 +314,52 @@ impl Old {
         assert!(out.stdout.is_empty());
         assert_eq!(self.snapshot(), before, "a refused migration changed files");
     }
+
+    /// The state after a complete migration of the fixture.
+    fn assert_migrated(&self) {
+        let home = &self.home;
+        let vault = home.join(".local/share/keyward/vault");
+        assert!(vault.join(".git").is_dir() && vault.join("vault.toml").is_file());
+        assert!(gone(&home.join(".local/share/sshp")));
+        assert!(home.join(".config/keyward/settings.toml").is_file());
+        assert_eq!(
+            fs::read(home.join(".config/keyward/fnox.toml")).unwrap(),
+            b"[providers.store]\ntype = \"age\"\n"
+        );
+        let left: Vec<_> = fs::read_dir(home.join(".config/sshp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["age.txt"], "only the age identity stays");
+        let ssh = home.join(".ssh");
+        assert_eq!(
+            fs::read(ssh.join("config")).unwrap(),
+            self.user_config(false)
+        );
+        assert_eq!(
+            fs::read_to_string(ssh.join("keyward-selected.conf")).unwrap(),
+            format!("{NEW_HEADER}Host chosen\n    Port 2200\n")
+        );
+        for path in [
+            ssh.join("sshp-selected.conf"),
+            ssh.join(".sshp-config.lock"),
+            ssh.join(".sshp-selected.lock"),
+            self.runtime.0.clone(),
+            home.join(".sshp"),
+        ] {
+            assert!(gone(&path), "{path:?} is still there");
+        }
+    }
+
+    fn backups(&self) -> usize {
+        fs::read_dir(self.home.join(".local/share/keyward"))
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("migration-backup-")
+            })
+            .count()
+    }
 }
 
 #[test]
@@ -260,14 +370,8 @@ fn migrates_an_sshp_setup_after_a_verified_backup_and_only_once() {
 
     let report = old.json(&["--yes"]);
     assert_eq!(report["applied"], true);
-    let kinds: Vec<_> = report["actions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["action"].as_str().unwrap())
-        .collect();
     assert_eq!(
-        kinds,
+        kinds(&report),
         [
             "move", "move", "move", "move", "edit", "edit", "remove", "remove", "remove", "remove",
             "remove", "remove"
@@ -296,83 +400,49 @@ fn migrates_an_sshp_setup_after_a_verified_backup_and_only_once() {
         home.join(".ssh/sshp-selected.conf"),
         home.join(".ssh/.sshp-config.lock"),
         home.join(".ssh/.sshp-selected.lock"),
-        old.run.join("sshp"),
+        old.runtime.0.clone(),
     ];
     let root = old.dir.path();
     for path in &changed {
         let original: BTreeMap<_, _> = before
             .iter()
             .filter(|(name, _)| root.join(name).starts_with(path))
-            .map(|(name, (_, bytes))| (root.join(name), bytes))
+            .map(|(name, entry)| (root.join(name), entry))
             .collect();
         assert!(!original.is_empty(), "{path:?} was not in the fixture");
-        for (name, bytes) in original {
+        for (name, (mode, bytes)) in original {
+            let meta = fs::symlink_metadata(copy(&name)).unwrap();
+            assert_eq!(meta.mode() & 0o777, mode & 0o777, "{name:?}");
             assert_eq!(
                 &fs::read(copy(&name)).unwrap_or_default(),
                 bytes,
                 "{name:?}"
             );
-            assert!(fs::symlink_metadata(copy(&name)).is_ok(), "{name:?}");
         }
     }
 
-    // The vault moved whole, with its Git repository and the same bytes.
+    // The vault moved whole, with its Git repository, modes and bytes.
     let vault = home.join(".local/share/keyward/vault");
     let moved: Vec<_> = snapshot(&vault).into_iter().collect();
     let original: Vec<_> = snapshot(&copy(&old.vault())).into_iter().collect();
-    assert_eq!(moved.len(), original.len());
-    for ((name, (mode, bytes)), (copied, (_, expected))) in moved.iter().zip(&original) {
-        assert_eq!((name, bytes), (copied, expected));
-        let was = before[&old
-            .vault()
-            .join(name)
-            .strip_prefix(root)
-            .unwrap()
-            .to_owned()]
-            .0;
-        assert_eq!(*mode, was, "{name:?} changed mode");
-    }
-    assert!(vault.join(".git").is_dir());
-    assert!(!home.join(".local/share/sshp").exists());
-
+    assert_eq!(moved, original);
+    old.assert_migrated();
     // Settings keep their content (and the age identity path); the identity stays.
     let config = |name: &str| fs::read(home.join(".config").join(name)).unwrap();
     assert_eq!(
         config("keyward/settings.toml"),
         fs::read(copy(&home.join(".config/sshp/settings.toml"))).unwrap()
     );
-    assert_eq!(
-        config("keyward/fnox.toml"),
-        b"[providers.store]\ntype = \"age\"\n"
-    );
-    assert_eq!(
-        fs::read_dir(home.join(".config/sshp")).unwrap().count(),
-        1,
-        "only the age identity stays"
-    );
+    let identity = home.join(".config/sshp/age.txt");
     assert_eq!(
         config("sshp/age.txt"),
-        before[&home
-            .join(".config/sshp/age.txt")
-            .strip_prefix(root)
-            .unwrap()
-            .to_owned()]
-            .1
+        before[identity.strip_prefix(root).unwrap()].1
     );
-
     // Only the Include lines changed; the mode of ~/.ssh/config stayed.
     let ssh = home.join(".ssh");
     assert_eq!(
-        fs::read(ssh.join("config")).unwrap(),
-        old.user_config("keyward")
-    );
-    assert_eq!(
         fs::metadata(ssh.join("config")).unwrap().mode() & 0o7777,
         0o644
-    );
-    assert_eq!(
-        fs::read_to_string(ssh.join("keyward-selected.conf")).unwrap(),
-        format!("{NEW_HEADER}Host chosen\n    Port 2200\n")
     );
     assert_eq!(
         fs::metadata(ssh.join("keyward-selected.conf"))
@@ -381,17 +451,6 @@ fn migrates_an_sshp_setup_after_a_verified_backup_and_only_once() {
             & 0o777,
         0o600
     );
-    for gone in [
-        ssh.join("sshp-selected.conf"),
-        ssh.join(".sshp-config.lock"),
-        ssh.join(".sshp-selected.lock"),
-        old.run.join("sshp"),
-    ] {
-        assert!(
-            fs::symlink_metadata(&gone).is_err(),
-            "{gone:?} is still there"
-        );
-    }
 
     // The vault opens where it is, with the identity where it was, and is
     // saved under keyward's record name.
@@ -417,17 +476,7 @@ fn migrates_an_sshp_setup_after_a_verified_backup_and_only_once() {
     assert_eq!(old.snapshot(), after);
     let out = ok(old.migrate(&[]));
     assert!(out.contains("Nothing to migrate"), "{out}");
-    let backups = fs::read_dir(home.join(".local/share/keyward"))
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("migration-backup-")
-        })
-        .count();
-    assert_eq!(backups, 1);
+    assert_eq!(old.backups(), 1);
 }
 
 #[test]
@@ -457,12 +506,103 @@ fn shows_the_plan_and_changes_nothing_without_yes() {
     assert_eq!(old.snapshot(), before);
 }
 
+/// Runs `cmd` on a new pseudo-terminal and answers its question.
+fn on_terminal(mut cmd: Command, answer: &str) -> (i32, String) {
+    let (mut master, mut slave) = (0, 0);
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "openpty: {}", io::Error::last_os_error());
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(1, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd); // close our copies of the terminal's child side
+    let mut shown = Vec::new();
+    let mut answered = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "terminal session timed out:\n{}",
+            String::from_utf8_lossy(&shown)
+        );
+        let mut poll = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 200) } <= 0 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break; // EIO or EOF: the child side is closed
+        }
+        shown.extend_from_slice(&buf[..n as usize]);
+        if !answered && String::from_utf8_lossy(&shown).contains("[y/N]") {
+            let line = format!("{answer}\n");
+            let written =
+                unsafe { libc::write(master.as_raw_fd(), line.as_ptr().cast(), line.len()) };
+            assert_eq!(written, line.len() as isize);
+            answered = true;
+        }
+    }
+    let status = child.wait().unwrap();
+    let shown = String::from_utf8_lossy(&shown).into_owned();
+    assert!(answered, "never asked:\n{shown}");
+    (status.code().unwrap_or(-1), shown)
+}
+
+#[test]
+fn a_terminal_is_shown_the_plan_and_asked() {
+    let old = Old::new();
+    let before = old.snapshot();
+    let (code, shown) = on_terminal(old.migrate_command(&[]), "n");
+    assert_eq!(code, 1, "{shown}");
+    assert!(
+        shown.contains("(vault repository)") && shown.contains("cancelled"),
+        "{shown}"
+    );
+    assert_eq!(old.snapshot(), before);
+    // With --json the plan goes to stderr; stdout is the report.
+    let (code, shown) = on_terminal(old.migrate_command(&["--json"]), "y");
+    assert_eq!(code, 0, "{shown}");
+    assert!(shown.contains("\"applied\":true"), "{shown}");
+    old.assert_migrated();
+}
+
 #[test]
 fn refuses_while_sshp_runs_or_keyward_files_exist() {
     let old = Old::new();
-    // A running agent holds its daemon lock; a running command, its lock.
+    // A running agent holds its daemon lock, in any of sshp's runtime
+    // directories; a running command holds its lock.
+    let other_runtime = old.home.join(".sshp/run");
+    mkdir(&other_runtime);
+    write(&other_runtime.join("daemon.lock"), b"", 0o600);
     for (lock, needle) in [
-        (old.run.join("sshp/daemon.lock"), "`sshp agent stop`"),
+        (old.runtime.0.join("daemon.lock"), "`sshp agent stop`"),
+        (other_runtime.join("daemon.lock"), "`sshp agent stop`"),
         (
             old.home.join(".local/share/sshp/vault.sshp.lock"),
             "an sshp command is running",
@@ -497,24 +637,163 @@ fn refuses_while_sshp_runs_or_keyward_files_exist() {
             fs::remove_file(&path).unwrap();
         }
     }
-    // Then it goes ahead.
-    assert_eq!(old.json(&["--yes"])["applied"], true);
+    // Then it goes ahead, and cleans up both of sshp's runtime directories.
+    let report = old.json(&["--yes"]);
+    assert_eq!(report["applied"], true);
+    old.assert_migrated();
 }
 
 #[test]
-fn keeps_one_include_when_keyward_is_already_included() {
+fn finds_every_runtime_directory_sshp_can_have_used() {
+    // Without a private runtime parent, sshp used ~/.sshp/run.
+    let old = Old::with(Runtime::Fallback);
+    assert!(old.user_config(true).starts_with(b"Include \""));
+    let custom = old.dir.path().join("custom");
+    mkdir(&custom);
+    write(&custom.join("daemon.lock"), b"", 0o600);
+    let mut old = old;
+    old.env.extend([
+        ("SSHP_RUNTIME_DIR", custom.clone().into_os_string()),
+        (
+            "SSH_AUTH_SOCK",
+            old.runtime.0.join("agent.sock").into_os_string(),
+        ),
+    ]);
+    // An agent in SSHP_RUNTIME_DIR runs: no migration.
+    let held = File::open(custom.join("daemon.lock")).unwrap();
+    held.lock().unwrap();
+    old.refuses("`sshp agent stop`");
+    drop(held);
+    let report = old.json(&["--yes"]);
+    assert_eq!(report["applied"], true);
+    let warnings = report["warnings"].to_string();
+    for needle in [
+        "SSHP_RUNTIME_DIR is set, but keyward reads KEYWARD_RUNTIME_DIR",
+        "SSH_AUTH_SOCK is sshp's agent socket",
+        &format!("{}", old.runtime.1.join("agent.sock").display()),
+    ] {
+        assert!(warnings.contains(needle), "{needle} in {warnings}");
+    }
+    old.assert_migrated();
+    assert!(gone(&custom));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn finds_sshps_runtime_in_tmpdir_on_a_mac() {
+    let old = Old::with(Runtime::TmpDir);
+    assert_eq!(old.json(&["--yes"])["applied"], true);
+    old.assert_migrated();
+}
+
+#[test]
+fn finishes_a_migration_that_stopped() {
+    let old = Old::new();
+    // ~/.config cannot take keyward's settings: the vault moves, then it stops.
+    let config = old.home.join(".config");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o500)).unwrap();
+    let out = old.migrate(&["--yes"]);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the migration stopped at")
+            && stderr(&out).contains("run kw migrate again"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(gone(&old.vault()));
+    assert!(old.home.join(".config/sshp/settings.toml").is_file());
+    // Run again: it finishes what is left.
+    let report = old.json(&["--yes"]);
+    assert_eq!(report["applied"], true);
+    assert_eq!(report["actions"][0]["what"], "settings", "{report}");
+    old.assert_migrated();
+    assert_eq!(old.backups(), 2);
+}
+
+#[test]
+fn finishes_a_selected_export_that_was_already_written() {
+    let old = Old::new();
+    // A run that stopped between writing keyward's copy and removing sshp's.
+    let ssh = old.home.join(".ssh");
+    write(
+        &ssh.join("keyward-selected.conf"),
+        format!("{NEW_HEADER}Host chosen\n    Port 2200\n").as_bytes(),
+        0o600,
+    );
+    let report = old.json(&["--yes"]);
+    let removed = report["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["what"] == "selected export, already moved")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(removed["path"], text(&ssh.join("sshp-selected.conf")));
+    old.assert_migrated();
+    // Anything else there is still never replaced.
+    let other = Old::new();
+    write(
+        &other.home.join(".ssh/keyward-selected.conf"),
+        format!("{NEW_HEADER}Host different\n").as_bytes(),
+        0o600,
+    );
+    other.refuses("kw migrate never replaces");
+}
+
+#[test]
+fn leaves_a_linked_or_shared_ssh_config_and_says_so() {
+    // A symlink (to a dotfiles copy, say) stays a symlink, its target as it was.
+    let old = Old::new();
+    let ssh = old.home.join(".ssh");
+    let dotfile = old.dir.path().join("dotfiles-ssh-config");
+    write(&dotfile, &old.user_config(true), 0o600);
+    fs::remove_file(ssh.join("config")).unwrap();
+    symlink(&dotfile, ssh.join("config")).unwrap();
+    let report = old.json(&["--yes"]);
+    assert_eq!(report["applied"], true);
+    assert!(!kinds(&report).contains(&"edit"), "{report}");
+    assert!(
+        report["warnings"]
+            .to_string()
+            .contains("is not a regular file, so kw migrate leaves it"),
+        "{report}"
+    );
+    assert!(
+        fs::symlink_metadata(ssh.join("config"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(fs::read(&dotfile).unwrap(), old.user_config(true));
+
+    // A config others can write is left alone too.
+    let old = Old::new();
+    let config = old.home.join(".ssh/config");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o664)).unwrap();
+    let report = old.json(&["--yes"]);
+    assert!(!kinds(&report).contains(&"edit"), "{report}");
+    assert!(
+        report["warnings"]
+            .to_string()
+            .contains("is not yours alone"),
+        "{report}"
+    );
+    assert_eq!(fs::read(&config).unwrap(), old.user_config(true));
+}
+
+#[test]
+fn keeps_which_include_comes_first() {
     let old = Old::new();
     let config = old.home.join(".ssh/config");
     let keyward = format!(
         "Include \"{}\"\n",
-        old.run.join("keyward/managed.conf").display()
+        old.runtime.1.join("managed.conf").display()
     );
     // sshp's runtime as another environment named it: only a warning.
     let elsewhere = "Include /elsewhere/sshp/managed.conf\n";
     let original = [
         keyward.as_bytes(),
         elsewhere.as_bytes(),
-        &old.user_config("sshp"),
+        &old.user_config(true),
     ]
     .concat();
     write(&config, &original, 0o600);
@@ -526,6 +805,7 @@ fn keeps_one_include_when_keyward_is_already_included() {
         .filter(|a| a["action"] == "edit")
         .collect();
     assert_eq!(edits.len(), 2, "{report}");
+    // keyward's Include comes first for every host: sshp's line goes.
     assert_eq!(edits[0]["line"], 3);
     assert_eq!(edits[0]["to"], Value::Null);
     assert!(
@@ -539,14 +819,37 @@ fn keeps_one_include_when_keyward_is_already_included() {
         warnings.contains("line 2 mentions an sshp file"),
         "{warnings}"
     );
-    // The sshp line went; the rest is as before, selected Include rewritten.
-    let updated = old.user_config("keyward");
+    let updated = old.user_config(false);
     let rest = &updated[keyward.len()..];
     assert_eq!(
         fs::read(&config).unwrap(),
         [keyward.as_bytes(), elsewhere.as_bytes(), rest].concat()
     );
     assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o600);
+
+    // keyward's Include later on: removing sshp's line would change what
+    // OpenSSH reads first, so it is rewritten in place, with a warning.
+    let old = Old::new();
+    let config = old.home.join(".ssh/config");
+    let keyward = format!(
+        "Include \"{}\"\n",
+        old.runtime.1.join("managed.conf").display()
+    );
+    let original = [&old.user_config(true)[..], b"\n", keyward.as_bytes()].concat();
+    write(&config, &original, 0o600);
+    let report = old.json(&["--yes"]);
+    assert_eq!(report["actions"][4]["line"], 1, "{report}");
+    assert!(report["actions"][4]["to"].is_string(), "{report}");
+    assert!(
+        report["warnings"]
+            .to_string()
+            .contains("too; OpenSSH reads it twice"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read(&config).unwrap(),
+        [&old.user_config(false)[..], b"\n", keyward.as_bytes()].concat()
+    );
 }
 
 #[test]

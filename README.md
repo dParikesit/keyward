@@ -539,6 +539,13 @@ kw agent unlock
 mise unuse -g github:dParikesit/sshp              # remove sshp
 ```
 
+Also change what starts or names sshp outside its files, before you remove
+it: a launchd or systemd service that runs `sshp-agent start --foreground`
+(stop it first, or it starts the agent again), lines in shell startup files
+such as `sshp agent start` or an `SSH_AUTH_SOCK` that points into sshp's
+runtime directory, and scripts that call `sshp`. `kw migrate` warns when
+`SSH_AUTH_SOCK` names sshp's agent socket.
+
 `kw migrate` is a one-time command, and temporary: a later release removes
 it. It moves what sshp kept at its default locations to keyward's:
 
@@ -551,32 +558,47 @@ it. It moves what sshp kept at its default locations to keyward's:
 
 It removes sshp's lock files (`vault.sshp.lock`, `.settings.lock`,
 `~/.ssh/.sshp-config.lock` and `~/.ssh/.sshp-selected.lock`), its agent
-runtime directory (`$XDG_RUNTIME_DIR/sshp`, on macOS `$TMPDIR/sshp`, or
-`~/.sshp/run`; a stopped agent leaves only `daemon.lock` there), and then the
-directories this leaves empty. Settings keep their content, including the
-`age-key-file` path: your age identity stays where it is, also in
-`~/.config/sshp`. Move it later if you like, then run
-`kw settings set age-key-file NEW-PATH`.
+runtime directories (`$XDG_RUNTIME_DIR/sshp`, on macOS `$TMPDIR/sshp`,
+`~/.sshp/run` and `$SSHP_RUNTIME_DIR`, wherever they exist; a stopped agent
+leaves only `daemon.lock` there), and then the directories this leaves empty.
+An Include of sshp's `managed.conf` in one of them then names keyward's in the
+same place (`$TMPDIR/keyward`, `~/.keyward/run`, …), or keyward's runtime
+directory for `SSHP_RUNTIME_DIR` and whenever `KEYWARD_RUNTIME_DIR` is set.
+If keyward's Include already comes earlier, for every host, sshp's line goes
+instead; if it comes later, sshp's line is rewritten and a warning names the
+duplicate.
+
+Settings keep their content, including the `age-key-file` path: your age
+identity stays where it is, also in `~/.config/sshp`. Move it later if you
+like, then run `kw settings set age-key-file NEW-PATH`.
 
 Before changing anything, `kw migrate` copies everything it changes into a new
 private directory `migration-backup-<UTC time>` in `$XDG_DATA_HOME/keyward`,
-each file under its absolute path, and compares every copy byte for byte with
-its original. It never decrypts the vault and changes no other file.
+each file under its absolute path with its permissions, and compares every
+copy byte for byte with its original. It never decrypts the vault and changes
+no other file. To go back, put the copies where they were (for example
+`cp -Rp "$backup$HOME/.ssh/config" ~/.ssh/config`) and remove keyward's
+moved files. Once keyward works, delete the backup: it holds plaintext copies
+of `~/.ssh/config`, the selected export and `fnox.toml`.
 
 Without `--yes` it shows the plan; in a terminal it then asks, otherwise (and
 with `--dry-run`) it changes nothing and exits 0. It refuses and changes
 nothing (exit code 1) while an sshp agent or another sshp command runs (it
-holds one of sshp's lock files), and when keyward's vault, settings, fnox
-config or selected export already exist. If it stops part way, run it again:
-it finishes what is left, and once nothing is left it reports
-`Nothing to migrate`. It warns about what it leaves to you: a set `SSHP_*`
-variable (with `SSHP_REPO`, set `KEYWARD_REPO` to keep that vault where it
-is), a `~/.ssh/config` that is a symlink, or a line that names an sshp file
-but is not a plain Include. With `--json` it prints
+holds one of sshp's lock files), when keyward's vault, settings, fnox config
+or selected export already exist, when a move would cross file systems, and
+when sshp's vault is not a real directory (sshp required one too). If it
+stops part way, run it again: it finishes what is left, and once nothing is
+left it reports `Nothing to migrate`.
+
+It warns about what it leaves to you: a set `SSHP_*` variable (with
+`SSHP_REPO`, set `KEYWARD_REPO` to keep that vault where it is), an
+`SSH_AUTH_SOCK` for sshp's agent, a `~/.ssh/config` that is a symlink or that
+others can write, and a line that names an sshp file but is not a plain
+Include. With `--json` it prints
 `{"applied", "backup", "actions", "kept", "warnings"}`. Each action has
 `action` (`move`, `edit` or `remove`) and `what`; a move has `from` and `to`,
 an edit `file`, `line`, `from` and `to` (null when the line goes because
-keyward's Include is already there), and a removal `path`.
+keyward's Include comes earlier), and a removal `path`.
 
 Rename the variables wherever you set them:
 
