@@ -212,10 +212,11 @@ fn first_line(text: &str) -> &str {
 }
 
 /// Text without its final line ending: a block that moves gains one.
+/// A block's text without the whitespace and blank lines at its end: they
+/// separate it from the next entry (kw host add puts a blank line before
+/// the block it adds), which is layout, not a change of this entry.
 fn trimmed(text: &str) -> &str {
-    text.strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text)
+    text.trim_end_matches([' ', '\t', '\r', '\n'])
 }
 
 fn same(a: Option<&str>, b: Option<&str>) -> bool {
@@ -1177,6 +1178,28 @@ mod tests {
             "conflict: gpg release  ★ subkey 1111 (yours) vs 2222 (theirs)"
         );
         assert!(!conflict.contains("REVOCATION"));
+    }
+
+    #[test]
+    fn a_host_added_after_one_edited_elsewhere_is_no_conflict() {
+        // kw host add separates the new block with a blank line, which ends
+        // up at the end of the block before it: layout, not a change.
+        let base = "Host vps\n    User a\n";
+        let added = "Host vps\n    User a\n\nHost db\n    HostName db.example\n";
+        let edited = "Host vps\n    User b\n";
+        let changes: Vec<String> = config_changes(base, added)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(changes, ["+ host db"]);
+        for (mine, theirs) in [(edited, added), (added, edited)] {
+            let (merged, open) = merge(base, mine, theirs);
+            assert!(open.is_empty(), "{open:?}");
+            assert!(
+                merged.contains("User b") && merged.contains("Host db"),
+                "{merged}"
+            );
+        }
     }
 
     #[test]
