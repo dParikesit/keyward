@@ -1737,6 +1737,45 @@ fn other_machines_follow_a_rekey() {
 }
 
 #[test]
+fn two_rekeys_before_a_push_still_retire_the_old_sync_key() {
+    let world = World::new();
+    let a = world.machine("a");
+    let k0 = a.vault();
+    let original: Value =
+        serde_json::from_slice(&record(&a.vault_bytes(), &identity_in(&k0, None))).unwrap();
+    let b = world.machine("b");
+    b.clone_with(&k0);
+    let (k1, _) = a.plain_key("k1.txt");
+    let (k2, _) = a.plain_key("k2.txt");
+    a.ok(&["vault", "rekey", "--age-key-file", text(&k1), "--yes"]);
+    a.ok(&["vault", "rekey", "--age-key-file", text(&k2), "--yes"]);
+    // Until it is pushed, the remote holds the version this machine synced.
+    let status = a.json(&["vault", "status"]);
+    assert_eq!(status["remote"]["state"], "synced");
+    assert_eq!(status["unpushed"][0]["kind"], "recipient");
+    assert!(a.ok(&["vault", "push", "--yes"]).contains("Pushed v4"));
+    let identity = identity_in(&k2, None);
+    let current = a.vault_bytes();
+    let pushed: Value = serde_json::from_slice(&record(&current, &identity)).unwrap();
+    assert_ne!(pushed["sync_key"], original["sync_key"]);
+    assert_eq!(pushed["previous_sync_key"], original["sync_key"]);
+    // Another machine follows; then the old sync key opens nothing there.
+    let b_new = b.home.join("k2.txt");
+    fs::copy(&k2, &b_new).unwrap();
+    assert!(
+        b.ok(&["vault", "pull", "--age-key-file", text(&b_new)])
+            .contains("Updated to v4")
+    );
+    let mut forged = pushed.clone();
+    forged["sync_key"] = original["sync_key"].clone();
+    forged.as_object_mut().unwrap().remove("previous_sync_key");
+    forged["revision"] = json!(99);
+    let bytes = serde_json::to_vec(&forged).unwrap();
+    publish(&world, &forge(&current, &identity.to_public(), &bytes));
+    b.fails(&["vault", "pull"], 4, "without this vault's sync key");
+}
+
+#[test]
 fn a_rekey_here_does_not_hide_changes_pushed_meanwhile_under_the_old_key() {
     let world = World::new();
     let a = world.machine("a");
@@ -1753,6 +1792,11 @@ fn a_rekey_here_does_not_hide_changes_pushed_meanwhile_under_the_old_key() {
         &["vault", "pull"],
         4,
         "kw vault rekey --age-key-file OLD-KEY",
+    );
+    let status = a.json(&["vault", "status"]);
+    assert!(
+        status["remote"]["error"].as_str().unwrap().contains(reason),
+        "{status}"
     );
     // The way back: rekey to the old key, pull, rekey again, push.
     a.ok(&["vault", "rekey", "--age-key-file", text(&old), "--yes"]);

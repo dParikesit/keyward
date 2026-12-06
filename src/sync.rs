@@ -1721,8 +1721,16 @@ pub fn status(p: &Paths, offline: bool) -> Result<Status> {
                     match vault::declared_recipient(&bytes) {
                         Ok(theirs) if theirs == recipient => remote_bytes = Some((bytes, known)),
                         Ok(theirs) => {
+                            // Rekeyed here (the remote still uses the key of
+                            // the last sync), or elsewhere.
+                            let here = synced.and_then(|s| s.recipient.as_deref())
+                                == Some(theirs.as_str());
                             report.revision = None;
-                            report.error = Some(rekeyed(&theirs));
+                            report.error = Some(if here {
+                                rekeyed_here(&theirs)
+                            } else {
+                                rekeyed(&theirs)
+                            });
                         }
                         Err(err) => {
                             report.revision = None;
@@ -1855,8 +1863,9 @@ pub fn rekey(
     confirm(&mine)?;
     mine.set_recipient(recipient);
     // A new sync key: a holder of only the old age key can read the old one
-    // from old copies. Machines that knew it follow through the previous key.
-    mine.rotate_sync_key();
+    // from old copies. Machines that knew the synced one follow through the
+    // previous key.
+    mine.rotate_sync_key(base.as_ref());
     let floor = state.as_ref().map_or(0, |s| s.seen).max(mine.revision());
     mine.set_revision(vault::next_revision(floor)?);
     let sealed = vault::seal_vault(&mine)?;

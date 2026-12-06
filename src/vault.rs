@@ -1057,10 +1057,14 @@ impl Vault {
     }
 
     /// A new sync key for a rekey: whoever holds only the old age key can
-    /// read the old one from old copies. The old key stays as the
-    /// previous one, so machines that knew it can follow.
-    pub(crate) fn rotate_sync_key(&mut self) {
-        self.previous_sync_key = self.sync_key.take();
+    /// read the old one from old copies. The key other machines know, that
+    /// of `synced` (the version this machine last synced; else this one's),
+    /// stays as the previous one, so they can follow, also after several
+    /// rekeys before a push.
+    pub(crate) fn rotate_sync_key(&mut self, synced: Option<&Vault>) {
+        let known = synced.and_then(|base| base.sync_key.clone());
+        let own = self.sync_key.take();
+        self.previous_sync_key = known.or(own);
         self.sync_key = Some(new_sync_key());
     }
 
