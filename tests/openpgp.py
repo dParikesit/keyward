@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Detached-signature interoperability, with throwaway GnuPG homes and an isolated keyward agent."""
 import contextlib
-import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -31,8 +31,13 @@ def recv(s):
     return exact(struct.unpack(">I", exact(4))[0])
 
 
-def fake_agent(path, signatures):
-    """Stand-in control socket returning canned signatures, one per connection.
+def string(b):
+    return struct.pack(">I", len(b)) + b
+
+
+def fake_agent(path, status, signatures):
+    """Stand-in control socket: answers status requests with `status`, and
+    each signing request with the next canned signature.
 
     Returns a function that waits for it and raises anything it failed on."""
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -44,16 +49,20 @@ def fake_agent(path, signatures):
     def serve():
         try:
             with server:
-                for signature in signatures:
+                pending = list(signatures)
+                while pending:
                     conn, _ = server.accept()
                     with conn:
                         conn.settimeout(30)
                         request = recv(conn)
-                        assert request[:2] == b"\x07\x01", request
+                        if request == b"\x01":
+                            frame(conn, b"\x06" + status)
+                            continue
+                        assert request[:1] == b"\x08", request
                         frame(conn, b"\x06\x00")
                         while recv(conn) != b"\x00":
                             pass
-                        frame(conn, b"\x06" + signature)
+                        frame(conn, b"\x06" + pending.pop(0))
         except BaseException as exc:  # reported by join()
             errors.append(exc)
 
@@ -133,8 +142,14 @@ def main():
         cleanup.callback(cli, "agent", "stop", code=None)
         sign = [CLI, "gpg", "sign", "--key", "release", "--armor", payload]
         assert run(*sign, env=env, code=None).returncode and not sig.exists()
-        cli("agent", "unlock")  # protected GPG subkey not needed to load SSH
-        # A few passphrase attempts on a terminal; a fourth prompt would hang here.
+        # Without a terminal, unlock skips a GPG key with a passphrase (SSH
+        # does not need it) and says so.
+        unlocked = cli("agent", "unlock")
+        assert b"OpenPGP key release: it has a passphrase" in unlocked.stderr, unlocked.stderr
+        skipped = run(*sign, env=env, code=None)
+        assert skipped.returncode == 3 and b"has a passphrase" in skipped.stderr, skipped.stderr
+        # kw gpg sign in a terminal loads it, with a few passphrase attempts;
+        # a fourth prompt would hang here.
         prompt = b"signing key passphrase"
         assert answer_prompts(sign, env, [prompt] * 3, [b"wrong"] * 3) != 0 and not sig.exists()
         assert answer_prompts(sign, env, [prompt] * 2, [b"wrong", password.encode()],
@@ -181,11 +196,12 @@ def main():
         # An in-flight stream is bound to an unlock generation. A fresh unlock
         # must not authorize completing the previous session's signature.
         vf = Path(env["KEYWARD_REPO"]) / "vault.toml"
+        subkey = json.loads(cli("gpg", "show", "release", "--json").stdout)["signing_key"]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(3)
             s.connect(str(d / "run/control.sock"))
-            frame(s, b"\x07\x01" + hashlib.sha256(vf.read_bytes()).digest() + b"release")
-            assert recv(s) == b"\x06\x00"  # already cached, no second prompt
+            frame(s, b"\x08" + string(b"release") + string(subkey.encode()))
+            assert recv(s) == b"\x06\x00"  # loaded, no second prompt
             frame(s, b"\x01some bytes")
             cli("agent", "lock")
             cli("agent", "unlock")
@@ -227,31 +243,41 @@ def main():
                     pipe.close()
         cli("agent", "unlock")
 
-        # The agent signs only with the key the vault pinned for a label at
-        # unlock, even if the vault now has a different key under that label.
+        # A key change made here reaches an unlocked agent at once, without
+        # another unlock; a vault changed behind kw's back (pulled, imported)
+        # reaches the agent and the certificate cache only at the next unlock.
         intruder = generate("Intruder <intruder@example.invalid>")
+        before = d / "before-intruder.toml"
+        cli("vault", "export", before)
         cli("gpg", "rm", "release", "--yes")
         cli("gpg", "import", "release", "-", data=gpg("--armor", "--export-secret-subkeys", intruder).stdout)
-        swapped = d / "swapped.sig"
-        refused = cli("gpg", "sign", "--key", "release", "-o", swapped, payload, code=None)
-        assert refused.returncode and b"pinned for this label at unlock" in refused.stderr, refused.stderr
-        assert not swapped.exists()
-        cli("gpg", "rm", "release", "--yes")
-        cli("gpg", "import", "release", "-", data=sub)
-        cli("gpg", "import", "release", "-", "--refresh", data=public)
+        swapped, stale = d / "swapped.sig", d / "stale.sig"
+        cli("gpg", "sign", "--key", "release", "-o", swapped, payload)
+        assert intruder.encode() in gpg("--status-fd=1", "--verify", swapped, payload).stdout
+        cli("vault", "import", before, "--yes")
+        cli("gpg", "sign", "--key", "release", "-o", stale, payload)
+        assert intruder.encode() in gpg("--status-fd=1", "--verify", stale, payload).stdout
+        cli("agent", "unlock")  # the restored key has a passphrase: skipped
+        refused = cli("gpg", "sign", "--key", "release", "-o", d / "x.sig", payload, code=None)
+        assert refused.returncode == 3 and b"has a passphrase" in refused.stderr, refused.stderr
+        assert answer_prompts([*sign, "-o", d / "restored-here.asc"], env, [prompt], password.encode(),
+                              expect_success=True) == 0
 
-        # And the CLI checks each signature against the vault's pinned record
-        # before writing anything, whatever the agent returns.
+        # And the CLI checks each signature against the certificate cached at
+        # unlock before writing anything, whatever the agent returns.
         fake = {**env, "KEYWARD_RUNTIME_DIR": str(d / "fake")}
         (d / "fake").mkdir(mode=0o700)
         genuine = gpg("--local-user", release, "--detach-sign", "-o", "-", payload, pw=password).stdout
         foreign = gpg("--local-user", other, "--detach-sign", "-o", "-", payload).stdout
-        impostor_done = fake_agent(d / "fake/control.sock", [genuine, foreign, genuine])
+        subkey = json.loads(cli("gpg", "show", "release", "--json").stdout)["signing_key"]
+        status = (f"agent running (unlocked, 0 identities); auto-lock: restart\n"
+                  f"OpenPGP signer release: signing key {subkey} (primary {release})").encode()
+        impostor_done = fake_agent(d / "fake/control.sock", status, [genuine, foreign, genuine])
         run(CLI, "gpg", "sign", "--key", "release", "-o", d / "faked.sig", payload, env=fake)
         gpg("--verify", d / "faked.sig", payload)
         for target, data in [(d / "foreign.sig", payload), (d / "mismatch.sig", bad)]:
             refused = run(CLI, "gpg", "sign", "--key", "release", "-o", target, data, env=fake, code=None)
-            assert refused.returncode and b"vault pins for this label" in refused.stderr, refused.stderr
+            assert refused.returncode and b"certificate cached at unlock" in refused.stderr, refused.stderr
             assert not target.exists()
         impostor_done()
 
@@ -265,11 +291,11 @@ def main():
             run(tools / "fnox", "--no-daemon", "--config", cfg, "set", "SIGNER",
                 "--provider", "store", "--from-file", ext, env=env)
         store()
-        # The agent pins keys at unlock; a label added later needs a new unlock.
+        # A key added while the agent is unlocked signs at once.
         cli("gpg", "import", "external", "--fnox-secret", "SIGNER")
         def sign_external(**kwargs):
             return cli("gpg", "sign", "--key", "external", "-", data=b"fixture", **kwargs)
-        assert b"run kw agent unlock" in sign_external(code=None).stderr
+        assert sign_external().stdout
         cli("agent", "unlock")
         external_sig = sign_external().stdout
         assert cli("gpg", "verify", "--signer", "external", "-", bad, data=external_sig, code=None).returncode
@@ -281,6 +307,8 @@ def main():
         (d / "offline").rename(cfg)
         ext.write_bytes(sub)
         store()
+        # A fnox secret holding another key is refused at unlock.
+        assert b"not the pinned" in cli("agent", "unlock").stderr
         assert b"pinned" in sign_external(code=None).stderr
         cli("vault", "push")
         assert b"PGP PRIVATE" not in vf.read_bytes() and release.encode() not in vf.read_bytes()
@@ -304,11 +332,12 @@ def main():
         assert refused.returncode and b"revoked" in refused.stderr, refused.stderr
         refused = run(CLI, "gpg", "verify", "--signer", "release", restored, payload, env=second, code=None)
         assert refused.returncode and b"revoked" in refused.stderr, refused.stderr
-        print("Passed: protected signing subkey with bounded passphrase retries, stock GPG both "
-              "directions, offline verification, tamper/expiry/revocation rejection, signature file "
-              "modes, lock during signing (protocol and CLI), agent refuses keys not pinned at "
-              "unlock, CLI refuses signatures not from the pinned certificate, fnox key check, "
-              "fresh Git restore")
+        print("Passed: protected signing subkey skipped at unlock and loaded in a terminal with "
+              "bounded passphrase retries, stock GPG both directions, offline verification, "
+              "tamper/expiry/revocation rejection, signature file modes, lock during signing "
+              "(protocol and CLI), local key changes reach the agent and outside ones wait for "
+              "unlock, CLI refuses signatures not from the certificate cached at unlock, fnox key "
+              "check, fresh Git restore")
 
 
 if __name__ == "__main__":

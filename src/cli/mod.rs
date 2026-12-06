@@ -2,6 +2,8 @@
 //! interaction layer (`crate::ui`: prompts, confirmations, JSON output) and
 //! the exit codes (`crate::error`).
 mod agent;
+pub mod compat;
+mod git;
 mod gpg;
 mod host;
 mod key;
@@ -25,7 +27,11 @@ Missing arguments are asked for only when stdin and stdout are a terminal;
 --no-input, KEYWARD_NO_INPUT=1 or CI turn prompts off.
 
 Exit codes: 0 ok, 1 failed, 2 missing or invalid input, 3 agent locked or
-not running, 4 sync conflict or remote newer, 5 not found.";
+not running, 4 sync conflict or remote newer, 5 not found.
+
+Called with GnuPG's options (--status-fd=2 -bsau KEY, --verify SIG FILE),
+kw acts as gpg for git; with -Y sign|verify|find-principals, as ssh-keygen.
+See kw git setup.";
 
 #[derive(Parser)]
 #[command(
@@ -63,10 +69,15 @@ enum Command {
         #[command(subcommand)]
         command: key::KeyCommand,
     },
-    /// OpenPGP keys: store them, sign files and verify signatures
+    /// OpenPGP keys: create and store them, sign files and verify signatures
     Gpg {
         #[command(subcommand)]
         command: gpg::GpgCommand,
+    },
+    /// Git signing with vault keys (kw signs for git), and the SSH key for GitHub
+    Git {
+        #[command(subcommand)]
+        command: git::GitCommand,
     },
     /// The encrypted vault: create, clone, sync, back up and restore
     Vault {
@@ -115,7 +126,7 @@ changes nothing. Run it again to finish a migration that stopped; when \
 nothing is left, it does nothing.";
 
 /// Confirmation for commands that replace or delete data.
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub(crate) struct Yes {
     /// Replace or delete without asking (required when not in a terminal)
     #[arg(long, short = 'y')]
@@ -193,6 +204,7 @@ fn run(command: Option<Command>, ui: &Ui) -> Result<()> {
         Some(Command::Host { command }) => host::run(&p, ui, command),
         Some(Command::Key { command }) => key::run(&p, ui, command),
         Some(Command::Gpg { command }) => gpg::run(&p, ui, command),
+        Some(Command::Git { command }) => git::run(&p, ui, command),
         Some(Command::Vault { command }) => vault::run(&p, ui, command),
         Some(Command::Agent { command }) => agent::run(&p, ui, command),
         Some(Command::Settings { command }) => settings::run(&p, ui, command),

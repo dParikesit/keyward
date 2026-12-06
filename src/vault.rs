@@ -1151,9 +1151,9 @@ impl Vault {
         Ok((removed, info))
     }
 
-    /// What the agent needs after a change: the configuration, every key
+    /// What the agent needs after a change: the configuration and every key
     /// (private material only for keys stored in the vault; the agent keeps
-    /// what it holds of the others) and the OpenPGP pins.
+    /// what it holds of the others).
     fn agent_snapshot(&self) -> AgentSnapshot {
         let keys = self
             .keys
@@ -1172,7 +1172,6 @@ impl Vault {
         AgentSnapshot {
             config: self.config.clone(),
             keys,
-            pins: signing_pins(&self.gpg),
         }
     }
 }
@@ -1182,7 +1181,6 @@ pub struct AgentSnapshot {
     pub config: String,
     /// An empty `pem` means: keep the key the agent already holds.
     pub keys: Vec<Identity>,
-    pub pins: BTreeMap<String, String>,
 }
 
 impl AgentSnapshot {
@@ -1197,14 +1195,6 @@ impl AgentSnapshot {
         }
         Ok(())
     }
-}
-
-/// The primary fingerprint pinned for each OpenPGP signing label.
-fn signing_pins(gpg: &BTreeMap<String, crate::gpg::Record>) -> BTreeMap<String, String> {
-    gpg.iter()
-        .filter(|(_, record)| record.can_sign())
-        .map(|(label, record)| (label.clone(), record.fingerprint.clone()))
-        .collect()
 }
 
 /// Fails with exit code 2 unless `comment` fits a public key line.
@@ -1651,12 +1641,24 @@ fn normalized_pem(mut key: PrivateKey) -> Result<Zeroizing<String>> {
         .map_err(|_| anyhow!("could not encode SSH private key"))
 }
 
-/// SSH configuration and keys, plus the primary fingerprint pinned for each
-/// OpenPGP signing label. GPG secrets stay unresolved until first use.
-pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<String, String>)> {
-    let Vault {
-        config, keys, gpg, ..
-    } = load(p)?;
+/// SSH configuration and keys, the OpenPGP records (resolved by the caller:
+/// a missing GPG secret never blocks SSH), and the revision of the vault
+/// ciphertext they come from.
+#[allow(clippy::type_complexity)]
+pub(crate) fn unlock_material(
+    p: &Paths,
+) -> Result<(
+    String,
+    Vec<Identity>,
+    BTreeMap<String, crate::gpg::Record>,
+    [u8; 32],
+)> {
+    let (
+        Vault {
+            config, keys, gpg, ..
+        },
+        revision,
+    ) = load_revision(p)?;
     forget();
     let keys = keys
         .into_iter()
@@ -1665,7 +1667,7 @@ pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<Str
                 .with_context(|| format!("could not unlock key {name}"))
         })
         .collect::<Result<_>>()?;
-    Ok((config, keys, signing_pins(&gpg)))
+    Ok((config, keys, gpg, revision))
 }
 
 /// Writes an encrypted, validated copy of the working vault; `-` is stdout.

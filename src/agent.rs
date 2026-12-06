@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
-pub(crate) use openpgp::gpg_sign;
+pub(crate) use openpgp::{gpg_sign, gpg_update};
 use serde::Serialize;
 use ssh_key::{PrivateKey, PublicKey, private::KeypairData};
 use std::{
@@ -78,9 +78,11 @@ const STATUS: u8 = 1;
 const STOP: u8 = 2;
 const UNLOCK: u8 = 3;
 const LOCK: u8 = 4;
-const GPG_SIGN: u8 = 7;
+// 7 was the OpenPGP signing request of agents that loaded keys on first use.
+const GPG_SIGN: u8 = 8;
+const GPG_UPDATE: u8 = 9;
 /// An unlock snapshot for an agent that is already unlocked; see `refresh`.
-const REFRESH: u8 = 8;
+const REFRESH: u8 = 10;
 
 #[derive(Subcommand)]
 pub enum AgentCommand {
@@ -171,6 +173,9 @@ pub fn socket(p: &Paths) -> PathBuf {
 }
 
 /// Decrypts the vault and loads it into the running agent; returns its reply.
+/// OpenPGP keys with a passphrase ask for it when stdin and stdout are a
+/// terminal (and prompts are allowed), and are skipped with a notice
+/// otherwise.
 pub fn unlock(p: &Paths) -> Result<String> {
     p.prepare_runtime()?;
     disable_core_dumps()?;
@@ -182,9 +187,22 @@ pub fn unlock(p: &Paths) -> Result<String> {
     // Never give passphrases to the daemon. Only the decrypted snapshot
     // travels over the authenticated local socket. Provider resolution
     // can prompt indefinitely, so do not hold a connection during it.
-    let (config, keys, pins) = vault::unlock_material(p)?;
-    let payload = encode_unlock(&config, &keys, &pins)?;
+    let (config, keys, gpg, revision) = vault::unlock_material(p)?;
+    let ui = crate::ui::Ui::new(false, false);
+    let snapshot = crate::gpg::unlock_snapshot(&gpg, revision, &ui)?;
+    let payload = encode_unlock(&config, &keys, &snapshot)?;
     drop(keys);
+    drop(snapshot);
+    // Prompts are over. OpenPGP key changes wait until the agent has this
+    // snapshot, so the certificate cache never ends up older than the
+    // vault; a broken settings directory never blocks SSH.
+    let order = crate::gpg::order_lock()
+        .map_err(|e| eprintln!("warning: the OpenPGP certificate cache was not updated ({e:#})"))
+        .ok();
+    if order.is_some() {
+        crate::gpg::cache_unlocked(p, &gpg, &revision);
+    }
+    drop(gpg);
     let mut socket =
         connect(&control)?.ok_or_else(|| Exit::locked("agent stopped while unlocking"))?;
     deadlines(&socket, UNLOCK_TIMEOUT)?;
@@ -193,10 +211,15 @@ pub fn unlock(p: &Paths) -> Result<String> {
     // Matches parse_unlock's error text exactly as an older agent
     // sends it; keep that error free of added context.
     control_reply(&mut socket).map_err(|e| {
-        if !pins.is_empty() && e.to_string() == "trailing data in unlock request" {
+        if [
+            "trailing data in unlock request",
+            "invalid OpenPGP section in unlock request",
+        ]
+        .contains(&e.to_string().as_str())
+        {
             e.context(
-                "the running agent predates OpenPGP signing keys; restart it \
-                 (kw agent stop, then kw agent start)",
+                "the running agent is older than this kw; restart it (kw agent stop, then kw \
+                 agent start)",
             )
         } else {
             e
@@ -249,7 +272,13 @@ fn try_refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Result<Refreshed> 
         return Ok(Refreshed::NotRunning);
     };
     disable_core_dumps()?;
-    let payload = encode_snapshot(REFRESH, &snapshot.config, &snapshot.keys, &snapshot.pins)?;
+    // OpenPGP keys follow key changes through GPG_UPDATE; a refresh keeps
+    // the ones the agent holds.
+    let no_gpg = crate::gpg::Snapshot {
+        revision: [0; 32],
+        entries: Vec::new(),
+    };
+    let payload = encode_snapshot(REFRESH, &snapshot.config, &snapshot.keys, &no_gpg)?;
     deadlines(&socket, REFRESH_TIMEOUT)?;
     send_frame(&mut socket, &payload)?;
     drop(payload);
@@ -313,8 +342,10 @@ pub struct Status {
     pub auto_lock: Option<String>,
     /// The agent socket for SSH_AUTH_SOCK.
     pub socket: PathBuf,
-    /// OpenPGP signing keys loaded since unlock.
+    /// OpenPGP signing keys loaded at unlock or by a key change since.
     pub signers: Vec<Signer>,
+    /// OpenPGP keys whose signing keys are not loaded, and why.
+    pub not_loaded: Vec<NotLoaded>,
     /// The agent's own description.
     #[serde(skip)]
     pub text: String,
@@ -325,8 +356,16 @@ pub struct Signer {
     pub label: String,
     pub signing_key: String,
     pub primary: String,
-    /// The vault changed since it was loaded; it reloads on next use.
+    /// The vault changed since the agent got its keys (on this machine or by
+    /// a pull); `kw agent unlock` loads the current ones.
     pub stale: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NotLoaded {
+    pub label: String,
+    pub primary: String,
+    pub reason: String,
 }
 
 pub fn status(p: &Paths) -> Result<Status> {
@@ -338,6 +377,7 @@ pub fn status(p: &Paths) -> Result<Status> {
             auto_lock: None,
             socket: socket(p),
             signers: Vec::new(),
+            not_loaded: Vec::new(),
             text: "agent not running".into(),
         });
     };
@@ -348,21 +388,33 @@ pub fn status(p: &Paths) -> Result<Status> {
         .strip_prefix("agent running (unlocked, ")
         .and_then(|rest| rest.split(' ').next())
         .and_then(|n| n.parse().ok());
-    let signers = lines
-        .filter_map(|line| {
-            let (label, rest) = line
-                .strip_prefix("OpenPGP signer ")?
-                .split_once(": signing key ")?;
-            let (signing_key, rest) = rest.split_once(" (primary ")?;
-            let (primary, rest) = rest.split_once(')')?;
-            Some(Signer {
+    let mut signers = Vec::new();
+    let mut not_loaded = Vec::new();
+    for line in lines {
+        if let Some((label, rest)) = line
+            .strip_prefix("OpenPGP signer ")
+            .and_then(|rest| rest.split_once(": signing key "))
+            && let Some((signing_key, rest)) = rest.split_once(" (primary ")
+            && let Some((primary, rest)) = rest.split_once(')')
+        {
+            signers.push(Signer {
                 label: label.to_owned(),
                 signing_key: signing_key.to_owned(),
                 primary: primary.to_owned(),
                 stale: !rest.is_empty(),
-            })
-        })
-        .collect();
+            });
+        } else if let Some((label, rest)) = line
+            .strip_prefix("OpenPGP key ")
+            .and_then(|rest| rest.split_once(" not loaded (primary "))
+            && let Some((primary, reason)) = rest.split_once("): ")
+        {
+            not_loaded.push(NotLoaded {
+                label: label.to_owned(),
+                primary: primary.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+    }
     Ok(Status {
         running: true,
         locked: identities.is_none(),
@@ -370,6 +422,7 @@ pub fn status(p: &Paths) -> Result<Status> {
         auto_lock: (!policy.is_empty()).then(|| policy.to_owned()),
         socket: socket(p),
         signers,
+        not_loaded,
         text,
     })
 }
@@ -1056,6 +1109,8 @@ impl Server {
         let old = state.unlocked.take().expect("unlocked");
         next.ticket = old.ticket;
         next.activity = old.activity;
+        // OpenPGP keys follow key changes through GPG_UPDATE.
+        next.gpg = old.gpg;
         let gone: Vec<Vec<u8>> = old
             .types
             .into_keys()
@@ -1084,6 +1139,7 @@ fn control_client(mut socket: UnixStream, server: &Server) -> Result<()> {
     }
     let (result, stop) = match (*op, data.is_empty()) {
         (STATUS, true) => (server.status(), false),
+        (GPG_UPDATE, false) => (openpgp::serve_update(server, data), false),
         (UNLOCK, false) => (
             server
                 .unlock(&mut server.state.write().unwrap(), data)
@@ -1264,15 +1320,15 @@ fn take_str<'a>(data: &mut &'a [u8]) -> Result<&'a str> {
     Ok(std::str::from_utf8(take_string(data)?)?)
 }
 
-/// The OpenPGP section (signing label to pinned primary fingerprint) is only
-/// present when the vault has signing keys, so SSH-only snapshots keep the
-/// format that older agents accept.
+/// The OpenPGP section (each signing key's certificate with its unlocked
+/// signing keys) is only present when the vault has keys that can sign, so
+/// SSH-only snapshots keep the format that older agents accept.
 fn encode_unlock(
     config: &str,
     keys: &[Identity],
-    pins: &BTreeMap<String, String>,
+    gpg: &crate::gpg::Snapshot,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    encode_snapshot(UNLOCK, config, keys, pins)
+    encode_snapshot(UNLOCK, config, keys, gpg)
 }
 
 /// An UNLOCK or REFRESH request. In a REFRESH, an empty private key means:
@@ -1281,11 +1337,11 @@ fn encode_snapshot(
     op: u8,
     config: &str,
     keys: &[Identity],
-    pins: &BTreeMap<String, String>,
+    gpg: &crate::gpg::Snapshot,
 ) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(keys.len() <= MAX_IDENTITIES, "too many identities");
     ensure!(
-        pins.len() <= MAX_IDENTITIES,
+        gpg.entries.len() <= MAX_IDENTITIES,
         "too many OpenPGP signing keys"
     );
     let mut size = 9usize.saturating_add(config.len());
@@ -1298,11 +1354,8 @@ fn encode_snapshot(
             size = size.saturating_add(4).saturating_add(host.len());
         }
     }
-    for (label, fingerprint) in pins {
-        size = size
-            .saturating_add(12)
-            .saturating_add(label.len())
-            .saturating_add(fingerprint.len());
+    if !gpg.entries.is_empty() {
+        size = size.saturating_add(openpgp::section_size(gpg));
     }
     ensure!(size <= MAX_CONTROL, "unlock snapshot is too large");
     // Size the allocation before copying any keys, to avoid reallocating
@@ -1319,12 +1372,8 @@ fn encode_snapshot(
             put_string(&mut out, host.as_bytes());
         }
     }
-    if !pins.is_empty() {
-        out.extend((pins.len() as u32).to_be_bytes());
-        for (label, fingerprint) in pins {
-            put_string(&mut out, label.as_bytes());
-            put_string(&mut out, fingerprint.as_bytes());
-        }
+    if !gpg.entries.is_empty() {
+        openpgp::put_section(&mut out, gpg);
     }
     Ok(out)
 }
@@ -1356,17 +1405,7 @@ fn parse_unlock(mut data: &[u8]) -> Result<Snapshot<'_>> {
             .collect::<Result<_>>()?;
         keys.push(VaultKey { pem, public, hosts });
     }
-    let mut gpg = openpgp::Keys::default();
-    if !data.is_empty() {
-        let count = take_u32(&mut data)?;
-        ensure!(
-            (1..=MAX_IDENTITIES).contains(&count),
-            "invalid OpenPGP section in unlock request"
-        );
-        for _ in 0..count {
-            gpg.pin(take_str(&mut data)?, take_str(&mut data)?)?;
-        }
-    }
+    let gpg = openpgp::Keys::parse_section(&mut data)?;
     ensure!(data.is_empty(), "trailing data in unlock request");
     Ok(Snapshot { config, keys, gpg })
 }
@@ -1698,6 +1737,13 @@ mod tests {
     use super::*;
     use ssh_key::{Algorithm, LineEnding, rand_core::OsRng};
 
+    fn no_gpg() -> crate::gpg::Snapshot {
+        crate::gpg::Snapshot {
+            revision: [0; 32],
+            entries: Vec::new(),
+        }
+    }
+
     #[test]
     fn sign_requests_require_exact_key_and_flags() {
         let types = HashMap::from([
@@ -1744,15 +1790,25 @@ mod tests {
             raw_include.display()
         );
         let raw = [b"# \xff\n", raw.as_bytes()].concat();
-        let pins = BTreeMap::from([(
-            "release".to_owned(),
-            "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
-        )]);
-        let serialized = encode_unlock(&crate::source::from_bytes(&raw), &[id], &pins)?;
+        let (cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+            .add_userid("Fixture <fixture@example.invalid>")
+            .add_signing_subkey()
+            .generate()?;
+        let pinned = cert.clone().strip_secret_key_material();
+        let unlocked = crate::gpg::unlock_signers(cert, &pinned, &mut |_| bail!("unprotected"))?;
+        let gpg = crate::gpg::Snapshot {
+            revision: [1; 32],
+            entries: vec![crate::gpg::AgentEntry {
+                label: "release".into(),
+                cert: unlocked.cert,
+                note: String::new(),
+            }],
+        };
+        let serialized = encode_unlock(&crate::source::from_bytes(&raw), &[id], &gpg)?;
         let request = parse_unlock(&serialized[1..])?;
         // The OpenPGP section is strict, and absent for SSH-only vaults.
         assert!(parse_unlock(&[&serialized[1..], &[0][..]].concat()).is_err());
-        let ssh_only = encode_unlock("", &[], &BTreeMap::new())?;
+        let ssh_only = encode_unlock("", &[], &no_gpg())?;
         assert_eq!(ssh_only.as_slice(), [UNLOCK, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(parse_unlock(&[&ssh_only[1..], &[0, 0, 0, 0][..]].concat()).is_err());
         let (mut socket, mut stock) = UnixStream::pair()?;
@@ -1848,7 +1904,7 @@ mod tests {
             })
         };
         let snapshot = |keys: &[Identity]| -> Result<Zeroizing<Vec<u8>>> {
-            encode_snapshot(REFRESH, "Host *.invalid\n", keys, &BTreeMap::new())
+            encode_snapshot(REFRESH, "Host *.invalid\n", keys, &no_gpg())
         };
         let ops = || -> Vec<u8> { requests.lock().unwrap().iter().map(|r| r[0]).collect() };
         let refresh = |data: &[u8]| server.refresh(&mut server.state.write().unwrap(), &data[1..]);
@@ -1865,7 +1921,7 @@ mod tests {
         );
         assert!(ops().is_empty() && !paths.managed_config().exists());
 
-        let unlock = encode_unlock("", &[identity(&a, true, "a.invalid")?], &BTreeMap::new())?;
+        let unlock = encode_unlock("", &[identity(&a, true, "a.invalid")?], &no_gpg())?;
         server.unlock(&mut server.state.write().unwrap(), &unlock[1..])?;
         assert_eq!(ops(), [ADD]);
         let earlier = Instant::now() - Duration::from_secs(10);
@@ -1937,7 +1993,7 @@ mod tests {
             1
         );
         // An unlock never keeps keys: an empty private key is an error.
-        let keep = encode_unlock("", &[identity(&b, false, "b.invalid")?], &BTreeMap::new())?;
+        let keep = encode_unlock("", &[identity(&b, false, "b.invalid")?], &no_gpg())?;
         assert!(
             server
                 .unlock(&mut server.state.write().unwrap(), &keep[1..])
@@ -1975,7 +2031,7 @@ mod tests {
                 fingerprint: String::new(),
                 hosts: vec!["fixture.invalid".into()],
             }],
-            &BTreeMap::new(),
+            &no_gpg(),
         )?;
         let spawn_control = |request: &[u8]| -> Result<_> {
             let (mut client, worker) = UnixStream::pair()?;

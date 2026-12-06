@@ -72,7 +72,7 @@ const KEY_FIELDS: [&str; 9] = [
     "comment",
     "replaces",
 ];
-const GPG_FIELDS: [&str; 7] = [
+const GPG_FIELDS: [&str; 10] = [
     "label",
     "fingerprint",
     "storage",
@@ -80,6 +80,9 @@ const GPG_FIELDS: [&str; 7] = [
     "signing_capable",
     "problem",
     "expires",
+    "signing_key",
+    "default",
+    "revocation_certificate",
 ];
 
 impl Env {
@@ -296,7 +299,17 @@ fn missing_arguments_exit_2_and_name_the_argument_without_a_terminal() {
             "<FILE> or --fnox-secret <SECRET>",
         ),
         (&["gpg", "rm"], "<LABEL>"),
-        (&["gpg", "sign"], "--key <LABEL>"),
+        (&["gpg", "new"], "<LABEL>"),
+        (&["gpg", "new", "release"], "--name <NAME>"),
+        (&["gpg", "new", "release", "--name", "R"], "--email <EMAIL>"),
+        (&["gpg", "use"], "<LABEL> or --clear"),
+        (&["gpg", "revoke"], "<LABEL>"),
+        (&["gpg", "subkey", "list"], "<LABEL>"),
+        (&["gpg", "subkey", "new"], "<LABEL>"),
+        (&["gpg", "subkey", "use"], "<LABEL>"),
+        (&["gpg", "subkey", "use", "release"], "<SUBKEY>"),
+        (&["gpg", "subkey", "revoke", "release"], "<SUBKEY>"),
+        (&["gpg", "sign"], "<FILE>"),
         (&["gpg", "sign", "--key", "release"], "<FILE>"),
         (&["gpg", "verify"], "--signer <LABEL> or --cert <FILE>"),
         (&["gpg", "verify", "--cert", text(&cert)], "<SIGNATURE>"),
@@ -527,7 +540,8 @@ fn json_output_follows_the_documented_schema() {
             "signing",
             "revoked",
             "created",
-            "expires"
+            "expires",
+            "star"
         ])
     );
     assert_eq!(subkey["signing"], true);
@@ -594,7 +608,8 @@ fn json_output_follows_the_documented_schema() {
             "identities",
             "auto_lock",
             "socket",
-            "signers"
+            "signers",
+            "not_loaded"
         ])
     );
     assert_eq!(agent["running"], false);
