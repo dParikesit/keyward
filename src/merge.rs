@@ -54,6 +54,9 @@ fn entry_name(kind: &str, name: &str) -> String {
 pub struct Conflict {
     pub kind: &'static str,
     pub name: String,
+    /// What identifies the entry: the kind and the normalized header of a
+    /// configuration block, or the label of a record.
+    pub key: String,
     /// What differs, e.g. "Port 2222 (yours) vs 2223 (theirs)".
     pub detail: String,
     /// The entry's text on each side, when it can be edited (configuration
@@ -107,7 +110,14 @@ struct Block<'a> {
     name: String,
     /// The identity: kind and normalized arguments, numbered when repeated.
     key: String,
+    /// The kind and normalized arguments, without the number.
+    header: String,
     text: &'a str,
+}
+
+/// The kind and normalized arguments of a Host or Match line.
+fn header_key(kind: &str, line: &str) -> String {
+    format!("{kind} {}", visible(&arguments(line)).to_ascii_lowercase())
 }
 
 fn separator(c: char) -> bool {
@@ -169,6 +179,7 @@ fn blocks(config: &str) -> Vec<Block<'_>> {
             kind: "global",
             name: "preamble".into(),
             key: "global".into(),
+            header: "global".into(),
             text: &config[..first],
         });
     }
@@ -177,18 +188,19 @@ fn blocks(config: &str) -> Vec<Block<'_>> {
         let end = found.get(i + 1).map_or(config.len(), |(_, next)| *next);
         let text = &config[*start..end];
         let name = visible(&arguments(first_line(text)));
-        let base = format!("{kind} {}", name.to_ascii_lowercase());
-        let count = seen.entry(base.clone()).or_insert(0);
+        let header = header_key(kind, first_line(text));
+        let count = seen.entry(header.clone()).or_insert(0);
         *count += 1;
         let (key, name) = if *count == 1 {
-            (base, name)
+            (header.clone(), name)
         } else {
-            (format!("{base}#{count}"), format!("{name} ({count})"))
+            (format!("{header}#{count}"), format!("{name} ({count})"))
         };
         blocks.push(Block {
             kind,
             name,
             key,
+            header,
             text,
         });
     }
@@ -365,8 +377,9 @@ fn block_detail(
     }
 }
 
-/// Checks the text of an edited configuration entry before it is used.
-pub(crate) fn check_edit(kind: &str, text: &str) -> Result<()> {
+/// Checks the text of an edited configuration entry before it is used: it
+/// is empty (the entry goes), or the same single entry.
+pub(crate) fn check_edit(conflict: &Conflict, text: &str) -> Result<()> {
     for line in text.lines() {
         ensure!(
             !["<<<<<<<", "=======", ">>>>>>>"]
@@ -375,24 +388,43 @@ pub(crate) fn check_edit(kind: &str, text: &str) -> Result<()> {
             Exit::input("the edited entry still contains conflict markers")
         );
     }
-    let mut lines = text.split_inclusive('\n').filter(|line| {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let headers: Vec<&str> = text
+        .split_inclusive('\n')
+        .filter(|line| block_kind(line).is_some())
+        .collect();
+    if conflict.kind == "global" {
+        ensure!(
+            headers.is_empty(),
+            Exit::input("the global settings cannot contain Host or Match lines")
+        );
+        return Ok(());
+    }
+    let first = text.split_inclusive('\n').find(|line| {
         let keyword = crate::config::keyword(line);
         !keyword.is_empty() && !keyword.starts_with('#')
     });
-    if kind == "global" {
-        ensure!(
-            !text.split_inclusive('\n').any(|l| block_kind(l).is_some()),
-            Exit::input("the global settings cannot contain Host or Match lines")
-        );
-    } else if let Some(first) = lines.next() {
-        ensure!(
-            block_kind(first).is_some(),
-            Exit::input(
-                "an edited entry must start with its Host or Match line; settings before it \
-                 would apply to the entry above"
-            )
-        );
-    }
+    ensure!(
+        first.is_some_and(|line| block_kind(line).is_some()),
+        Exit::input(
+            "an edited entry must start with its Host or Match line; settings before it would \
+             apply to the entry above"
+        )
+    );
+    let same = match headers.as_slice() {
+        [line] => block_kind(line).is_some_and(|kind| header_key(kind, line) == conflict.key),
+        _ => false,
+    };
+    ensure!(
+        same,
+        Exit::input(format!(
+            "keep exactly one block with the header of {}; to rename, add or split entries, \
+             edit the configuration after the pull",
+            entry_name(conflict.kind, &conflict.name)
+        ))
+    );
     Ok(())
 }
 
@@ -456,6 +488,7 @@ pub(crate) fn merge_config(
             let conflict = Conflict {
                 kind: block.kind,
                 name: block.name.clone(),
+                key: block.header.clone(),
                 detail: block_detail(tb, tm, tt, block.kind != "global"),
                 mine: tm.map(str::to_owned),
                 theirs: tt.map(str::to_owned),
@@ -465,7 +498,7 @@ pub(crate) fn merge_config(
                 Some(Resolution::Mine) => tm,
                 Some(Resolution::Theirs) => tt,
                 Some(Resolution::Edited(edited)) => {
-                    check_edit(block.kind, &edited)?;
+                    check_edit(&conflict, &edited)?;
                     let edited = (!edited.trim().is_empty()).then_some(edited);
                     chosen.insert(key.to_owned(), edited);
                     continue;
@@ -488,6 +521,7 @@ pub(crate) fn merge_config(
         let conflict = Conflict {
             kind: "order",
             name: String::new(),
+            key: String::new(),
             detail: "reordered (yours) vs reordered differently (theirs)".into(),
             mine: None,
             theirs: None,
@@ -793,6 +827,7 @@ pub(crate) fn merge_records<T: Serialize + Clone>(
             let conflict = Conflict {
                 kind,
                 name: visible(label),
+                key: label.clone(),
                 detail: record_detail(kind, b, m, t),
                 mine: None,
                 theirs: None,
@@ -921,6 +956,14 @@ mod tests {
         let mut preamble =
             |_: &Conflict| Ok(Some(Resolution::Edited("User root\nHost bastion\n".into())));
         assert!(merge_config(BASE, &mine, &theirs, &mut preamble, &mut open).is_err());
+        // The same single entry: no renames or extra blocks; empty removes it.
+        for edited in ["Host other\n    Port 1\n", "Host bastion\nHost extra\n"] {
+            let mut edit = |_: &Conflict| Ok(Some(Resolution::Edited(edited.into())));
+            assert!(merge_config(BASE, &mine, &theirs, &mut edit, &mut open).is_err());
+        }
+        let mut remove = |_: &Conflict| Ok(Some(Resolution::Edited(String::new())));
+        let merged = merge_config(BASE, &mine, &theirs, &mut remove, &mut open).unwrap();
+        assert_eq!(merged, "User me\nHost web\n    HostName web.example\n");
         // Removing on one side and changing on the other conflicts too.
         let removed = BASE.replace("Host web\n    HostName web.example\n", "");
         let changed = BASE.replace("web.example", "web2.example");

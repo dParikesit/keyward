@@ -130,6 +130,13 @@ pub struct Vault {
     /// existed read as 0. Sync uses it to refuse rollbacks.
     #[serde(default)]
     revision: u64,
+    /// 32 random bytes (base64), the same in every version of this vault.
+    /// Anyone can encrypt to the public recipient; only a holder of the age
+    /// key can read this, so sync accepts a remote version only with the key
+    /// it has seen before. Absent in vaults saved before it existed; the
+    /// next save adds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync_key: Option<Secret>,
     recipient: String,
     pub config: String,
     // Inert v1 metadata: retain until its last key is explicitly relinked.
@@ -723,6 +730,16 @@ pub(crate) fn declared_recipient(bytes: &[u8]) -> Result<String> {
     Ok(parse_envelope(bytes, false)?.1.to_string())
 }
 
+/// The age recipient the working vault declares, without decrypting it.
+pub fn working_recipient(p: &Paths) -> Result<String> {
+    declared_recipient(&read_regular(
+        &working(p)?,
+        MAX_VAULT,
+        "working vault",
+        false,
+    )?)
+}
+
 /// Parses a native age recipient (age1…).
 pub fn parse_recipient(recipient: &str) -> Result<x25519::Recipient> {
     Ok(recipient.parse().map_err(|_| {
@@ -753,6 +770,7 @@ pub fn init(p: &Paths, recipient: &str) -> Result<bool> {
         vault: Vault {
             version: SSH_VERSION,
             revision: 1,
+            sync_key: Some(new_sync_key()),
             recipient: recipient.to_string(),
             config: String::new(),
             legacy_providers: BTreeMap::new(),
@@ -767,6 +785,25 @@ pub fn init(p: &Paths, recipient: &str) -> Result<bool> {
     // command (vault init offers host import) needs no passphrase.
     remember(sealed.as_bytes(), &snapshot.vault);
     Ok(true)
+}
+
+const SYNC_KEY_BYTES: usize = 32;
+/// The largest revision: an exact integer in every JSON reader.
+const MAX_REVISION: u64 = (1 << 53) - 1;
+
+/// The revision after `revision`; fails rather than wrap.
+pub(crate) fn next_revision(revision: u64) -> Result<u64> {
+    revision
+        .checked_add(1)
+        .filter(|next| *next <= MAX_REVISION)
+        .context("vault revision counter overflow")
+}
+
+fn new_sync_key() -> Secret {
+    use ssh_key::rand_core::{OsRng, RngCore};
+    let mut bytes = Zeroizing::new([0u8; SYNC_KEY_BYTES]);
+    OsRng.fill_bytes(&mut *bytes);
+    Secret(Zeroizing::new(STANDARD.encode(*bytes)))
 }
 
 /// Encrypts `vault` to its own recipient, padded (see `PAD_STEP`).
@@ -863,6 +900,19 @@ impl Vault {
             "unsupported vault schema version"
         );
         ensure!(
+            self.revision <= MAX_REVISION,
+            "invalid vault revision counter"
+        );
+        if let Some(key) = &self.sync_key {
+            ensure!(
+                STANDARD
+                    .decode(key.as_str())
+                    .map(Zeroizing::new)
+                    .is_ok_and(|bytes| bytes.len() == SYNC_KEY_BYTES),
+                "invalid vault sync key"
+            );
+        }
+        ensure!(
             self.config.len() <= MAX_CONFIG
                 && !self
                     .config
@@ -941,13 +991,17 @@ impl Vault {
         Ok(self.keys[&label].info(&label))
     }
 
-    /// The schema version for the contents, and no unreferenced legacy data.
+    /// The schema version for the contents, a sync key, and no unreferenced
+    /// legacy data.
     fn schema(&mut self) {
         self.version = if self.gpg.is_empty() {
             SSH_VERSION
         } else {
             GPG_VERSION
         };
+        if self.sync_key.is_none() {
+            self.sync_key = Some(new_sync_key());
+        }
         let keys = &self.keys;
         self.legacy_providers.retain(|label, _| {
             keys.values().any(
@@ -957,9 +1011,48 @@ impl Vault {
     }
 
     fn next_revision(&self) -> Result<u64> {
-        self.revision
-            .checked_add(1)
-            .context("vault revision counter overflow")
+        next_revision(self.revision)
+    }
+
+    /// A digest of the sync key, to recognize this vault's versions without
+    /// keeping the key itself; none for a vault saved before sync keys.
+    pub(crate) fn sync_check(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let key = self.sync_key.as_ref()?;
+        let bytes = Zeroizing::new(STANDARD.decode(key.as_str()).ok()?);
+        Some(
+            Sha256::digest(&*bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+        )
+    }
+
+    /// Gives a vault saved before sync keys one. True if it changed.
+    pub(crate) fn ensure_sync_key(&mut self) -> bool {
+        let missing = self.sync_key.is_none();
+        if missing {
+            self.sync_key = Some(new_sync_key());
+        }
+        missing
+    }
+
+    /// Takes the sync key of `other` (the remote's version), so a version
+    /// this machine publishes belongs to the remote's vault. True if it
+    /// changed.
+    pub(crate) fn adopt_sync_key(&mut self, other: &Vault) -> bool {
+        match &other.sync_key {
+            Some(key) if self.sync_key.as_ref().map(Secret::as_str) != Some(key.as_str()) => {
+                self.sync_key = Some(key.clone());
+                true
+            }
+            Some(_) => false,
+            None if self.sync_key.is_none() => {
+                self.sync_key = Some(new_sync_key());
+                true
+            }
+            None => false,
+        }
     }
 
     /// The save counter: every save increments it (0 for vaults saved
@@ -1077,6 +1170,8 @@ impl Vault {
         let mut merged = Vault {
             version: SSH_VERSION,
             revision: mine.revision.max(theirs.revision),
+            // The remote's vault: its key, which other machines expect.
+            sync_key: theirs.sync_key.clone().or_else(|| mine.sync_key.clone()),
             recipient: theirs.recipient.clone(),
             config,
             legacy_providers,
@@ -1697,6 +1792,7 @@ mod tests {
             vault: Vault {
                 version: SSH_VERSION,
                 revision: 7,
+                sync_key: Some(new_sync_key()),
                 recipient: recipient.to_string(),
                 config: "Host demo\n  HostName example.test\n".into(),
                 legacy_providers: BTreeMap::new(),

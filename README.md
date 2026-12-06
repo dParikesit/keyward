@@ -73,7 +73,9 @@ kw vault init --recipient age1… --remote <git-url>   # key set up separately
 `--passphrase-fd`; `--age-key-file PATH` names where to create it, or
 without `--new-age-key` an existing key file (a passphrase-protected one
 needs its passphrase too, or `--recipient`). `--github NAME` creates a public
-repository with `gh` and needs `--yes`.
+repository with `gh` and needs `--yes`. On an existing vault, `init` keeps
+its age key: it only adds Git and the remote, and refuses a different key
+(exit code 2; move the vault to another key with `kw vault rekey`).
 
 `KEYWARD_REPO` selects a dedicated vault repository (default
 `$XDG_DATA_HOME/keyward/vault`, usually `~/.local/share/keyward/vault`). Omit
@@ -245,10 +247,12 @@ one this machine last pushed or pulled (null before), `seen_revision` the
 highest one it has seen on the remote, and `unpushed` what the working vault
 changes compared with the last synced version (every entry, before the first
 sync). `remote` is null without a remote, else `{"url", "state", "revision",
-"commit", "error"}`: `state` is `synced` (it holds the version this machine
-last synced), `newer` (pull it), `older` (a rollback, see below), `empty` (no
-vault yet) or `unknown` (with `--offline`, which never contacts it, or with
-`error` when it could not be read). `agent` is the agent status. The Git
+"commit", "error"}` (`url` without credentials): `state` is `synced` (it
+holds the version this machine last synced), `newer` (pull it), `older` (a
+rollback, see below), `unverified` (a version without this vault's sync key,
+see below), `empty` (no vault yet) or `unknown` (with `--offline`, which never
+contacts it, or with `error` when it could not be read, e.g. after a rekey
+elsewhere). `agent` is the agent status. The Git
 fields stay Git's view: `ahead` and `behind` compare with the last fetched
 upstream, `commit` and `upstream` are null before the first push, and each
 change's `status` is Git's two-letter short code (`??`, ` M`, …). `vault pull`
@@ -558,10 +562,12 @@ kw vault pull                    # merges unpushed changes into a newer version
 **The remote keeps only the latest version.** Every push replaces the
 remote branch with a single commit of `vault.toml`, by the author and
 committer `keyward <keyward@users.noreply.invalid>`, dated in UTC, with the
-message "Update encrypted vault". The push is forced only with a lease on
-the remote tip this machine last saw, so it never replaces a version this
-machine has not merged (exit code 4: run `kw vault pull` first). In a
-terminal it shows what it changes and asks:
+message "Update encrypted vault". A push first fetches the remote's tip and
+checks it: normally it must hold the version this machine last pushed or
+pulled, else push refuses (exit code 4: run `kw vault pull` first). The push
+is then forced only with a lease on that fetched tip, so a version that
+arrives meanwhile is never replaced (exit code 4 again). In a terminal it
+shows what it changes and asks:
 
 ```text
 Replace GitHub v13 with v14:
@@ -578,16 +584,30 @@ hash on GitHub, and in existing clones and forks: rotate a key you no longer
 want in an old version. A vault never pushed before needs nothing; its first
 push publishes one commit, whatever its local history.
 
-**Revisions and rollbacks.** Every save increments a revision counter inside
-the encrypted payload (`v14`). This machine remembers the highest revision it
-has seen and the version it last pushed or pulled (its ciphertext, so it can
-be decrypted later), in a state file beside the repository that is never
-pushed (`vault.keyward-sync.toml` next to the default vault). A pull or clone
-refuses a remote revision older than one this machine has seen (exit code 4):
-someone rolled the remote back. `kw vault push` then restores the newest
-version, as a new revision. If you restored an older version on purpose,
-delete the state file first. A push always publishes a revision above every
-one this machine has seen, also after `kw vault import` of an older backup.
+**Revisions, rollbacks and forgeries.** Every save increments a revision
+counter inside the encrypted payload (`v14`). This machine remembers the
+highest revision it has seen and the version it last pushed or pulled (its
+ciphertext, so it can be decrypted later), in a state file beside the
+repository that is never pushed (`vault.keyward-sync.toml` next to the
+default vault). A pull or clone refuses a remote revision older than one
+this machine has seen (exit code 4): someone rolled the remote back.
+`kw vault push` then restores the newest version, as a new revision; changes
+someone made on top of the rolled-back version are not merged, and show in
+its list as removed or changed. If you restored an older version on
+purpose, delete the state file first. A push always publishes a revision
+above every one this machine has seen, also after `kw vault import` of an
+older backup.
+
+The age recipient is public, so anyone who can push to the repository can
+encrypt a vault of their own to it, with any revision and contents (a
+`ProxyCommand`, say). Every vault therefore also carries a random sync key
+inside its encryption, the same in all its versions; only holders of the age
+key can read it. This machine keeps a digest of it in the state file, and a
+pull, clone or status refuses a remote version without that key (exit code
+4; status shows `unverified`). `kw vault push` replaces such a version. A
+machine without state for the vault, such as a first clone, cannot tell and
+trusts the first key it sees. Vaults saved before sync keys get one at their
+next save.
 
 **Merging.** When the remote holds a newer version and this machine has
 unpushed changes, `kw vault pull` merges them entry by entry: the SSH
@@ -619,23 +639,30 @@ locked in the vault). It needs this machine's copy of the age key file: one
 shared key opens the vault on every machine. In a terminal, clone asks for
 the key file, then offers the Include and to start and unlock the agent.
 `kw vault pull` reuses the saved key path; use `--age-key-file PATH` if you
-moved it. Provision external provider access separately on each machine.
+moved it. `clone` and `pull` save that path only once it opened the vault.
+Sync accepts `https`, `ssh`, `git` and local remotes, not plain `http`.
+Provision external provider access separately on each machine.
 
 `kw vault rekey` re-encrypts the vault to another age key, as a new
 revision: create one (`--new-age-key`, protected with a passphrase) or use
 an existing key file (`--age-key-file PATH`). The current key must still open
-the vault; the new key's path is saved in settings. Push or pull the changes
-of every machine first; after `kw vault push`, every machine needs the new key
-file (`kw vault pull --age-key-file PATH`). The old key still opens older
-copies: backups, clones, and old versions GitHub may keep reachable by hash.
+the vault; the new key's path is saved in settings, and this machine's copy
+of the last synced version moves to the new key too. After `kw vault push`,
+every other machine needs the new key file: without local changes,
+`kw vault pull --age-key-file PATH` takes the new version (with the old key,
+pull and push explain that the remote was rekeyed, exit code 4). A machine
+with unpushed changes runs `kw vault rekey --age-key-file PATH` first (its
+current key still opens them), then `kw vault pull` merges as usual. The old
+key still opens older copies: backups, clones, and old versions GitHub may
+keep reachable by hash.
 
 The format is still a single regular `vault.toml` per commit; history is
 never merged or published. An unlocked agent represents a snapshot:
 explicitly lock/unlock after changing or pulling keys or configuration.
 
 **Compatibility.** The first save by this version adds the revision counter
-to the encrypted record. Older keyward versions cannot open such a vault:
-upgrade every machine before you push from an upgraded one.
+and the sync key to the encrypted record. Older keyward versions cannot open
+such a vault: upgrade every machine before you push from an upgraded one.
 
 ## Moving from sshp
 

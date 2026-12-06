@@ -77,7 +77,29 @@ pub fn load() -> Result<Settings> {
     Ok(settings)
 }
 
+/// An age key file this process uses instead of the saved one.
+static IDENTITY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Uses `path` as the age identity for the rest of this process, without
+/// saving it: `vault clone` and `vault pull --age-key-file` save it once it
+/// has opened the vault.
+pub fn use_identity(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    ensure!(
+        absolute.is_file(),
+        Exit::input(format!(
+            "age identity is not a regular file: {}",
+            absolute.display()
+        ))
+    );
+    *IDENTITY.lock().unwrap() = Some(absolute.clone());
+    Ok(absolute)
+}
+
 pub fn identity_path() -> Result<PathBuf> {
+    if let Some(path) = IDENTITY.lock().unwrap().clone() {
+        return Ok(path);
+    }
     identity_or_default(&load()?)
 }
 

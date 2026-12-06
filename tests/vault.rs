@@ -564,6 +564,62 @@ fn a_terminal_push_warns_once_before_replacing_older_history() {
     assert_eq!(world.remote_log().len(), 1);
 }
 
+#[test]
+fn a_push_never_replaces_a_version_that_arrives_during_it() {
+    let world = World::new();
+    let a = world.machine("a");
+    let key = a.vault();
+    let synced = world.remote_tip();
+    let b = world.machine("b");
+    b.clone_with(&key);
+    b.hosts(&format!("{BASE}Host from-b\n"));
+    b.ok(&["vault", "push", "--yes"]);
+    let theirs = world.remote_tip();
+    // A fetches the version it last synced; B's arrives just before A's
+    // push (a Git wrapper moves the remote then).
+    world.git(&world.origin(), &["update-ref", "refs/heads/main", &synced]);
+    a.hosts(&format!("{BASE}Host from-a\n"));
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let wrap = world.path("wrap");
+    fs::create_dir(&wrap).unwrap();
+    fs::write(
+        wrap.join("git"),
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = push ]; then\n    \"{real}\" \
+             --git-dir=\"{origin}\" update-ref refs/heads/main {theirs}\n    break\n  fi\n\
+             done\nexec \"{real}\" \"$@\"\n",
+            real = real.trim(),
+            origin = world.origin().display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(wrap.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = a.command(&["vault", "push", "--yes"]);
+    cmd.env(
+        "PATH",
+        format!(
+            "{}:{}:{}",
+            wrap.display(),
+            world.path("bin").display(),
+            std::env::var("PATH").unwrap()
+        ),
+    );
+    let out = cmd.output().unwrap();
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    shows(
+        &stderr(&out),
+        &["the remote changed during the push", "stale info"],
+    );
+    assert_eq!(world.remote_tip(), theirs, "B's version stays");
+}
+
 // ---------------------------------------------------------------------------
 // 2. Rollback protection
 
@@ -644,6 +700,74 @@ fn a_terminal_shows_the_refused_rollback_and_the_restoring_push() {
             "✓ Pushed v4 to GitHub, replacing v2",
         ],
     );
+}
+
+/// A vault.toml like `genuine`, holding `record` encrypted to `recipient`:
+/// what anyone can make, since the recipient is public.
+fn forge(genuine: &[u8], recipient: &age::x25519::Recipient, record: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8(genuine.to_vec()).unwrap();
+    let envelope: toml::Value = toml::from_str(&text).unwrap();
+    let old = envelope["secrets"]["KEYWARD_VAULT"]["value"]
+        .as_str()
+        .unwrap();
+    let new = STANDARD.encode(age::encrypt(recipient, record).unwrap());
+    text.replace(old, &new).into_bytes()
+}
+
+/// Commits `vault` on top of the remote branch with plain Git.
+fn publish(world: &World, vault: &[u8]) {
+    let scratch = world.path("scratch");
+    let _ = fs::remove_dir_all(&scratch);
+    world.git(world.dir.path(), &["clone", "-q", URL, "scratch"]);
+    fs::write(scratch.join("vault.toml"), vault).unwrap();
+    world.git(&scratch, &["commit", "-q", "-am", "Forged"]);
+    world.git(&scratch, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+#[test]
+fn a_forged_vault_on_the_remote_is_refused_and_a_push_replaces_it() {
+    let world = World::new();
+    let a = world.machine("a");
+    let key = a.vault();
+    let b = world.machine("b");
+    b.clone_with(&key);
+    // Someone with push access encrypts their own vault to the public
+    // recipient: a high revision, a ProxyCommand, without the sync key.
+    let identity = identity_in(&key, None);
+    let genuine = a.vault_bytes();
+    let mut forged: Value = serde_json::from_slice(&record(&genuine, &identity)).unwrap();
+    assert!(forged["sync_key"].is_string(), "{forged}");
+    forged["revision"] = json!(99);
+    forged["config"] = json!("Host bastion\n    ProxyCommand sh -c 'touch /tmp/pwned'\n");
+    let mut stripped = forged.clone();
+    stripped.as_object_mut().unwrap().remove("sync_key");
+    forged["sync_key"] = json!(STANDARD.encode([7u8; 32]));
+    for fake in [&stripped, &forged] {
+        let bytes = serde_json::to_vec(fake).unwrap();
+        publish(&world, &forge(&genuine, &identity.to_public(), &bytes));
+        let before = (b.vault_bytes(), fs::read(b.state()).unwrap());
+        b.fails(&["vault", "pull"], 4, "without this vault's sync key");
+        assert_eq!((b.vault_bytes(), fs::read(b.state()).unwrap()), before);
+        let status = b.json(&["vault", "status"]);
+        assert_eq!(status["remote"]["state"], "unverified");
+        assert_eq!(
+            status["seen_revision"], 2,
+            "a forged revision is not remembered"
+        );
+        // A clone where this machine knows the vault refuses it too.
+        let again = b.repo.with_file_name("again");
+        fs::rename(&b.repo, &again).unwrap();
+        b.fails(&["vault", "clone", URL], 4, "without this vault's sync key");
+        fs::rename(&again, &b.repo).unwrap();
+    }
+    // A push replaces it, above the revisions this machine trusts.
+    let out = a.run(&["vault", "push", "--yes", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("holds a vault without this vault's sync key"));
+    let pushed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pushed["revision"], 3);
+    assert!(b.ok(&["vault", "pull"]).contains("Updated to v3"));
+    assert_eq!(b.config(), BASE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,6 +1234,60 @@ fn init_without_a_terminal_takes_every_answer_as_a_flag() {
     assert!(!d.repo.exists());
 }
 
+#[test]
+fn init_on_an_existing_vault_keeps_its_key_and_settings() {
+    let world = World::new();
+    let a = world.machine("a");
+    let key = a.init();
+    let settings = a.home.join(".config/keyward/settings.toml");
+    let before = fs::read(&settings).unwrap();
+    a.fails(
+        &["vault", "init", "--new-age-key", "--passphrase-stdin"],
+        2,
+        "kw vault rekey --new-age-key",
+    );
+    let (other, other_recipient) = a.plain_key("other.txt");
+    a.fails(
+        &["vault", "init", "--age-key-file", text(&other)],
+        2,
+        "is not the age key of the vault",
+    );
+    a.fails(
+        &["vault", "init", "--recipient", &other_recipient],
+        2,
+        "is encrypted to",
+    );
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    assert!(!a.home.join(".config/keyward/age.txt.age").exists());
+    // Its own key again: nothing changes.
+    let vault = a.vault_bytes();
+    a.ok(&[
+        "vault",
+        "init",
+        "--age-key-file",
+        text(&key),
+        "--remote",
+        URL,
+    ]);
+    assert_eq!(a.vault_bytes(), vault);
+    // A key file given with a recipient must be that recipient's.
+    let b = world.machine("b");
+    let (_, recipient) = b.plain_key("age.txt");
+    b.fails(
+        &[
+            "vault",
+            "init",
+            "--recipient",
+            &recipient,
+            "--age-key-file",
+            text(&other),
+        ],
+        2,
+        "is the age key of",
+    );
+    assert!(!b.repo.exists());
+}
+
 // ---------------------------------------------------------------------------
 // 7. Clone
 
@@ -1428,6 +1606,73 @@ fn rekey_without_a_terminal_moves_the_vault_to_another_key() {
     let identity = identity_in(&key, Some(PHRASE));
     assert_eq!(rekeyed["recipient"], identity.to_public().to_string());
     assert_eq!(record(&a.vault_bytes(), &identity).len(), 65536);
+}
+
+#[test]
+fn other_machines_follow_a_rekey() {
+    let world = World::new();
+    let a = world.machine("a");
+    let old = a.vault();
+    let b = world.machine("b");
+    b.clone_with(&old);
+    let c = world.machine("c");
+    c.clone_with(&old);
+    c.hosts(&format!("{BASE}Host from-c\n"));
+    let (new, recipient) = a.plain_key("new.txt");
+    a.ok(&["vault", "rekey", "--age-key-file", text(&new), "--yes"]);
+    a.ok(&["vault", "push", "--yes"]);
+
+    // B, without local changes, still has the old key: told what happened.
+    let out = b.fails(&["vault", "pull"], 4, "it was rekeyed");
+    assert!(stderr(&out).contains(&recipient), "{}", stderr(&out));
+    let status = b.json(&["vault", "status"]);
+    assert!(
+        status["remote"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("it was rekeyed")
+    );
+    // With the new key file it takes the new version and saves the path.
+    let b_new = b.home.join("new.txt");
+    fs::copy(&new, &b_new).unwrap();
+    let pulled = b.json(&["vault", "pull", "--age-key-file", text(&b_new)]);
+    assert_eq!(pulled["result"], "updated");
+    assert_eq!(
+        pulled["changes"],
+        json!([{"change": "~", "kind": "recipient", "name": recipient, "fields": []}])
+    );
+    assert!(b.ok(&["settings"]).contains(text(&b_new)));
+    assert_eq!(b.config(), BASE);
+    // A new clone at the same path still knows the vault by its sync key.
+    fs::remove_dir_all(&b.repo).unwrap();
+    assert!(b.ok(&["vault", "clone", URL]).contains("Cloned v3"));
+    let state = fs::read_to_string(b.state()).unwrap();
+    assert!(
+        state.contains(&recipient) && state.contains("seen = 3"),
+        "{state}"
+    );
+
+    // C has unpushed changes under the old key: it rekeys them first.
+    let c_old = c.home.join("age.txt");
+    let c_new = c.home.join("new.txt");
+    fs::copy(&new, &c_new).unwrap();
+    c.fails(&["vault", "push", "--yes"], 4, "it was rekeyed");
+    c.fails(
+        &["vault", "pull", "--age-key-file", text(&c_new)],
+        4,
+        "kw vault rekey --age-key-file",
+    );
+    assert!(
+        c.ok(&["settings"]).contains(text(&c_old)),
+        "a failed pull saves no key path"
+    );
+    c.ok(&["vault", "rekey", "--age-key-file", text(&c_new), "--yes"]);
+    let merged = c.json(&["vault", "pull"]);
+    assert_eq!(merged["result"], "merged");
+    assert_eq!(c.config(), format!("{BASE}Host from-c\n"));
+    assert!(c.ok(&["vault", "push", "--yes"]).contains("Pushed v5"));
+    assert!(b.ok(&["vault", "pull"]).contains("Updated to v5"));
+    assert!(b.config().contains("Host from-c"));
 }
 
 #[test]

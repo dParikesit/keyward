@@ -41,9 +41,10 @@ const CLONE_ABOUT: &str = "\
 Clone a vault from its Git remote and validate its latest version.
 
 The vault is encrypted, so a public repository can be cloned over HTTPS without a login. Only \
-the latest version is fetched and decrypted with this machine's age key; the revision becomes \
-the one this machine has seen. In a terminal it then offers the Include for ~/.ssh/config and \
-to start and unlock the agent.";
+the latest version is fetched and decrypted with this machine's age key; this machine then \
+remembers its revision and sync key. Where this machine knew the vault before (the same path), \
+an older revision or another sync key is refused (exit code 4). In a terminal it then offers the \
+Include for ~/.ssh/config and to start and unlock the agent.";
 
 const STATUS_ABOUT: &str = "\
 Show the vault's revision, the changes not pushed yet, the remote's revision and the agent.
@@ -55,11 +56,12 @@ const PUSH_ABOUT: &str = "\
 Publish the vault as the remote's only commit.
 
 The remote keeps only the latest version: each push replaces the branch with one commit by \
-\"keyward\", forced only if the remote still holds the version this machine last synced. If the \
-remote holds a version this machine has not merged, push refuses (exit code 4): run `kw vault \
-pull` first. In a terminal it shows what changes and asks; otherwise pass --yes. The first push \
-to a remote with older history replaces that history; old versions may stay reachable by commit \
-hash and in existing clones.";
+\"keyward\", forced only with a lease on the tip it fetched and checked. If the remote holds a \
+version this machine has not merged, push refuses (exit code 4): run `kw vault pull` first. A \
+remote version older than one this machine has seen (a rollback), or without this vault's sync \
+key (not saved with its age key), is replaced after a warning. In a terminal it shows what \
+changes and asks; otherwise pass --yes. The first push to a remote with older history replaces \
+that history; old versions may stay reachable by commit hash and in existing clones.";
 
 const PULL_ABOUT: &str = "\
 Bring in the remote's latest version.
@@ -69,7 +71,12 @@ merged entry by entry (Host blocks by header, SSH and GPG keys by label) with th
 machine last synced as the base; then run `kw vault push`. Conflicting entries are asked about \
 in a terminal (keep yours, theirs, or edit), or settled with --prefer; otherwise pull fails with \
 exit code 4 and changes nothing. A remote revision older than one this machine has seen is \
-refused (exit code 4): that would roll the vault back.";
+refused (exit code 4): that would roll the vault back. So is a remote version without this \
+vault's sync key, which only holders of its age key can read: anyone can encrypt a vault to the \
+public recipient.
+
+After a rekey on another machine, pull with --age-key-file and the new key file; with unpushed \
+changes, run `kw vault rekey --age-key-file PATH` first.";
 
 const EXPORT_ABOUT: &str = "\
 Write an encrypted copy of the vault, or with --plaintext a readable decrypted one.
@@ -135,7 +142,7 @@ pub enum VaultCommand {
     Clone {
         /// Git URL of the vault repository
         url: Option<String>,
-        /// This machine's age key file; the path is saved in settings
+        /// This machine's age key file (saved in settings once the clone worked)
         #[arg(long, value_name = "PATH")]
         age_key_file: Option<PathBuf>,
     },
@@ -156,7 +163,7 @@ pub enum VaultCommand {
     /// Bring in the remote's latest version, merging unpushed changes
     #[command(long_about = PULL_ABOUT)]
     Pull {
-        /// Save this machine's age key path first (if it moved)
+        /// This machine's age key file, if it moved or changed (saved once the pull worked)
         #[arg(long, value_name = "PATH")]
         age_key_file: Option<PathBuf>,
         /// Settle every conflicting entry with this side, without asking
@@ -237,10 +244,11 @@ pub fn run(p: &Paths, ui: &Ui, command: VaultCommand) -> Result<()> {
             age_key_file,
             prefer,
         } => {
-            if let Some(path) = age_key_file {
-                settings::set_identity(p, &path)?;
-            }
-            pull(p, ui, prefer)
+            // Used for this pull; saved once it worked.
+            let identity = age_key_file
+                .map(|path| settings::use_identity(&path))
+                .transpose()?;
+            pull(p, ui, prefer, identity.as_deref())
         }
         VaultCommand::Export {
             file,
@@ -439,6 +447,23 @@ fn choose_key(
     Ok(Some(KeyChoice::Existing(path, recipient)))
 }
 
+/// Fails unless the key file opens `recipient`'s vaults; a protected key
+/// file is checked only when its passphrase was given.
+fn key_matches(ui: &Ui, given: &PassphraseArgs, path: &Path, recipient: &str) -> Result<()> {
+    if age_key::is_protected(path)? && !given.given() {
+        return Ok(());
+    }
+    let actual = age_key::recipient(path, key_passphrase(ui, given, path))?;
+    ensure!(
+        actual.to_string() == recipient,
+        Exit::input(format!(
+            "{} is the age key of {actual}, not of {recipient}",
+            path.display()
+        ))
+    );
+    Ok(())
+}
+
 fn keep_a_copy(path: Option<&Path>) {
     match path {
         Some(path) if !age_key::is_protected(path).unwrap_or(true) => eprintln!(
@@ -511,17 +536,19 @@ struct Initialized {
 
 const GITHUB_DEFAULT: &str = "keyward-vault";
 
-/// The GitHub login of gh, if gh is installed and signed in.
-fn gh_login() -> Option<String> {
+/// gh, if it is installed, with the GitHub login it is signed in as.
+fn gh_login() -> Option<Option<String>> {
     let out = Command::new("gh")
         .args(["api", "user", "--jq", ".login"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let login = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-    (out.status.success() && !login.is_empty() && !login.contains(char::is_whitespace))
-        .then_some(login)
+    let login = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Some(
+        (out.status.success() && !login.is_empty() && !login.contains(char::is_whitespace))
+            .then_some(login),
+    )
 }
 
 /// Creates a public GitHub repository with gh; returns its URL.
@@ -574,10 +601,32 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
             "refusing to create a public GitHub repository without confirmation; pass --yes"
         ));
     }
+    // An existing vault keeps its age key: check what was given against it
+    // (its recipient is public) before creating or saving anything.
+    let existing = exists.then(|| vault::working_recipient(p)).transpose()?;
+    if let Some(current) = &existing {
+        ensure!(
+            !args.new_age_key,
+            Exit::input(format!(
+                "a vault already exists at {}; to move it to a new age key, run `kw vault \
+                 rekey --new-age-key`",
+                p.repo.display()
+            ))
+        );
+        if let Some(recipient) = &args.recipient {
+            ensure!(
+                recipient == current,
+                Exit::input(format!(
+                    "the vault at {} is encrypted to {current}, not {recipient}",
+                    p.repo.display()
+                ))
+            );
+        }
+    }
     // 1. The age key.
     let key = if args.recipient.is_some() && !args.new_age_key {
         None
-    } else if exists && !args.new_age_key && args.age_key_file.is_none() {
+    } else if existing.is_some() && args.age_key_file.is_none() {
         eprintln!("A vault already exists at {}", p.repo.display());
         None
     } else {
@@ -596,27 +645,50 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
         }
         key
     };
-    if args.recipient.is_some()
-        && let Some(path) = &args.age_key_file
-    {
-        // --age-key-file with --recipient: only save the path.
-        settings::set_identity(p, path)?;
-    }
-    let recipient = match (&args.recipient, &key) {
-        (Some(recipient), _) => recipient.clone(),
-        (None, Some(key)) => key.recipient().to_string(),
-        (None, None) => vault::load(p)?.recipient().to_owned(),
+    let recipient = match (&args.recipient, &key, &existing) {
+        (Some(recipient), _, _) => recipient.clone(),
+        (None, Some(key), _) => key.recipient().to_string(),
+        (None, None, Some(current)) => current.clone(),
+        (None, None, None) => bail!(Exit::input("choose an age key for the vault")),
     };
+    if let (Some(current), Some(key)) = (&existing, &key) {
+        ensure!(
+            key.recipient().to_string() == *current,
+            Exit::input(format!(
+                "{} is not the age key of the vault at {} (encrypted to {current}); to move \
+                 the vault to it, run `kw vault rekey --age-key-file {}`",
+                key.path().display(),
+                p.repo.display(),
+                key.path().display()
+            ))
+        );
+    }
+    // The key file to save: the chosen one, or one given with --recipient.
+    let identity = match (&key, &args.age_key_file) {
+        (Some(key), _) => Some(key.path().to_owned()),
+        (None, Some(path)) => {
+            key_matches(ui, &args.passphrase, path, &recipient)?;
+            Some(std::path::absolute(path)?)
+        }
+        (None, None) => None,
+    };
+    // 2. The vault. A new key file is written first (a vault must never be
+    // encrypted to a key that was not saved); the setting only once the
+    // vault opened or was created with it.
     if let Some(key) = &key {
         key.create()?;
-        settings::set_identity(p, key.path())?;
         if matches!(key, KeyChoice::New(..)) {
             eprintln!("Created the age key {} ({recipient})", key.path().display());
         }
     }
-    // 2. The vault.
+    if let Some(path) = &identity {
+        settings::use_identity(path)?;
+    }
     if vault::init(p, &recipient)? {
         sync::forget_state(p)?;
+    }
+    if let Some(path) = &identity {
+        settings::set_identity(p, path)?;
     }
     // 3. Its remote.
     let remote = match (&args.remote, &args.github) {
@@ -656,11 +728,12 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
     }
     drop(current);
     vault::forget();
+    let remote = remote.as_deref().map(sync::redact);
     let created = Initialized {
         repository: p.repo.clone(),
         recipient,
         remote: remote.clone(),
-        age_key_file: key.as_ref().map(|k| k.path().to_owned()),
+        age_key_file: identity,
         created_age_key: matches!(key, Some(KeyChoice::New(..))),
         revision,
     };
@@ -669,8 +742,9 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
         if let Some(remote) = &remote {
             writeln!(
                 out,
-                "Run `kw vault push` to publish it to {} ({remote}).",
-                sync::remote_name(remote)
+                "Run `kw vault push` to publish it to {} ({}).",
+                sync::remote_name(remote),
+                visible(remote)
             )?;
         }
         Ok(())
@@ -678,13 +752,19 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
 }
 
 fn choose_remote(ui: &Ui) -> Result<Option<String>> {
-    let login = gh_login();
     let mut choices = Vec::new();
-    if let Some(login) = &login {
-        choices.push(Choice::new(
+    match gh_login() {
+        Some(Some(login)) => choices.push(Choice::new(
             "github",
             format!("Create public repo {login}/{GITHUB_DEFAULT} with gh"),
-        ));
+        )),
+        Some(None) => choices.push(Choice::new(
+            "github",
+            format!(
+                "Create public repo <you>/{GITHUB_DEFAULT} with gh (sign in first: gh auth login)"
+            ),
+        )),
+        None => {}
     }
     choices.push(Choice::new("url", "Use an existing URL…"));
     choices.push(Choice::new("later", "Not now"));
@@ -751,13 +831,18 @@ fn clone(p: &Paths, ui: &Ui, url: Option<String>, age_key_file: Option<PathBuf>)
             "no age identity is configured on this machine; pass --age-key-file <PATH>"
         )),
     };
+    // Used for this clone; saved once it opened the vault.
+    let identity = identity
+        .map(|path| settings::use_identity(&path))
+        .transpose()?;
+    let cloned = sync::clone_repo(p, &url)?;
     if let Some(path) = &identity {
         settings::set_identity(p, path)?;
     }
-    let cloned = sync::clone_repo(p, &url)?;
+    let shown = sync::redact(&url);
     let report = Cloned {
         repository: &p.repo,
-        remote: &url,
+        remote: &shown,
         age_key_file: settings::identity_path()?,
         revision: cloned.revision,
         commit: &cloned.commit,
@@ -828,6 +913,11 @@ fn show_status(out: &mut dyn Write, status: &sync::Status) -> io::Result<()> {
                      refuses it, push restores the newest version",
                     status.seen_revision.unwrap_or_default()
                 )?,
+                "unverified" => writeln!(
+                    out,
+                    "Remote:  {version}on {at}, WITHOUT this vault's sync key: not saved with \
+                     its age key (a forgery, or another vault); pull refuses it, push replaces it"
+                )?,
                 "empty" => writeln!(out, "Remote:  {at} has no vault yet: run `kw vault push`")?,
                 _ => match &remote.error {
                     Some(error) => writeln!(out, "Remote:  {at} could not be reached: {error}")?,
@@ -871,7 +961,15 @@ fn push(p: &Paths, ui: &Ui, yes: bool) -> Result<()> {
         if let (Some(seen), Some(old)) = (plan.rollback, plan.replaces) {
             eprintln!(
                 "⚠ {} holds v{old}, older than v{seen}, which this machine has seen: it was \
-                 rolled back. This push restores a newer version.",
+                 rolled back. This push restores a newer version; changes made on top of the \
+                 rolled-back one are not merged (they show below as removed or changed).",
+                capital(name)
+            );
+        }
+        if plan.foreign {
+            eprintln!(
+                "⚠ {} holds a vault without this vault's sync key: it was not saved with this \
+                 vault's age key (a forgery, or another vault). This push replaces it.",
                 capital(name)
             );
         }
@@ -946,7 +1044,7 @@ fn edit_conflict(conflict: &Conflict) -> Result<String> {
         .with_context(|| format!("could not start the editor {editor}"))?;
     ensure!(status.success(), "the editor {editor} failed ({status})");
     let text = fs::read_to_string(&path).context("read the edited entry")?;
-    merge::check_edit(conflict.kind, &text)?;
+    merge::check_edit(conflict, &text)?;
     Ok(text)
 }
 
@@ -971,7 +1069,7 @@ fn ask(ui: &Ui, conflict: &Conflict) -> Result<Resolution> {
     }
 }
 
-fn pull(p: &Paths, ui: &Ui, prefer: Option<Prefer>) -> Result<()> {
+fn pull(p: &Paths, ui: &Ui, prefer: Option<Prefer>, identity: Option<&Path>) -> Result<()> {
     let mut resolve = |conflict: &Conflict| -> Result<Option<Resolution>> {
         Ok(match prefer {
             Some(Prefer::Mine) => Some(Resolution::Mine),
@@ -982,6 +1080,9 @@ fn pull(p: &Paths, ui: &Ui, prefer: Option<Prefer>) -> Result<()> {
     };
     let pulled = sync::pull(p, &mut resolve)?;
     vault::forget();
+    if let Some(path) = identity {
+        settings::set_identity(p, path)?;
+    }
     let url = sync::origin(p)?.unwrap_or_default();
     let name = sync::remote_name(&url);
     ui.emit(&pulled, |out| match pulled.result {

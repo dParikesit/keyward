@@ -68,8 +68,10 @@ fn git(dir: Option<&Path>) -> Command {
     if crate::ui::no_input() || !io::stdin().is_terminal() {
         cmd.env("GIT_TERMINAL_PROMPT", "0");
     }
+    // No plain http: anyone on the path could serve a fresh clone an old
+    // or forged version.
     cmd.env("GIT_GRAFT_FILE", "/dev/null")
-        .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
+        .env("GIT_ALLOW_PROTOCOL", "file:git:https:ssh")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "--no-pager",
@@ -487,7 +489,13 @@ impl IndexLock {
             .write(true)
             .mode(0o600)
             .open(&path)
-            .context("lock Git index; is another Git operation running?")?;
+            .with_context(|| {
+                format!(
+                    "lock Git index; is another Git operation running? If none is (an \
+                     interrupted sync can leave the lock), delete {}",
+                    path.display()
+                )
+            })?;
         Ok(Self {
             path,
             file,
@@ -581,9 +589,10 @@ fn advance(
 // This machine's sync state
 
 /// What this machine knows about the remote, kept beside the repository
-/// (never in Git): the highest revision it has seen, and the version it
-/// last synced, as the base of a merge and the lease of the next push.
-#[derive(Serialize, Deserialize)]
+/// (never in Git): the highest revision it has seen, the digest of the
+/// vault's sync key, and the version it last synced, as the base of a merge
+/// and the lease of the next push.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     /// The vault's age recipient; a vault encrypted to another one is
@@ -591,12 +600,52 @@ struct State {
     recipient: String,
     /// The highest revision this machine has seen on the remote or pushed.
     seen: u64,
+    /// The digest of the vault's sync key (see `Vault::sync_check`): a
+    /// remote version must carry that key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     synced: Option<Synced>,
 }
 
+/// Whether a remote version belongs to this machine's vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    /// It carries the sync key this machine knows.
+    Verified,
+    /// This machine knows no sync key yet: the first one is trusted.
+    FirstUse,
+    /// It lacks the sync key this machine knows: someone without the age
+    /// key encrypted it to the public recipient, or it is another vault.
+    Unverified,
+}
+
+fn trust(state: Option<&State>, vault: &Vault) -> Trust {
+    match state.and_then(|s| s.key.as_deref()) {
+        None => Trust::FirstUse,
+        Some(check) if vault.sync_check().as_deref() == Some(check) => Trust::Verified,
+        Some(_) => Trust::Unverified,
+    }
+}
+
+fn unverified(p: &Paths) -> Exit {
+    Exit::conflict(format!(
+        "the remote holds a vault without this vault's sync key: it was not saved with this \
+         vault's age key (anyone can encrypt to the public recipient), or it is another vault. \
+         Refusing it. Run `kw vault push` to replace it with yours, or delete {} to accept it",
+        state_path(p).map_or_else(|_| "the sync state".into(), |s| s.display().to_string())
+    ))
+}
+
+fn rekeyed(recipient: &str) -> String {
+    format!(
+        "the remote's vault is encrypted to another age key ({recipient}): it was rekeyed. Get \
+         that key file, then run `kw vault pull --age-key-file PATH`"
+    )
+}
+
 /// The version this machine last pushed or pulled.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Synced {
     revision: u64,
@@ -675,6 +724,9 @@ fn load_state(p: &Paths) -> Result<Option<State>> {
     })?;
     ensure!(
         vault::parse_recipient(&state.recipient).is_ok()
+            && state.key.as_ref().is_none_or(|key| {
+                key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             && state
                 .synced
                 .as_ref()
@@ -707,18 +759,17 @@ pub fn forget_state(p: &Paths) -> Result<()> {
     }
 }
 
-fn synced_state(
-    recipient: &str,
-    seen: u64,
-    tip: &Tip,
-    revision: u64,
-    bytes: &[u8],
-) -> Result<State> {
+/// The state after syncing `vault` (the decrypted `bytes`, which `tip`
+/// holds on the remote), keeping what `previous` knew.
+fn synced_state(previous: Option<&State>, vault: &Vault, tip: &Tip, bytes: &[u8]) -> Result<State> {
     Ok(State {
-        recipient: recipient.to_owned(),
-        seen: seen.max(revision),
+        recipient: vault.recipient().to_owned(),
+        seen: previous.map_or(0, |s| s.seen).max(vault.revision()),
+        key: vault
+            .sync_check()
+            .or_else(|| previous.and_then(|s| s.key.clone())),
         synced: Some(Synced {
-            revision,
+            revision: vault.revision(),
             commit: tip.commit.clone(),
             blob: tip.blob.clone(),
             recipient: Some(vault::declared_recipient(bytes)?),
@@ -727,12 +778,71 @@ fn synced_state(
     })
 }
 
+/// The host of a Git URL (https://host/…, ssh://user@host:22/…, user@host:path).
+fn host(url: &str) -> Option<&str> {
+    let authority = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None => url.split_once(':')?.0,
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    host.split(':').next()
+}
+
 /// "GitHub" for a github.com URL, else "the remote".
 pub fn remote_name(url: &str) -> &'static str {
-    if url.contains("github.com") {
-        "GitHub"
-    } else {
-        "the remote"
+    match host(url).map(str::to_ascii_lowercase) {
+        Some(host) if host == "github.com" || host.ends_with(".github.com") => "GitHub",
+        _ => "the remote",
+    }
+}
+
+/// A URL to show: without the credentials an http(s) URL may carry.
+pub fn redact(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://")
+        && matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+    {
+        let end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..end].rfind('@') {
+            return format!("{scheme}://{}", &rest[at + 1..]);
+        }
+    }
+    url.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_name_github_by_host_and_hide_credentials() {
+        for url in [
+            "https://github.com/me/vault",
+            "https://TOKEN@github.com/me/vault.git",
+            "git@github.com:me/vault.git",
+            "ssh://git@ssh.github.com:443/me/vault.git",
+            "HTTPS://GitHub.com/me/vault",
+        ] {
+            assert_eq!(remote_name(url), "GitHub", "{url}");
+        }
+        for url in [
+            "https://github.com.evil.example/me/vault",
+            "https://evil.example/github.com/vault",
+            "/srv/git/vault.git",
+            "file:///srv/git/github.com",
+        ] {
+            assert_eq!(remote_name(url), "the remote", "{url}");
+        }
+        assert_eq!(
+            redact("https://me:token@github.com/me/vault"),
+            "https://github.com/me/vault"
+        );
+        assert_eq!(
+            redact("https://github.com/me/v@ult"),
+            "https://github.com/me/v@ult"
+        );
+        assert_eq!(redact("git@github.com:me/vault"), "git@github.com:me/vault");
     }
 }
 
@@ -873,9 +983,16 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<Cloned> {
     let opened = vault::open_all(&[&bytes])
         .context("invalid vault snapshot in the remote's latest version")?
         .remove(0);
+    // What this machine knew about the vault at this path: its sync key
+    // must match (also after a rekey); without one, only a vault with the
+    // same age key is the same vault.
     let state = load_state(p)?;
+    let state = match trust(state.as_ref(), &opened) {
+        Trust::Unverified => bail!(unverified(p)),
+        Trust::Verified => state,
+        Trust::FirstUse => state.filter(|s| s.recipient == opened.recipient()),
+    };
     if let Some(state) = &state
-        && state.recipient == opened.recipient()
         && opened.revision() < state.seen
     {
         bail!(Exit::conflict(format!(
@@ -891,13 +1008,7 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<Cloned> {
     repo.checked(&["read-tree", &tip.commit])?;
     require_empty_destination(&p.repo)?;
     fs::rename(&repo.dir, &p.repo).context("install the validated vault repository")?;
-    let seen = state
-        .filter(|s| s.recipient == opened.recipient())
-        .map_or(0, |s| s.seen);
-    save_state(
-        p,
-        &synced_state(opened.recipient(), seen, &tip, opened.revision(), &bytes)?,
-    )?;
+    save_state(p, &synced_state(state.as_ref(), &opened, &tip, &bytes)?)?;
     // An unlock in the same command reads this ciphertext again.
     vault::remember(&bytes, &opened);
     Ok(Cloned {
@@ -924,6 +1035,9 @@ pub struct PushPlan {
     /// The remote was rolled back below this revision, which this machine
     /// has seen; the push restores a newer version.
     pub rollback: Option<u64>,
+    /// The remote holds a version without this vault's sync key (a forgery,
+    /// or another vault); the push replaces it.
+    pub foreign: bool,
 }
 
 /// What `vault push` did.
@@ -942,7 +1056,8 @@ pub struct Pushed {
 /// Publishes the working vault as the remote's only commit, after
 /// `confirm` accepts the plan. Refuses (exit code 4) when the remote holds
 /// a version this machine has not merged, unless its revision is older than
-/// one this machine has seen: then the push undoes that rollback.
+/// one this machine has seen (the push undoes that rollback) or it lacks
+/// this vault's sync key (the push replaces it).
 pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<Pushed> {
     let _lock = p.lock_repo()?;
     let repo = Repo::open(&p.repo)?;
@@ -989,17 +1104,21 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
         && !history
         && remote_bytes.as_deref() == Some(working.as_slice())
     {
-        let known = synced.filter(|s| s.blob == tip.blob);
-        let (revision, recipient) = match (known, &state) {
-            (Some(s), Some(state)) => (s.revision, state.recipient.clone()),
-            _ => {
+        let revision = match synced.filter(|s| s.blob == tip.blob) {
+            Some(s) => {
+                if s.commit != tip.commit {
+                    let mut state = state.clone().expect("synced state");
+                    state.synced.as_mut().expect("synced").commit = tip.commit.clone();
+                    save_state(p, &state)?;
+                }
+                s.revision
+            }
+            None => {
                 let opened = vault::open_all(&[&working])?.remove(0);
-                (opened.revision(), opened.recipient().to_owned())
+                save_state(p, &synced_state(state.as_ref(), &opened, tip, &working)?)?;
+                opened.revision()
             }
         };
-        if synced.is_none_or(|s| s.commit != tip.commit || s.blob != tip.blob) {
-            save_state(p, &synced_state(&recipient, seen, tip, revision, &working)?)?;
-        }
         repo.track(&head.branch, &tip.commit)?;
         return Ok(Pushed {
             commit: tip.commit.clone(),
@@ -1010,12 +1129,31 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
         });
     }
 
-    // Without a revision seen before, an unmerged remote cannot be older.
-    ensure!(!unmerged || seen > 0, Exit::conflict(NOT_MERGED));
+    // An unmerged remote version may be replaced only when it is older than
+    // a revision this machine has seen (a rollback), or lacks this vault's
+    // sync key (it is not this vault's): this machine must know either.
+    let knows = state
+        .as_ref()
+        .is_some_and(|s| s.seen > 0 || s.key.is_some());
+    ensure!(!unmerged || knows, Exit::conflict(NOT_MERGED));
+    if unmerged {
+        let theirs = remote_bytes.as_deref().expect("a remote version");
+        let theirs = vault::declared_recipient(theirs).map_err(|err| {
+            Exit::conflict(format!(
+                "{NOT_MERGED} (its version could not be opened: {err:#})"
+            ))
+        })?;
+        if theirs != vault::declared_recipient(&working)? {
+            bail!(Exit::conflict(format!(
+                "{NOT_MERGED}; {}",
+                rekeyed(&theirs)
+            )));
+        }
+    }
 
     // The version the remote holds as this machine can decrypt it (the last
     // synced one, or before sync state the remote's tip), and an unmerged
-    // remote version, which must be a rollback.
+    // remote version.
     let base_bytes = match (&remote, synced) {
         (None, _) => None,
         (Some(_), Some(s)) => Some(s.vault.as_bytes().to_vec()),
@@ -1041,31 +1179,49 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
     let theirs = unmerged.then(|| opened.pop().expect("the remote vault"));
     let base = (opened.len() > 1).then(|| opened.pop().expect("two vaults"));
     let mut mine = opened.pop().expect("the working vault");
-    if let Some(theirs) = &theirs {
-        ensure!(theirs.revision() < seen, Exit::conflict(NOT_MERGED));
-    }
+    let foreign = match &theirs {
+        Some(theirs) if trust(state.as_ref(), theirs) == Trust::Unverified => true,
+        Some(theirs) => {
+            ensure!(theirs.revision() < seen, Exit::conflict(NOT_MERGED));
+            false
+        }
+        None => false,
+    };
     let replaced = theirs.as_ref().or(base.as_ref());
+    // The published version is the remote's vault: it carries the sync key
+    // of the version this machine last synced (or a new one, the first time).
+    let new_key = match &base {
+        Some(base) => mine.adopt_sync_key(base),
+        None => mine.ensure_sync_key(),
+    };
     // Every published revision is above every revision seen before, also
-    // after importing an older backup.
-    let floor = seen.max(replaced.map_or(0, Vault::revision));
-    let bump = remote_bytes.as_deref() != Some(working.as_slice()) && mine.revision() <= floor;
-    if bump {
-        mine.set_revision(floor + 1);
+    // after importing an older backup (but not above a foreign one's).
+    let floor = seen.max(base.as_ref().map_or(0, Vault::revision)).max(
+        theirs
+            .as_ref()
+            .filter(|_| !foreign)
+            .map_or(0, Vault::revision),
+    );
+    let reseal = new_key
+        || (remote_bytes.as_deref() != Some(working.as_slice()) && mine.revision() <= floor);
+    if reseal {
+        mine.set_revision(vault::next_revision(mine.revision().max(floor))?);
     }
     let mut changes = mine.changes_since(replaced);
     if let (None, Some(s)) = (&theirs, synced) {
         changes = s.with_rekey(changes, &mine);
     }
     let plan = PushPlan {
-        url,
+        url: redact(&url),
         replaces: replaced.map(Vault::revision),
         revision: mine.revision(),
         changes,
         history,
-        rollback: theirs.is_some().then_some(seen),
+        rollback: theirs.as_ref().filter(|_| !foreign).map(|_| seen),
+        foreign,
     };
     confirm(&plan)?;
-    let bytes = if bump {
+    let bytes = if reseal {
         let sealed = vault::seal_vault(&mine)?.into_bytes();
         vault::write_working(p, &sealed)?;
         sealed
@@ -1102,12 +1258,11 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
         blob,
         parents: 0,
     };
-    save_state(
-        p,
-        &synced_state(mine.recipient(), seen, &tip, plan.revision, &bytes)?,
-    )?;
-    advance(&repo, &head, &tip.commit, &mut index, None)?;
-    repo.track(&head.branch, &tip.commit)?;
+    let pushed_note = || format!("pushed v{}, but could not record it locally", plan.revision);
+    save_state(p, &synced_state(state.as_ref(), &mine, &tip, &bytes)?).with_context(pushed_note)?;
+    advance(&repo, &head, &tip.commit, &mut index, None).with_context(pushed_note)?;
+    repo.track(&head.branch, &tip.commit)
+        .with_context(pushed_note)?;
     Ok(Pushed {
         commit: tip.commit,
         revision: plan.revision,
@@ -1195,13 +1350,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
             .remove(0);
         save_state(
             p,
-            &synced_state(
-                theirs.recipient(),
-                seen,
-                &remote,
-                theirs.revision(),
-                &theirs_bytes,
-            )?,
+            &synced_state(state.as_ref(), &theirs, &remote, &theirs_bytes)?,
         )?;
         repo.track(&head.branch, &remote.commit)?;
         let unpushed = working.as_deref() != Some(theirs_bytes.as_slice());
@@ -1226,6 +1375,8 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
 
     // The remote changed. The base is the last synced version (before sync
     // state existed: this branch's tip, the last version it pushed or pulled).
+    let theirs_recipient = vault::declared_recipient(&theirs_bytes)
+        .context("invalid vault snapshot in the remote's latest version")?;
     let base_bytes = match synced {
         Some(s) => Some(s.vault.as_bytes().to_vec()),
         None => local.as_ref().map(|tip| repo.blob(&tip.blob)).transpose()?,
@@ -1236,16 +1387,43 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
         (Some(working), Some(base)) => working != base,
         (Some(_), None) => true,
     };
+    // Rekeyed elsewhere: one age key opens either the remote's version or
+    // this machine's copies.
+    let rekeyed_remote = working
+        .as_deref()
+        .map(vault::declared_recipient)
+        .transpose()?
+        .is_some_and(|recipient| recipient != theirs_recipient);
+    if unpushed && rekeyed_remote {
+        bail!(Exit::conflict(format!(
+            "the remote's vault is encrypted to another age key ({theirs_recipient}): it was \
+             rekeyed, while this machine has unpushed changes under the current key. Get the \
+             new key file, run `kw vault rekey --age-key-file PATH` (the current key still \
+             opens your changes), then pull again"
+        )));
+    }
+    // The last synced version helps only if the same key opens it.
+    let base_bytes = base_bytes.filter(|bytes| {
+        vault::declared_recipient(bytes).is_ok_and(|recipient| recipient == theirs_recipient)
+    });
     let mut files: Vec<&[u8]> = vec![&theirs_bytes];
     files.extend(base_bytes.as_deref());
     if unpushed {
         files.extend(working.as_deref());
     }
-    let mut opened = vault::open_all(&files)
-        .context("invalid vault snapshot in the remote's latest version, or in yours")?;
+    let mut opened = vault::open_all(&files).map_err(|err| {
+        if rekeyed_remote {
+            Exit::conflict(format!("{} ({err:#})", rekeyed(&theirs_recipient))).into()
+        } else {
+            err.context("invalid vault snapshot in the remote's latest version, or in yours")
+        }
+    })?;
     let mine = unpushed.then(|| opened.pop().expect("the working vault"));
     let base = (opened.len() > 1).then(|| opened.pop().expect("the base vault"));
     let theirs = opened.pop().expect("the remote vault");
+    if trust(state.as_ref(), &theirs) == Trust::Unverified {
+        bail!(unverified(p));
+    }
     ensure!(
         theirs.revision() >= seen,
         Exit::conflict(format!(
@@ -1268,21 +1446,24 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
         repo.track(&head.branch, &remote.commit)?;
         save_state(
             p,
-            &synced_state(
-                theirs.recipient(),
-                seen,
-                &remote,
-                theirs.revision(),
-                &theirs_bytes,
-            )?,
+            &synced_state(state.as_ref(), &theirs, &remote, &theirs_bytes)?,
         )?;
         vault::remember(&theirs_bytes, &theirs);
+        let changes = match &base {
+            None if rekeyed_remote => vec![Change {
+                change: "~",
+                kind: "recipient",
+                name: theirs.recipient().to_owned(),
+                fields: Vec::new(),
+            }],
+            base => theirs.changes_since(base.as_ref()),
+        };
         return Ok(Pulled {
             result: "updated",
             commit: remote.commit,
             revision: theirs.revision(),
             remote_revision: theirs.revision(),
-            changes: theirs.changes_since(base.as_ref()),
+            changes,
             unpushed: false,
         });
     };
@@ -1298,13 +1479,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
     repo.track(&head.branch, &remote.commit)?;
     save_state(
         p,
-        &synced_state(
-            theirs.recipient(),
-            seen,
-            &remote,
-            theirs.revision(),
-            &theirs_bytes,
-        )?,
+        &synced_state(state.as_ref(), &theirs, &remote, &theirs_bytes)?,
     )?;
     vault::remember(sealed.as_bytes(), &merged);
     Ok(Pulled {
@@ -1372,8 +1547,9 @@ pub struct RemoteStatus {
     pub url: String,
     /// synced: it holds the version this machine last synced; newer: a
     /// version to pull; older: a revision below one this machine has seen
-    /// (a rollback); empty: no vault yet; unknown: not contacted (--offline)
-    /// or unreachable.
+    /// (a rollback); unverified: a version without this vault's sync key;
+    /// empty: no vault yet; unknown: not contacted (--offline), unreachable
+    /// or unreadable (see error).
     pub state: &'static str,
     /// Its revision; with --offline, the last synced one.
     pub revision: Option<u64>,
@@ -1452,15 +1628,19 @@ pub fn status(p: &Paths, offline: bool) -> Result<Status> {
         .as_ref()
         .and_then(|h| h.commit.as_deref())
         .and_then(|commit| repo.tip(commit).ok());
+    // The last synced version, if the key that opens the working vault
+    // opens it too.
+    let recipient = vault::declared_recipient(&working)?;
     let base_bytes = match synced {
         Some(s) => Some(s.vault.as_bytes().to_vec()),
         None => local.as_ref().map(|tip| repo.blob(&tip.blob)).transpose()?,
-    };
+    }
+    .filter(|bytes| vault::declared_recipient(bytes).is_ok_and(|r| r == recipient));
 
     // The remote, as far as it can be known without decrypting.
     let url = repo.origin()?;
     let mut remote = url.as_ref().map(|url| RemoteStatus {
-        url: url.clone(),
+        url: redact(url),
         state: "unknown",
         revision: synced.map(|s| s.revision),
         commit: synced.map(|s| s.commit.clone()),
@@ -1492,7 +1672,19 @@ pub fn status(p: &Paths, offline: bool) -> Result<Status> {
                 if known && synced.is_some() {
                     report.state = "synced";
                 } else {
-                    remote_bytes = Some((repo.blob(&tip.blob)?, known));
+                    let bytes = repo.blob(&tip.blob)?;
+                    match vault::declared_recipient(&bytes) {
+                        Ok(theirs) if theirs == recipient => remote_bytes = Some((bytes, known)),
+                        Ok(theirs) => {
+                            report.revision = None;
+                            report.error = Some(rekeyed(&theirs));
+                        }
+                        Err(err) => {
+                            report.revision = None;
+                            report.error =
+                                Some(format!("its latest version could not be opened: {err:#}"));
+                        }
+                    }
                 }
             }
         }
@@ -1522,32 +1714,25 @@ pub fn status(p: &Paths, offline: bool) -> Result<Status> {
     let mine = opened.pop().expect("working vault");
     let seen = state.as_ref().map(|s| s.seen);
     if let (Some(report), Some(theirs), Some((_, known))) = (&mut remote, &theirs, &remote_bytes) {
+        let trusted = trust(state.as_ref(), theirs);
         report.revision = Some(theirs.revision());
-        report.state = if *known {
+        report.state = if trusted == Trust::Unverified {
+            "unverified"
+        } else if *known {
             "synced"
         } else if seen.is_some_and(|seen| theirs.revision() < seen) {
             "older"
         } else {
             "newer"
         };
-        // Remember the newest revision seen, so a later rollback is refused.
-        if report.state == "newer" {
-            match &mut state {
-                Some(state) if state.recipient == theirs.recipient() => {
-                    state.seen = state.seen.max(theirs.revision());
-                }
-                Some(_) => {}
-                None => {
-                    state = Some(State {
-                        recipient: theirs.recipient().to_owned(),
-                        seen: theirs.revision(),
-                        synced: None,
-                    });
-                }
-            }
-            if let Some(state) = &state {
-                save_state(p, state)?;
-            }
+        // Remember the newest revision of this vault seen (only one with
+        // its sync key), so a later rollback is refused.
+        if let Some(state) = &mut state
+            && trusted == Trust::Verified
+            && theirs.revision() > state.seen
+        {
+            state.seen = theirs.revision();
+            save_state(p, state)?;
         }
     }
     let mut status = Status {
@@ -1601,11 +1786,15 @@ pub fn rekey(
     let _lock = p.lock_repo()?;
     vault::require(p)?;
     let working = read_vault(&p.repo)?.context("missing working vault")?;
+    let current = vault::declared_recipient(&working)?;
     let mut state = load_state(p)?;
+    // This machine's copy of the last synced version, if the current key
+    // opens it (it then moves to the new key with the working vault).
     let base_bytes = state
         .as_ref()
         .and_then(|s| s.synced.as_ref())
-        .map(|s| s.vault.as_bytes().to_vec());
+        .map(|s| s.vault.as_bytes().to_vec())
+        .filter(|bytes| vault::declared_recipient(bytes).is_ok_and(|r| r == current));
     let mut files: Vec<&[u8]> = vec![&working];
     files.extend(base_bytes.as_deref());
     let mut opened = vault::open_all(&files)?;
@@ -1618,8 +1807,9 @@ pub fn rekey(
     );
     confirm(&mine)?;
     mine.set_recipient(recipient);
+    mine.ensure_sync_key();
     let floor = state.as_ref().map_or(0, |s| s.seen).max(mine.revision());
-    mine.set_revision(floor + 1);
+    mine.set_revision(vault::next_revision(floor)?);
     let sealed = vault::seal_vault(&mine)?;
     // This machine's copy of the last synced version must stay readable
     // with the new key: it is the base of the next merge.
