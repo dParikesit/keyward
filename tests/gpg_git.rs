@@ -622,6 +622,35 @@ fn gpg_new_with_flags_only() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(sizes(), [4096, 3072, 4096]);
+    // The least size, and the same refusals before anything else (here no
+    // label is given, which would be asked for in a terminal).
+    let out = env.piped(
+        &[
+            "gpg",
+            "subkey",
+            "new",
+            "rsa",
+            "--type",
+            "rsa",
+            "--bits",
+            "2048",
+            "--no-use",
+            "--passphrase-stdin",
+        ],
+        b"stdin phrase\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(sizes(), [4096, 2048, 3072, 4096]);
+    env.fails(
+        &["gpg", "subkey", "new", "--type", "rsa", "--bits", "1000"],
+        2,
+        "OpenPGP RSA keys need --bits 2048, 3072 or 4096",
+    );
+    env.fails(
+        &["gpg", "subkey", "new", "--bits", "2048"],
+        2,
+        "--bits applies only to RSA keys",
+    );
     // --passphrase without a source has nothing to read without a terminal.
     env.fails(
         &[

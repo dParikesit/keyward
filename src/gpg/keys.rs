@@ -72,28 +72,21 @@ impl Expiry {
 }
 
 /// The type of a new OpenPGP key or subkey (`--type`, like `kw key new`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum KeyType {
     /// Ed25519 (recommended)
-    #[default]
     Ed25519,
     /// RSA, with --bits 2048, 3072 or 4096
     Rsa,
 }
 
 /// RSA size of a new OpenPGP key or subkey when none is given.
-pub const DEFAULT_RSA_BITS: usize = 4096;
+const DEFAULT_RSA_BITS: usize = 4096;
 
 /// The checked algorithm of a new key or subkey: `--type` and, for RSA,
 /// `--bits`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Algorithm(CipherSuite);
-
-impl Default for Algorithm {
-    fn default() -> Self {
-        Self(CipherSuite::Cv25519)
-    }
-}
 
 impl Algorithm {
     /// Fails with exit code 2 for `--bits` without RSA, or an RSA size the

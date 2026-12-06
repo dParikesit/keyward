@@ -43,7 +43,7 @@ pub enum GpgCommand {
         /// Key type of the primary key and the signing subkey
         #[arg(long = "type", value_name = "TYPE", default_value = "ed25519")]
         kind: KeyType,
-        /// RSA key size: 2048, 3072 or 4096 [default: 4096]
+        /// RSA key size, 2048, 3072 or 4096 [default: 4096]
         #[arg(long, value_name = "N")]
         bits: Option<usize>,
         /// Protect the secret keys with an extra passphrase (asked at each kw agent unlock)
@@ -202,7 +202,7 @@ pub enum SubkeyCommand {
         /// Key type of the new subkey
         #[arg(long = "type", value_name = "TYPE", default_value = "ed25519")]
         kind: KeyType,
-        /// RSA key size: 2048, 3072 or 4096 [default: 4096]
+        /// RSA key size, 2048, 3072 or 4096 [default: 4096]
         #[arg(long, value_name = "N")]
         bits: Option<usize>,
         /// How long the new subkey is valid (never beyond the primary key)
