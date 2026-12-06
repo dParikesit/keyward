@@ -437,7 +437,10 @@ end }
             available = {**env, "FIXTURE_SESSION": "fixture-only",
                          "FNOX_PROFILE": "fixture", "KEYWARD_FNOX_CONFIG": str(external_config)}
             run(CLI, "key", "import", "ext", "--fnox-secret", "WORK_SSH", env=available)
+            # A link needs a Host line; the unlocked agent follows both changes.
+            run(CLI, "host", "add", "external-host", "--hostname", "127.0.0.1", env=available)
             run(CLI, "host", "link", "external-host", "--key", "ext", env=available)
+            run("ssh-add", "-T", d / "external.pub", env=client)
             sources = run(CLI, "key", "list", env=available).stdout
             assert b"encrypted in Git (age)" in sources and b"external (fnox)" in sources
             run(CLI, "vault", "push", env=available)
@@ -504,10 +507,31 @@ end }
             assert updated["version"] == 2 and "providers" not in updated
             assert updated["keys"]["other"]["source"] == {"type":"fnox","secret":"WORK_SSH"}
             assert run(CLI, "host", "export", env=restore_cfg).stdout == expected
+            if not args.agent_only:
+                rotate(d, env, client, alias)
             print("Passed: lossless config round trip, TUI edit, selected export, "
                   "agent list/sign/lock/unlock/idle, passphrase-protected identity, encrypted Git restore"
                   ", named fnox secrets across providers, missing/changed keys and v1 relink"
-                  + ("" if args.agent_only else ", assigned-only sshd login, quoting/status, Git/scp/sftp"))
+                  + ("" if args.agent_only else ", assigned-only sshd login, quoting/status, Git/scp/sftp"
+                     ", key rotation against sshd"))
+
+
+def rotate(d, env, client, alias):
+    """Rotate the key sshd accepts while the agent stays unlocked: the new key
+    logs in as soon as it is installed, before and after the old one retires."""
+    file = d / "first/.ssh/config"
+    started = json.loads(run(CLI, "key", "rotate", "work", "--json", env=env).stdout)
+    assert started["agent"] == "updated" and started["new"]["hosts"] == [alias], started
+    new, old = started["new"]["public_key"], started["old"]["public_key"]
+    offered = run("ssh-add", "-L", env=client).stdout.decode()
+    assert new.split()[1] in offered and old.split()[1] in offered
+    # Install the new key and drop the old one from the server.
+    (d / "assigned.pub").write_text(new + "\n")
+    run("ssh", "-F", file, alias, "exit", "43", env=env, code=43)
+    run(CLI, "key", "rotate", "work", "--finish", env=env)
+    offered = run("ssh-add", "-L", env=client).stdout.decode()
+    assert new.split()[1] in offered and old.split()[1] not in offered
+    run("ssh", "-F", file, alias, "exit", "44", env=env, code=44)
 
 
 if __name__ == "__main__":

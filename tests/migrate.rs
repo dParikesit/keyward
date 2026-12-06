@@ -467,7 +467,7 @@ fn migrates_an_sshp_setup_after_a_verified_backup_and_only_once() {
     );
     let hosts = old.dir.path().join("more-hosts");
     fs::write(&hosts, "Host other\n").unwrap();
-    ok(old.keyward(&["host", "import", "--yes", text(&hosts)]));
+    ok(old.keyward(&["host", "import", "--replace", "--yes", text(&hosts)]));
     let resealed = fs::read_to_string(vault.join("vault.toml")).unwrap();
     assert!(resealed.contains("[secrets.KEYWARD_VAULT]") && !resealed.contains("SSHP_VAULT"));
     assert_eq!(ok(old.keyward(&["host", "export"])), "Host other\n");
