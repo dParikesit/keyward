@@ -57,7 +57,7 @@ pub enum KeyCommand {
         /// Link the key to this host alias (repeatable); the alias must exist
         #[arg(long = "for", value_name = "HOST")]
         hosts: Vec<String>,
-        /// Comment at the end of the public key line [default: the label]
+        /// Comment at the end of the public key line, e.g. you@laptop [default: none]
         #[arg(long, value_name = "TEXT")]
         comment: Option<String>,
     },
@@ -246,7 +246,7 @@ pub fn run(p: &Paths, ui: &Ui, command: KeyCommand) -> Result<()> {
         }
         KeyCommand::Rm { name, unlink, yes } => {
             let name = choose(p, ui, name, "Key to remove")?;
-            let (removed, snapshot) = vault::remove_key(p, &name, |key| {
+            let (removed, refreshed) = vault::remove_key(p, &name, |key| {
                 let linked = !key.hosts.is_empty();
                 if linked && !unlink && (!ui.interactive() || yes.yes) {
                     bail!(Exit::input(format!(
@@ -267,8 +267,6 @@ pub fn run(p: &Paths, ui: &Ui, command: KeyCommand) -> Result<()> {
                 };
                 ui.confirm(yes.yes, &action)
             })?;
-            let refreshed = agent::refresh(p, &snapshot);
-            drop(snapshot);
             #[derive(Serialize)]
             struct Removed {
                 removed: KeyInfo,
@@ -329,13 +327,10 @@ fn new(
         eprintln!("Generating an RSA key…");
     }
     let key = vault::generate(kind, bits)?;
-    let comment = comment.unwrap_or_else(|| name.clone());
-    let (info, snapshot) = vault::change(p, |v| {
-        v.insert_key(&name, &key, Storage::Age, Some(comment), &hosts)
+    let (info, refreshed) = vault::change(p, |v| {
+        v.insert_key(&name, &key, Storage::Age, comment, &hosts)
     })?;
     drop(key);
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
     ui.emit(&info, |out| {
         write!(out, "✓ Key {} created ({})", info.label, info.summary())?;
         if info.hosts.is_empty() {
@@ -418,7 +413,7 @@ fn import(
         (_, Some(secret)) => (vault::fnox_key(&secret)?, Storage::Fnox(secret)),
         (None, None) => unreachable!("a source was given or chosen"),
     };
-    let (info, mut snapshot) = if replace {
+    let (info, refreshed) = if replace {
         vault::replace_key(p, &name, &key, storage, |current| {
             ui.confirm(
                 yes.yes,
@@ -432,11 +427,7 @@ fn import(
     } else {
         vault::add_key(p, &name, &key, storage)?
     };
-    // A key kept in fnox: the agent gets it from here, not from the vault.
-    snapshot.provide(&key)?;
     drop(key);
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
     ui.emit(&info, |out| {
         writeln!(
             out,
@@ -527,12 +518,9 @@ fn rotate(
         eprintln!("Generating an RSA key…");
     }
     let key = vault::generate(kind, bits)?;
-    let comment = old.comment.clone().unwrap_or_else(|| old.label.clone());
-    let ((old, new), snapshot) = vault::change(p, |v| {
-        v.start_rotation(&old.label, &label, &key, Some(comment))
-    })?;
-    let mut refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
+    let comment = old.comment.clone();
+    let ((old, new), mut refreshed) =
+        vault::change(p, |v| v.start_rotation(&old.label, &label, &key, comment))?;
     ui.emit(
         &Rotation {
             old: &old,
@@ -595,7 +583,9 @@ fn rotate(
         }
     }
     drop(key);
+    // Retiring is the default only once the new key has logged in.
     let retire = match tested {
+        Some(true) => ui.yes_no("Retire the old key?", true)?,
         Some(false) => {
             eprintln!(
                 "The new key did not log in to {}; retiring the old key now could lock you out.",
@@ -603,7 +593,12 @@ fn rotate(
             );
             ui.yes_no("Retire the old key anyway?", false)?
         }
-        _ => ui.yes_no("Retire the old key?", true)?,
+        None => {
+            if !hosts.is_empty() {
+                eprintln!("The new key was not tested; retire the old key once it works.");
+            }
+            ui.yes_no("Retire the old key?", hosts.is_empty())?
+        }
     };
     if retire {
         finish_rotation(p, ui, &old.label)
@@ -617,9 +612,7 @@ fn rotate(
 }
 
 fn finish_rotation(p: &Paths, ui: &Ui, name: &str) -> Result<()> {
-    let ((removed, key), snapshot) = vault::change(p, |v| v.finish_rotation(name))?;
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
+    let ((removed, key), refreshed) = vault::change(p, |v| v.finish_rotation(name))?;
     #[derive(Serialize)]
     struct Finished<'a> {
         /// The retired key (null if it was already removed).
@@ -652,19 +645,24 @@ fn finish_rotation(p: &Paths, ui: &Ui, name: &str) -> Result<()> {
     )
 }
 
-/// Ends a child process when dropped.
-struct Child(std::process::Child);
+/// The temporary ssh-agent of a test login: it runs as long as its command,
+/// a shell reading our pipe, which ends when this is dropped or kw dies.
+struct TestAgent(std::process::Child);
 
-impl Drop for Child {
+impl Drop for TestAgent {
     fn drop(&mut self) {
+        drop(self.0.stdin.take());
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
 /// Logs in to `alias` the way `ssh ALIAS` does, but with only the new key:
-/// a private, temporary ssh-agent holds it (from memory) and is the only
-/// agent ssh may use. Passwords are off; a host key prompt still appears.
+/// a private, temporary ssh-agent holds it (from memory, for 5 minutes at
+/// most) and is the agent ssh uses. Passwords are off; a host key prompt
+/// still appears. The login counts only if the server accepted the new
+/// key (`ssh -v` names it): other keys the configuration names may log in
+/// too.
 fn test_login(alias: &str, key: &PrivateKey, info: &KeyInfo) -> Result<bool> {
     // A short path: socket names are limited (104 bytes on macOS).
     let dir = tempfile::Builder::new()
@@ -672,11 +670,19 @@ fn test_login(alias: &str, key: &PrivateKey, info: &KeyInfo) -> Result<bool> {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")?;
     let socket = dir.path().join("agent");
-    let _agent = Child(
-        Command::new("/usr/bin/ssh-agent")
-            .args(["-D", "-a"])
+    let program = Path::new("/usr/bin/ssh-agent");
+    let program = if program.exists() {
+        program.to_owned()
+    } else {
+        pubkey::program("ssh-agent").context("ssh-agent is not installed")?
+    };
+    // With a command, the agent exits soon after the command does.
+    let _agent = TestAgent(
+        Command::new(program)
+            .arg("-a")
             .arg(&socket)
-            .stdin(Stdio::null())
+            .args(["-t", "300", "/bin/sh", "-c", "read -r _ || :"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -696,7 +702,14 @@ fn test_login(alias: &str, key: &PrivateKey, info: &KeyInfo) -> Result<bool> {
     let option = |name: &str, value: &Path| format!("{name}={}", value.display());
     eprintln!("Testing: ssh {alias} with only the new key…");
     let output = Command::new("ssh")
-        .args(["-T", "-o", "LogLevel=VERBOSE", "-o", "IdentitiesOnly=yes"])
+        .args([
+            "-T",
+            "-o",
+            "LogLevel=DEBUG1",
+            "-o",
+            "FingerprintHash=sha256",
+        ])
+        .args(["-o", "IdentitiesOnly=yes"])
         .args(["-o", &option("IdentityAgent", &socket)])
         .args(["-o", &option("IdentityFile", &public)])
         .args(["-o", "PreferredAuthentications=publickey"])
@@ -713,9 +726,23 @@ fn test_login(alias: &str, key: &PrivateKey, info: &KeyInfo) -> Result<bool> {
         .output()
         .context("could not run ssh")?;
     let log = String::from_utf8_lossy(&output.stderr);
-    if log.lines().any(|line| line.contains("Authenticated to")) {
+    let accepted: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.split_once("Server accepts key: ").map(|(_, key)| key))
+        .collect();
+    let authenticated = log.lines().any(|line| line.contains("Authenticated to"));
+    if authenticated && accepted.iter().any(|key| key.contains(&info.fingerprint)) {
         println!("✓ Logged in to {alias} with the new key");
         return Ok(true);
+    }
+    if authenticated {
+        let other = accepted.last().copied().unwrap_or("not the new key");
+        println!(
+            "✗ {alias} accepted another key, not the new one ({}); the new key is not installed \
+             there yet",
+            other.trim()
+        );
+        return Ok(false);
     }
     let reason = log
         .lines()

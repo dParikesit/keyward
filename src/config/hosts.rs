@@ -307,11 +307,11 @@ pub fn host(config: &str, alias: &str, keys: &[KeyInfo]) -> Option<Host> {
 }
 
 /// Where the comment lines that end a block, directly above the next one,
-/// start: they describe the next block.
+/// start: they describe the next block. Indented comments stay with theirs.
 fn attached_comments(text: &str) -> usize {
     let mut start = text.len();
     for line in text.split_inclusive('\n').rev() {
-        if !line.trim_start_matches(separator).starts_with('#') {
+        if !line.starts_with('#') {
             break;
         }
         start -= line.len();
@@ -700,8 +700,11 @@ pub struct Incoming {
     pub patterns: Vec<String>,
     /// The entry's own text (without the comments that describe the next).
     pub text: String,
-    /// Where the entry starts and ends in the file (its own text).
+    /// Where the entry's own text is in the file.
     pub range: Range<usize>,
+    /// The comment lines just above the entry in the file, which describe
+    /// it; they go into the vault with a new entry.
+    pub lead: Range<usize>,
     pub status: Status,
     /// The matching vault block.
     target: Option<usize>,
@@ -738,13 +741,12 @@ impl Incoming {
         files
     }
 
-    /// Removes the lines whose content (without surrounding whitespace)
-    /// `drop` accepts.
+    /// Removes the lines `drop` accepts from the entry's text.
     pub fn remove_lines_where(&mut self, drop: impl Fn(&str) -> bool) {
         self.text = self
             .text
             .split_inclusive('\n')
-            .filter(|line| !drop(line.trim_matches(|c| separator(c) || c == '\x0c')))
+            .filter(|line| !drop(line))
             .collect();
     }
 
@@ -797,11 +799,20 @@ fn keyed(config: &str) -> Vec<(Block, (String, usize))> {
 
 /// The entries of a file to import, in file order, not yet classified.
 pub fn incoming(file: &str) -> Vec<Incoming> {
-    keyed(file)
-        .into_iter()
-        .map(|(block, key)| {
+    let keyed = keyed(file);
+    keyed
+        .iter()
+        .enumerate()
+        .map(|(i, (block, key))| {
             let text = block.text(file);
             let own = attached_comments(text);
+            let lead = match i.checked_sub(1) {
+                Some(previous) => {
+                    let previous = &keyed[previous].0;
+                    previous.range.start + attached_comments(previous.text(file))
+                }
+                None => block.range.start,
+            };
             Incoming {
                 label: visible(&block.label(file)),
                 kind: match block.kind {
@@ -809,15 +820,16 @@ pub fn incoming(file: &str) -> Vec<Incoming> {
                     Kind::Host => "host",
                     Kind::Match => "match",
                 },
-                patterns: patterns(file, &block)
+                patterns: patterns(file, block)
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
                 text: text[..own].to_owned(),
                 range: block.range.start..block.range.start + own,
+                lead: lead..block.range.start,
                 status: Status::New,
                 target: None,
-                key,
+                key: key.clone(),
             }
         })
         .collect()
@@ -831,21 +843,62 @@ fn comparable(text: &str) -> String {
         .to_owned()
 }
 
-/// Sets each entry's status against the vault's configuration.
+fn content(line: &str) -> &str {
+    line.trim_matches(|c| separator(c) || c == '\x0c')
+}
+
+/// The vault preamble's own text, if the configuration has one.
+fn preamble(config: &str) -> Option<&str> {
+    blocks(config)
+        .first()
+        .filter(|b| b.kind == Kind::Global)
+        .map(|b| &config[b.range.start..b.range.start + attached_comments(b.text(config))])
+}
+
+/// The option lines of a preamble that `vault` does not have yet, as
+/// written (without line endings).
+fn missing_lines<'a>(vault: &str, file: &'a str) -> Vec<&'a str> {
+    let have: Vec<&str> = vault.split_inclusive('\n').map(content).collect();
+    file.split_inclusive('\n')
+        .map(content)
+        .filter(|line| directive(line).is_some() && !have.contains(line))
+        .collect()
+}
+
+/// Sets each entry's status against the vault's configuration. A preamble
+/// is the same when the vault's has each of its option lines.
 pub fn classify(config: &str, entries: &mut [Incoming]) {
     let vault = keyed(config);
+    let global = preamble(config);
     for entry in entries {
+        if !entry.has_options() {
+            // A preamble of only comments brings nothing.
+            entry.status = Status::Same;
+            entry.target = None;
+            continue;
+        }
+        if entry.kind == "global" {
+            entry.target = global.map(|_| 0);
+            entry.status = match global {
+                Some(text) if directive_lines(text) => {
+                    if missing_lines(text, &entry.text).is_empty() {
+                        Status::Same
+                    } else {
+                        Status::Changed
+                    }
+                }
+                _ => Status::New,
+            };
+            continue;
+        }
         let found = vault.iter().position(|(_, key)| *key == entry.key);
         entry.target = found;
         entry.status = match found {
-            None if entry.kind == "global" && !entry.has_options() => Status::Same,
             None => Status::New,
             Some(i) => {
                 let text = vault[i].0.text(config);
                 let own = &text[..attached_comments(text)];
-                let nothing =
-                    entry.kind == "global" && !directive_lines(own) && !entry.has_options();
-                if nothing || comparable(own) == comparable(&entry.text) {
+                if comparable(own) == comparable(&entry.text) {
                     Status::Same
                 } else {
                     Status::Changed
@@ -855,12 +908,36 @@ pub fn classify(config: &str, entries: &mut [Incoming]) {
     }
 }
 
-/// Merges classified entries into the configuration: a changed entry
-/// replaces the vault's, a new Host entry for literal aliases goes where
-/// `host add` puts one, a new preamble at the end of the vault's, and a new
-/// wildcard or Match entry at the end. An empty configuration takes the
-/// file as it is.
-pub fn merge(config: &mut String, file: &str, entries: &[Incoming]) {
+/// `text` with the line endings of a configuration that uses `eol`.
+fn with_eol(text: &str, eol: &str) -> String {
+    let lf = text.replace("\r\n", "\n");
+    if eol == "\n" {
+        lf
+    } else {
+        lf.replace('\n', eol)
+    }
+}
+
+enum Edit {
+    /// Replace a range of the configuration.
+    Replace(Range<usize>, String),
+    /// A block, separated by blank lines from its neighbours.
+    Block(usize, String),
+    /// Lines, right after an option line.
+    Lines(usize, String),
+}
+
+/// Merges classified entries into the configuration; returns warnings.
+///
+/// An empty configuration takes the file as it is. Otherwise a changed
+/// entry replaces the vault's; a changed preamble adds its missing option
+/// lines to the vault's. New entries keep their order from the file and
+/// their place next to the entries around them there: they go between the
+/// vault's entries that match the file's entries before and after them,
+/// after the vault's own literal hosts there and before its wildcard and
+/// Match entries (with nothing around them, where `host add` puts a host).
+/// The comment lines just above a new entry go with it.
+pub fn merge(config: &mut String, file: &str, entries: &[Incoming]) -> Vec<String> {
     if config.trim_matches(separator).is_empty() {
         let mut text = String::with_capacity(file.len());
         let mut pos = 0;
@@ -872,72 +949,164 @@ pub fn merge(config: &mut String, file: &str, entries: &[Incoming]) {
         }
         text.push_str(&file[pos..]);
         *config = text;
-        return;
+        return Vec::new();
     }
-    let current = blocks(config);
-    // Replace changed entries first, from the end, so ranges stay valid.
-    let mut changed: Vec<_> = entries
-        .iter()
-        .filter(|e| e.status == Status::Changed)
-        .filter_map(|e| e.target.map(|t| (t, e)))
-        .collect();
-    changed.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
     let eol = eol_of(config);
-    for (target, entry) in changed {
-        let block = &current[target];
-        let text = block.text(config);
+    let original = config.clone();
+    let blocks = blocks(&original);
+    let mut warnings = Vec::new();
+    // (offset, order at that offset, edit); applied from the end.
+    let mut edits: Vec<(usize, usize, Edit)> = Vec::new();
+    if let Some(entry) = entries
+        .iter()
+        .find(|e| e.kind == "global" && e.status != Status::Same)
+    {
+        let global = preamble(&original);
+        let lines = missing_lines(global.unwrap_or(""), &entry.text);
+        for line in &lines {
+            let key = keyword(line);
+            if let Some(existing) = global.and_then(|g| {
+                g.split_inclusive('\n')
+                    .map(content)
+                    .find(|l| directive(l).is_some() && keyword(l).eq_ignore_ascii_case(&key))
+            }) {
+                warnings.push(format!(
+                    "Global (preamble): `{line}` comes after the vault's `{existing}`; OpenSSH \
+                     uses the first value of most options"
+                ));
+            }
+        }
+        let mut text: String = lines.iter().map(|l| format!("{l}{eol}")).collect();
+        match global.filter(|g| directive_lines(g)) {
+            Some(global) => {
+                // After the preamble's last option line.
+                let mut end = 0;
+                let mut pos = 0;
+                for line in global.split_inclusive('\n') {
+                    pos += line.len();
+                    if directive(line).is_some() {
+                        end = pos;
+                    }
+                }
+                if !global[..end].ends_with('\n') {
+                    text.insert_str(0, eol);
+                    text.truncate(text.len() - eol.len());
+                }
+                edits.push((end, 0, Edit::Lines(end, text)));
+            }
+            None => {
+                let at = global.map_or(0, str::len);
+                edits.push((at, 0, Edit::Block(at, text)));
+            }
+        }
+    }
+    let first = usize::from(blocks.first().is_some_and(|b| b.kind == Kind::Global));
+    let mut cursor = first;
+    let mut run: Vec<&Incoming> = Vec::new();
+    let mut order = 1;
+    let mut flush = |run: &mut Vec<&Incoming>, gap: Range<usize>, edits: &mut Vec<_>| {
+        if run.is_empty() {
+            return;
+        }
+        let g = gap
+            .clone()
+            .find(|&i| {
+                blocks[i].kind == Kind::Match
+                    || (blocks[i].kind == Kind::Host
+                        && !patterns(&original, &blocks[i]).into_iter().all(literal))
+            })
+            .unwrap_or(gap.end);
+        let at = match g {
+            g if g >= blocks.len() => original.len(),
+            0 => blocks[0].range.start,
+            g => blocks[g - 1].range.start + attached_comments(blocks[g - 1].text(&original)),
+        };
+        for entry in run.drain(..) {
+            let mut text = file[entry.lead.clone()].to_owned();
+            text.push_str(&entry.text[..core_end(&entry.text)]);
+            let mut text = with_eol(&text, eol);
+            if !text.ends_with('\n') {
+                text.push_str(eol);
+            }
+            edits.push((at, order, Edit::Block(at, text)));
+            order += 1;
+        }
+    };
+    for entry in entries.iter().filter(|e| e.kind != "global") {
+        match (entry.status, entry.target) {
+            (Status::New, _) => run.push(entry),
+            (_, Some(t)) if t >= cursor => {
+                flush(&mut run, cursor..t, &mut edits);
+                cursor = t + 1;
+            }
+            (_, Some(_)) => warnings.push(format!(
+                "{} is in a different order in the vault than in the file; it keeps its place \
+                 in the vault",
+                entry.label
+            )),
+            (_, None) => {}
+        }
+    }
+    flush(&mut run, cursor..blocks.len(), &mut edits);
+    for entry in entries
+        .iter()
+        .filter(|e| e.kind != "global" && e.status == Status::Changed)
+    {
+        let Some(target) = entry.target else { continue };
+        let block = &blocks[target];
+        let text = block.text(&original);
         let own = &text[..attached_comments(text)];
         let core = core_end(own);
-        let mut replacement = entry.text[..core_end(&entry.text)].to_owned();
+        let mut replacement = with_eol(&entry.text[..core_end(&entry.text)], eol);
         if !replacement.ends_with('\n') && core < text.len() {
             replacement.push_str(eol);
         }
-        config.replace_range(block.range.start..block.range.start + core, &replacement);
+        let start = block.range.start;
+        edits.push((
+            start,
+            usize::MAX,
+            Edit::Replace(start..start + core, replacement),
+        ));
     }
-    for entry in entries.iter().filter(|e| e.status == Status::New) {
-        let mut block = entry.text[..core_end(&entry.text)].to_owned();
-        if !block.ends_with('\n') {
-            block.push_str(eol);
-        }
-        match entry.kind {
-            "global" => {
-                // At the end of the vault's preamble, before the first entry.
-                let at = match blocks(config).first() {
-                    Some(b) if b.kind == Kind::Global => {
-                        b.range.start + attached_comments(b.text(config))
-                    }
-                    _ => 0,
-                };
-                insert_block(config, at, &block);
-            }
-            "host" if entry.patterns.iter().all(|p| literal(p)) => {
-                insert_block(config, insertion_point(config), &block);
-            }
-            _ => insert_block(config, config.len(), &block),
+    // From the end; at one offset, later text first, so earlier text ends
+    // up before it.
+    edits.sort_by_key(|(at, order, _)| std::cmp::Reverse((*at, *order)));
+    for (_, _, edit) in edits {
+        match edit {
+            Edit::Replace(range, text) => config.replace_range(range, &text),
+            Edit::Block(at, text) => insert_block(config, at, &text),
+            Edit::Lines(at, text) => config.insert_str(at, &text),
         }
     }
+    warnings
 }
 
-/// The user's SSH configuration after the imported entries leave it: every
-/// imported Host and Match entry goes (with comments inside it; comments
-/// describing the next entry stay), the imported preamble keeps only its
-/// comments and Includes of keyward's own files, and `include` comes first.
+/// The user's SSH configuration once the imported `entries` (every entry
+/// of `file`, classified) have left it: Host and Match entries go, with
+/// the comments above a new one (they went into the vault with it); the
+/// preamble keeps its comments and Include lines; `own` lines (keyward's
+/// own Include, wherever it is) go and `include` comes first.
 pub fn without_imported(
     file: &str,
     entries: &[Incoming],
-    keep: &[String],
+    own: impl Fn(&str) -> bool,
     include: &str,
 ) -> String {
     let mut text = String::with_capacity(file.len() + include.len());
     let mut pos = 0;
     for entry in entries {
-        text.push_str(&file[pos..entry.range.start]);
+        let start = if entry.status == Status::New && entry.lead.end == entry.range.start {
+            entry.lead.start.max(pos)
+        } else {
+            entry.range.start
+        };
+        text.push_str(&file[pos..start]);
         if entry.kind == "global" {
             for line in file[entry.range.clone()].split_inclusive('\n') {
-                let content = line.trim_matches(|c| separator(c) || c == '\x0c');
-                if content.is_empty()
-                    || content.starts_with('#')
-                    || keep.iter().any(|k| k.trim_end() == content)
+                let line_content = content(line);
+                if line_content.is_empty()
+                    || line_content.starts_with('#')
+                    || keyword(line).eq_ignore_ascii_case("Include")
                 {
                     text.push_str(line);
                 }
@@ -946,12 +1115,7 @@ pub fn without_imported(
         pos = entry.range.end;
     }
     text.push_str(&file[pos..]);
-    // keyward's Include goes first, once.
-    let line = include.trim_end();
-    let mut rest: String = text
-        .split_inclusive('\n')
-        .filter(|l| l.trim_matches(|c| separator(c) || c == '\x0c') != line)
-        .collect();
+    let mut rest: String = text.split_inclusive('\n').filter(|l| !own(l)).collect();
     // Drop the blank lines the removed entries leave at the start and end.
     while rest.starts_with('\n') || rest.starts_with("\r\n") {
         rest.drain(..if rest.starts_with('\n') { 1 } else { 2 });
@@ -960,42 +1124,231 @@ pub fn without_imported(
     while rest.ends_with(&format!("{eol}{eol}")) {
         rest.truncate(rest.len() - eol.len());
     }
-    let mut out = format!("{line}{eol}");
+    let mut out = format!("{}{eol}", include.trim_end());
     if !rest.trim_matches(separator).is_empty() {
         out.push_str(&rest);
     }
     out
 }
 
-/// The IdentityFile values left in a configuration, as written.
-pub fn identity_files(config: &str) -> Vec<String> {
+/// The values of every `key` line in a configuration, as written.
+pub fn values(config: &str, key: &str) -> Vec<String> {
     config
         .split_inclusive('\n')
         .filter_map(|line| {
             directive(line)
-                .filter(|d| d.name.eq_ignore_ascii_case("IdentityFile"))
+                .filter(|d| d.name.eq_ignore_ascii_case(key))
                 .map(|d| line[d.value].to_owned())
         })
         .collect()
 }
 
+/// The words of an option value: whitespace separates them, except inside
+/// double or single quotes, which go.
+fn words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for c in value.chars() {
+        match (quote, c) {
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (Some(q), c) if c == q => quote = None,
+            (None, ' ' | '\t') => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (_, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// A path OpenSSH reads from the user configuration: ~ is the home
+/// directory and a relative path is in ~/.ssh. Tokens (%h, ${VAR}) and
+/// globs stay as they are.
+fn user_path(value: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = value.strip_prefix("~/") {
+        home.join(rest)
+    } else if value == "~" {
+        home.to_owned()
+    } else if let Some(rest) = value.strip_prefix("%d/") {
+        home.join(rest)
+    } else if Path::new(value).is_absolute() {
+        PathBuf::from(value)
+    } else {
+        home.join(".ssh").join(value)
+    }
+}
+
+/// The files an Include line names (patterns, as ssh resolves them), or
+/// None for another line.
+pub fn include_paths(line: &str, home: &Path) -> Option<Vec<PathBuf>> {
+    let d = directive(line).filter(|d| d.name.eq_ignore_ascii_case("Include"))?;
+    Some(
+        words(&line[d.value])
+            .iter()
+            .map(|w| user_path(w, home))
+            .collect(),
+    )
+}
+
+/// Whether two paths name the same file: the same after resolving `.`
+/// and `..`, or (when they exist) the same real path.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    fn lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for part in path.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                part => out.push(part),
+            }
+        }
+        out
+    }
+    lexical(a) == lexical(b)
+        || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether a line is an Include of `target`.
+pub fn includes(line: &str, home: &Path, target: &Path) -> bool {
+    include_paths(line, home).is_some_and(|paths| paths.iter().any(|p| same_path(p, target)))
+}
+
 /// A local path for an IdentityFile value: quotes removed, a leading ~ or
 /// %d expanded. None for other tokens, which only ssh can expand.
 pub fn identity_path(value: &str, home: &Path) -> Option<PathBuf> {
-    let value = value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-        .unwrap_or(value);
+    let value = words(value).into_iter().next()?;
     let path = if let Some(rest) = value.strip_prefix("~/") {
         home.join(rest)
     } else if let Some(rest) = value.strip_prefix("%d/") {
         home.join(rest)
     } else {
-        PathBuf::from(value)
+        PathBuf::from(&value)
     };
     let text = path.to_str()?;
     (path.is_absolute() && !text.contains(['%', '$', '~'])).then_some(path)
+}
+
+/// Whether `name` matches a glob of `*` and `?` (a `[` set counts as any
+/// text, which errs on the side of a match).
+fn glob(pattern: &str, name: &str) -> bool {
+    fn go(p: &[char], n: &[char]) -> bool {
+        match p.split_first() {
+            None => n.is_empty(),
+            Some(('*', rest)) => (0..=n.len()).any(|i| go(rest, &n[i..])),
+            Some(('?', rest)) => !n.is_empty() && go(rest, &n[1..]),
+            Some(('[', _)) => true,
+            Some((c, rest)) => n.first() == Some(c) && go(rest, &n[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    go(&p, &n)
+}
+
+/// The IdentityFile values (as path patterns: tokens such as %r become `*`)
+/// that a configuration and the files it includes name, following Include
+/// as ssh does. None when an Include cannot be followed (a glob in a
+/// directory name, a file that cannot be read): anything may be named.
+pub fn named_identity_files(config: &str, home: &Path) -> Option<Vec<String>> {
+    fn walk(
+        config: &str,
+        home: &Path,
+        depth: usize,
+        seen: &mut Vec<PathBuf>,
+        out: &mut Vec<String>,
+    ) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        for line in config.split_inclusive('\n') {
+            let Some(d) = directive(line) else { continue };
+            if d.name.eq_ignore_ascii_case("IdentityFile") {
+                let value = words(&line[d.value]).into_iter().next().unwrap_or_default();
+                let mut pattern = user_path(&value, home).to_string_lossy().into_owned();
+                for token in [
+                    "%%", "%C", "%d", "%h", "%i", "%j", "%k", "%L", "%l", "%n", "%p", "%r", "%u",
+                ] {
+                    pattern = pattern.replace(token, "*");
+                }
+                while let Some(start) = pattern.find("${") {
+                    let end = pattern[start..]
+                        .find('}')
+                        .map_or(pattern.len(), |e| start + e + 1);
+                    pattern.replace_range(start..end, "*");
+                }
+                out.push(pattern);
+            } else if d.name.eq_ignore_ascii_case("Include") {
+                for path in include_paths(line, home).unwrap_or_default() {
+                    let dir = path.parent()?;
+                    let name = path.file_name()?.to_str()?;
+                    if dir.to_string_lossy().contains(['*', '?', '[', '%', '$']) {
+                        return None;
+                    }
+                    let files: Vec<PathBuf> = if name.contains(['*', '?', '[']) {
+                        match fs::read_dir(dir) {
+                            Ok(entries) => entries
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| {
+                                    p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| glob(name, n))
+                                })
+                                .collect(),
+                            Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+                            Err(_) => return None,
+                        }
+                    } else {
+                        vec![path.clone()]
+                    };
+                    for file in files {
+                        if seen.iter().any(|s| same_path(s, &file)) {
+                            continue;
+                        }
+                        seen.push(file.clone());
+                        let bytes = match fs::read(&file) {
+                            Ok(bytes) => bytes,
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(_) => return None,
+                        };
+                        walk(
+                            &crate::source::from_bytes(&bytes),
+                            home,
+                            depth + 1,
+                            seen,
+                            out,
+                        )?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+    let mut out = Vec::new();
+    walk(config, home, 0, &mut Vec::new(), &mut out)?;
+    Some(out)
+}
+
+/// Whether a path pattern from `named_identity_files` names `path`.
+pub fn names(pattern: &str, path: &Path) -> bool {
+    let target = path.to_string_lossy();
+    glob(pattern, &target) || same_path(Path::new(pattern), path)
 }
 
 #[cfg(test)]
@@ -1098,6 +1451,14 @@ mod tests {
         check_value("Port", "2201", true).unwrap();
     }
 
+    fn merged(vault: &str, file: &str) -> (String, Vec<String>) {
+        let mut entries = incoming(file);
+        classify(vault, &mut entries);
+        let mut config = vault.to_owned();
+        let warnings = merge(&mut config, file, &entries);
+        (config, warnings)
+    }
+
     #[test]
     fn import_classifies_and_merges_entries() {
         let vault =
@@ -1119,40 +1480,133 @@ mod tests {
                 ("Match all  [shared]", Status::New),
             ]
         );
-        let mut config = vault.to_owned();
-        merge(&mut config, file, &entries);
+        // New entries keep their order after b, before the vault's Host *.
         assert_eq!(
-            config,
+            merged(vault, file).0,
             "User me\n\nHost a\n  HostName a1\n\nHost b\n  HostName b2\n\nHost c\n  HostName c1\n\n\
-             Host *\n  Port 2\n\nMatch all\n  User m\n"
+             Match all\n  User m\n\nHost *\n  Port 2\n"
         );
         // Into an empty vault, the file as it is.
-        let mut empty = String::new();
+        assert_eq!(merged("", file).0, file);
+        // A preamble of comments only never replaces the vault's options.
+        let file = "# just a note\n\nHost a\n  HostName a1\n";
         let mut entries = incoming(file);
-        classify("", &mut entries);
-        merge(&mut empty, file, &entries);
-        assert_eq!(empty, file);
+        classify(vault, &mut entries);
+        assert_eq!(entries[0].status, Status::Same);
+        assert_eq!(merged(vault, file).0, vault);
+    }
+
+    #[test]
+    fn new_entries_keep_their_place_and_order_from_the_file() {
+        // A new wildcard goes before the vault's catch-all (*.corp hosts
+        // keep User corp), after the vault's own hosts (vps.corp keeps root).
+        let vault = "Host vps.corp\n  User root\n\nHost *\n  User me\n";
+        assert_eq!(
+            merged(vault, "Host *.corp\n  User corp\n").0,
+            "Host vps.corp\n  User root\n\nHost *.corp\n  User corp\n\nHost *\n  User me\n"
+        );
+        // File order stays: db.corp still gets User corp from *.corp first.
+        assert_eq!(
+            merged(
+                "Host *\n  User me\n",
+                "Host *.corp\n  User corp\n\nHost db.corp\n  User admin\n"
+            )
+            .0,
+            "Host *.corp\n  User corp\n\nHost db.corp\n  User admin\n\nHost *\n  User me\n"
+        );
+        // Next to the entries around them in the file.
+        assert_eq!(
+            merged(
+                "Host a\n\nHost b\n\nHost z\n",
+                "Host a\nHost new1\nHost b\nHost new2\n"
+            )
+            .0,
+            "Host a\n\nHost new1\n\nHost b\n\nHost z\n\nHost new2\n"
+        );
+        // Entries in another order: the vault's stays, with a warning.
+        let (config, warnings) = merged("Host a\n\nHost b\n", "Host b\nHost a\n");
+        assert_eq!(config, "Host a\n\nHost b\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Host a"), "{warnings:?}");
+        // The comments above a new entry go with it, in the vault's line endings.
+        assert_eq!(
+            merged(
+                "Host a\n  X y\n",
+                "# about new\r\nHost new\r\n  HostName n\r\n"
+            )
+            .0,
+            "Host a\n  X y\n\n# about new\nHost new\n  HostName n\n"
+        );
+    }
+
+    #[test]
+    fn a_changed_preamble_adds_its_missing_lines() {
+        let vault = "ServerAliveInterval 30\n\nHost a\n  HostName a1\n";
+        let file = "AddKeysToAgent yes\nServerAliveInterval 60\n\nHost a\n  HostName a1\n";
+        let mut entries = incoming(file);
+        classify(vault, &mut entries);
+        assert_eq!(entries[0].status, Status::Changed);
+        let (config, warnings) = merged(vault, file);
+        assert_eq!(
+            config,
+            "ServerAliveInterval 30\nAddKeysToAgent yes\nServerAliveInterval 60\n\nHost a\n  \
+             HostName a1\n"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("ServerAliveInterval 30"),
+            "{warnings:?}"
+        );
+        // Every line there already: the same.
+        let mut entries = incoming("ServerAliveInterval 30\nHost a\n  HostName a1\n");
+        classify(vault, &mut entries);
+        assert_eq!(entries[0].status, Status::Same);
+        // No preamble in the vault: the file's options go first.
+        assert_eq!(
+            merged("Host a\n  HostName a1\n", "User me\n\nHost b\n").0,
+            "User me\n\nHost a\n  HostName a1\n\nHost b\n"
+        );
     }
 
     #[test]
     fn imported_entries_leave_the_user_config_with_the_include_first() {
         let include = "Include \"/run/keyward/managed.conf\"\n";
         let file = format!(
-            "# mine\nServerAliveInterval 5\n{include}\nHost a\n  HostName a1\n# about b\nHost b\n  \
-             HostName b1\n"
-        );
-        let entries = incoming(&file);
-        let imported: Vec<_> = entries
-            .iter()
-            .filter(|e| e.label != "Host b")
-            .cloned()
-            .collect();
-        let out = without_imported(&file, &imported, &[include.to_owned()], include);
-        assert_eq!(
-            out,
-            format!("{include}# mine\n\n# about b\nHost b\n  HostName b1\n")
+            "# mine\nServerAliveInterval 5\nInclude ~/.orbstack/ssh/config\n\nHost a\n  HostName \
+             a1\n# about b\nHost b\n  HostName b1\n# about c\nHost c\n  HostName c1\n{include}"
         );
         let home = Path::new("/home/me");
+        let managed = Path::new("/run/keyward/managed.conf");
+        let mut entries = incoming(&file);
+        // b was in the vault already (its comment stays); a and c are new.
+        for entry in &mut entries {
+            entry.status = if entry.label == "Host b" {
+                Status::Same
+            } else {
+                Status::New
+            };
+        }
+        let out = without_imported(&file, &entries, |l| includes(l, home, managed), include);
+        assert_eq!(
+            out,
+            format!("{include}# mine\nInclude ~/.orbstack/ssh/config\n\n# about b\n")
+        );
+        assert!(includes(
+            "Include /run/keyward/./managed.conf",
+            home,
+            managed
+        ));
+        assert!(includes(
+            "Include x.conf \"/run/keyward/managed.conf\"",
+            home,
+            managed
+        ));
+        assert!(includes(
+            "Include keyward.conf",
+            home,
+            Path::new("/home/me/.ssh/keyward.conf")
+        ));
+        assert!(!includes("Include other.conf", home, managed));
         assert_eq!(
             identity_path("\"~/.ssh/my key\"", home).unwrap(),
             Path::new("/home/me/.ssh/my key")
@@ -1163,5 +1617,29 @@ mod tests {
         );
         assert!(identity_path("~/.ssh/id_%h", home).is_none());
         assert!(identity_path("relative", home).is_none());
+    }
+
+    #[test]
+    fn identity_files_are_found_through_includes_and_tokens() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        fs::create_dir_all(ssh.join("config.d")).unwrap();
+        fs::write(
+            ssh.join("config.d/a.conf"),
+            "Host a\n  IdentityFile ~/.ssh/id_a\n",
+        )
+        .unwrap();
+        fs::write(
+            ssh.join("config.d/skip.txt"),
+            "IdentityFile ~/.ssh/not_this\n",
+        )
+        .unwrap();
+        let config = "Include config.d/*.conf\nHost b\n  IdentityFile ~/.ssh/%r_key\n";
+        let named = named_identity_files(config, home.path()).unwrap();
+        let named = |file: &str| named.iter().any(|p| names(p, &ssh.join(file)));
+        assert!(named("id_a") && named("deploy_key"));
+        assert!(!named("not_this") && !named("id_other"));
+        // An Include that cannot be followed: anything may be named.
+        assert!(named_identity_files("Include ~/dir*/x\n", home.path()).is_none());
     }
 }

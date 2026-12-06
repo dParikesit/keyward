@@ -23,7 +23,7 @@ use ssh_key::{Algorithm, HashAlg, Kdf, LineEnding, PrivateKey, PublicKey};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use crate::{Identity, Paths, error::Exit};
+use crate::{Identity, Paths, agent::Refreshed, error::Exit};
 
 const FILE: &str = "vault.toml";
 const SSH_VERSION: u32 = 2;
@@ -190,12 +190,21 @@ struct Key {
     /// to aliases the configuration defines (older vaults may still dangle).
     hosts: Vec<String>,
     source: Source,
-    /// The public key's comment, given to `key new` (imported keys have none).
+    /// The public key's comment, given to `key new --comment`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     comment: Option<String>,
-    /// While `key rotate` is in progress: the label of the key this one replaces.
+    /// While `key rotate` is in progress: the key this one replaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    replaces: Option<String>,
+    replaces: Option<Replaced>,
+}
+
+/// The key a rotation replaces: its label, and its fingerprint, so that a
+/// different key that took the label meanwhile is never retired instead.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replaced {
+    label: String,
+    fingerprint: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -692,26 +701,60 @@ pub fn edit_config(p: &Paths, f: impl FnOnce(&mut String) -> Result<()>) -> Resu
 }
 
 pub(crate) fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
-    save(p, f).map(drop)
+    save(p, f, |_| {})
 }
 
-/// Like `mutate`, for SSH host and key changes: returns what `f` returned and
-/// the saved vault's agent snapshot, so an unlocked agent can follow the
-/// change without decrypting the vault again (see `agent::refresh`).
+/// Like `mutate`, for SSH host and key changes: returns what `f` returned
+/// and what an unlocked agent did with the saved vault (see
+/// `agent::refresh`), which it gets without the vault being decrypted
+/// again.
 pub(crate) fn change<T>(
     p: &Paths,
     f: impl FnOnce(&mut Vault) -> Result<T>,
-) -> Result<(T, AgentSnapshot)> {
-    let mut out = None;
-    let vault = save(p, |vault| {
-        out = Some(f(vault)?);
-        Ok(())
-    })?;
-    Ok((out.expect("set by save"), vault.agent_snapshot()))
+) -> Result<(T, Refreshed)> {
+    change_providing(p, &[], f)
 }
 
-/// Applies `f` to the working vault and saves it; returns the saved vault.
-fn save(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<Vault> {
+/// Like `change`; the agent also gets the private halves of `keys`, which
+/// this process holds (keys just resolved from fnox, which the agent may
+/// not hold yet).
+pub(crate) fn change_providing<T>(
+    p: &Paths,
+    keys: &[&PrivateKey],
+    f: impl FnOnce(&mut Vault) -> Result<T>,
+) -> Result<(T, Refreshed)> {
+    let mut out = None;
+    let mut refreshed = None;
+    save(
+        p,
+        |vault| {
+            out = Some(f(vault)?);
+            Ok(())
+        },
+        |vault| {
+            // Still under the vault lock: agents get changes in the order
+            // they were saved, never an older snapshot after a newer one.
+            let mut snapshot = vault.agent_snapshot();
+            let provided = keys.iter().try_for_each(|key| snapshot.provide(key));
+            refreshed = Some(match provided {
+                Ok(()) => crate::agent::refresh(p, &snapshot),
+                Err(e) => Refreshed::Failed(format!("{e:#}")),
+            });
+        },
+    )?;
+    Ok((
+        out.expect("set by save"),
+        refreshed.expect("set after saving"),
+    ))
+}
+
+/// Applies `f` to the working vault, saves it, and runs `after` with the
+/// saved vault before the vault lock is released.
+fn save(
+    p: &Paths,
+    f: impl FnOnce(&mut Vault) -> Result<()>,
+    after: impl FnOnce(&Vault),
+) -> Result<()> {
     let _lock = p.lock_repo()?;
     let path = working(p)?;
     let (_, mut snapshot) = snapshot_file(&path)?;
@@ -730,7 +773,8 @@ fn save(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<Vault> {
         )
     });
     atomic_write(&path, seal(&snapshot)?.as_bytes(), true)?;
-    Ok(snapshot.vault)
+    after(&snapshot.vault);
+    Ok(())
 }
 
 pub(crate) fn valid_label(label: &str) -> bool {
@@ -799,6 +843,10 @@ impl Vault {
         fingerprints.clear();
         for (name, key) in &self.keys {
             ensure!(valid_label(name), "invalid key label");
+            ensure!(
+                key.replaces.as_ref().is_none_or(|r| r.label != *name),
+                "an SSH key cannot replace itself"
+            );
             key.validate(self)?;
             ensure!(
                 fingerprints.insert(&key.fingerprint),
@@ -961,17 +1009,23 @@ impl Vault {
         }
     }
 
-    /// Drops every link to an alias the configuration does not define.
-    /// Returns "label → alias" for each.
-    pub(crate) fn drop_undefined_links(&mut self) -> Vec<String> {
-        let defined: BTreeSet<String> = crate::config::aliases(&self.config)
+    /// After the configuration was replaced: drops the links to aliases
+    /// that `before` defined and the configuration no longer does (links an
+    /// older vault left dangling stay). Returns "label → alias" for each.
+    pub(crate) fn drop_removed_links(&mut self, before: &str) -> Vec<String> {
+        let now: BTreeSet<String> = crate::config::aliases(&self.config)
             .iter()
             .map(|a| a.to_ascii_lowercase())
+            .collect();
+        let gone: BTreeSet<String> = crate::config::aliases(before)
+            .iter()
+            .map(|a| a.to_ascii_lowercase())
+            .filter(|a| !now.contains(a))
             .collect();
         let mut dropped = Vec::new();
         for (label, key) in &mut self.keys {
             key.hosts.retain(|host| {
-                let keep = defined.contains(&host.to_ascii_lowercase());
+                let keep = !gone.contains(&host.to_ascii_lowercase());
                 if !keep {
                     dropped.push(format!("{label} → {host}"));
                 }
@@ -1009,7 +1063,7 @@ impl Vault {
     pub fn replacement_of(&self, label: &str) -> Option<String> {
         self.keys
             .iter()
-            .find(|(_, key)| key.replaces.as_deref() == Some(label))
+            .find(|(_, key)| key.replaces.as_ref().is_some_and(|r| r.label == label))
             .map(|(new, _)| new.clone())
     }
 
@@ -1023,21 +1077,18 @@ impl Vault {
         comment: Option<String>,
     ) -> Result<(KeyInfo, KeyInfo)> {
         let old_label = self.key_label(old)?;
-        ensure!(
-            self.keys[&old_label].replaces.is_none(),
-            Exit::input(format!(
-                "{old_label} is itself the replacement in a rotation; finish that first with \
+        if let Some(replaced) = &self.keys[&old_label].replaces {
+            bail!(Exit::input(format!(
+                "{old_label} is the new key of a rotation in progress; finish it with \
                  `kw key rotate {} --finish`",
-                self.keys[&old_label]
-                    .replaces
-                    .as_deref()
-                    .unwrap_or_default()
-            ))
-        );
+                replaced.label
+            )));
+        }
         if let Some(pending) = self.replacement_of(&old_label) {
             bail!(Exit::input(format!(
-                "a rotation of {old_label} is already in progress (new key {pending}); finish \
-                 it with `kw key rotate {old_label} --finish`"
+                "a rotation of {old_label} is in progress (new key {pending}); finish it with \
+                 `kw key rotate {old_label} --finish`, or cancel it with `kw key rm {pending} \
+                 --unlink`"
             )));
         }
         let hosts: Vec<String> = self.keys[&old_label]
@@ -1046,14 +1097,20 @@ impl Vault {
             .filter(|h| self.defines(h))
             .cloned()
             .collect();
-        let mut info = self.insert_key(new_label, key, Storage::Age, comment, &hosts)?;
-        self.keys.get_mut(new_label).expect("inserted").replaces = Some(old_label.clone());
-        info.replaces = Some(old_label.clone());
-        Ok((self.keys[&old_label].info(&old_label), info))
+        self.insert_key(new_label, key, Storage::Age, comment, &hosts)?;
+        self.keys.get_mut(new_label).expect("inserted").replaces = Some(Replaced {
+            label: old_label.clone(),
+            fingerprint: self.keys[&old_label].fingerprint.clone(),
+        });
+        Ok((
+            self.keys[&old_label].info(&old_label),
+            self.keys[new_label].info(new_label),
+        ))
     }
 
     /// Finishes the rotation of `old`: removes it and gives its label to its
-    /// replacement. Returns the removed key (if it still existed) and the new one.
+    /// replacement, with the links the old key gained meanwhile. Returns the
+    /// removed key (if it still existed) and the new one.
     pub(crate) fn finish_rotation(&mut self, old: &str) -> Result<(Option<KeyInfo>, KeyInfo)> {
         let old_label = match self.key_label(old) {
             Ok(label) => label,
@@ -1066,10 +1123,30 @@ impl Vault {
                  `kw key rotate {old_label}`"
             ))
         })?;
-        let removed = self.keys.remove(&old_label).map(|key| key.info(&old_label));
+        let replaced = self.keys[&new_label]
+            .replaces
+            .clone()
+            .expect("a replacement");
+        let removed = match self.keys.get(&old_label) {
+            Some(old) if old.fingerprint != replaced.fingerprint => bail!(Exit::input(format!(
+                "key {old_label} ({}) is not the key this rotation replaces ({}); remove it, or \
+                 cancel the rotation with `kw key rm {new_label} --unlink`",
+                old.fingerprint, replaced.fingerprint
+            ))),
+            Some(_) => self.keys.remove(&old_label),
+            None => None,
+        };
         let mut key = self.keys.remove(&new_label).expect("replacement exists");
         key.replaces = None;
+        if let Some(old) = &removed {
+            for host in &old.hosts {
+                if self.defines(host) && !key.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                    key.hosts.push(host.clone());
+                }
+            }
+        }
         let info = key.info(&old_label);
+        let removed = removed.map(|old| old.info(&old_label));
         self.keys.insert(old_label, key);
         Ok((removed, info))
     }
@@ -1392,7 +1469,7 @@ impl Key {
             },
             public_key: self.public.clone(),
             comment: self.comment.clone(),
-            replaces: self.replaces.clone(),
+            replaces: self.replaces.as_ref().map(|r| r.label.clone()),
         }
     }
 
@@ -1435,7 +1512,11 @@ impl Key {
             self.comment
                 .as_deref()
                 .is_none_or(|c| check_comment(c).is_ok())
-                && self.replaces.as_deref().is_none_or(valid_label),
+                && self.replaces.as_ref().is_none_or(|r| {
+                    valid_label(&r.label)
+                        && r.fingerprint.starts_with("SHA256:")
+                        && r.fingerprint != self.fingerprint
+                }),
             "invalid SSH key comment or rotation"
         );
         match &self.source {
@@ -1713,15 +1794,18 @@ impl Storage {
     }
 }
 
-/// Adds a new key under `label`.
+/// Adds a new key under `label`. An unlocked agent gets it from here, also
+/// when it is kept in fnox.
 pub fn add_key(
     p: &Paths,
     label: &str,
     key: &PrivateKey,
     storage: Storage,
-) -> Result<(KeyInfo, AgentSnapshot)> {
+) -> Result<(KeyInfo, Refreshed)> {
     check_label(label, "key")?;
-    change(p, |vault| vault.insert_key(label, key, storage, None, &[]))
+    change_providing(p, &[key], |vault| {
+        vault.insert_key(label, key, storage, None, &[])
+    })
 }
 
 /// Moves an existing key to different storage. The key must match the one
@@ -1733,9 +1817,9 @@ pub fn replace_key(
     key: &PrivateKey,
     storage: Storage,
     confirm: impl FnOnce(&KeyInfo) -> Result<()>,
-) -> Result<(KeyInfo, AgentSnapshot)> {
+) -> Result<(KeyInfo, Refreshed)> {
     let source = storage.source(key)?;
-    change(p, |vault| {
+    change_providing(p, &[key], |vault| {
         let label = vault.key_label(name)?;
         let record = vault.keys.get_mut(&label).expect("label exists");
         record.check_material(key)?;
@@ -1750,7 +1834,7 @@ pub fn remove_key(
     p: &Paths,
     name: &str,
     confirm: impl FnOnce(&KeyInfo) -> Result<()>,
-) -> Result<(KeyInfo, AgentSnapshot)> {
+) -> Result<(KeyInfo, Refreshed)> {
     change(p, |vault| {
         let label = vault.key_label(name)?;
         confirm(&vault.keys[&label].info(&label))?;
@@ -1780,7 +1864,7 @@ pub fn link_hosts(
     name: &str,
     hosts: &[String],
     link: bool,
-) -> Result<(KeyInfo, AgentSnapshot)> {
+) -> Result<(KeyInfo, Refreshed)> {
     check_hosts(hosts)?;
     change(p, |vault| vault.link(name, hosts, link))
 }
@@ -1962,6 +2046,54 @@ mod tests {
         envelope.providers.age.recipients = [false_claim.recipient.to_string()];
         let forged = toml::to_string(&envelope).unwrap();
         assert!(open_snapshot_with_identity(forged.as_bytes(), || Ok(path.path().into())).is_err());
+    }
+
+    #[test]
+    fn a_rotation_retires_only_the_key_it_replaces() {
+        use ssh_key::rand_core::OsRng;
+        let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let mut snapshot = example(x25519::Identity::generate().to_public());
+        let v = &mut snapshot.vault;
+        v.config.push_str("Host other\n");
+        let (old, new, unrelated) = (random(), random(), random());
+        v.insert_key("web", &old, Storage::Age, None, &["demo".into()])
+            .unwrap();
+        assert!(
+            v.insert_key("x", &random(), Storage::Age, None, &["nowhere".into()])
+                .is_err(),
+            "links need a Host line"
+        );
+        let (_, started) = v.start_rotation("web", "web.new", &new, None).unwrap();
+        assert_eq!(started.replaces.as_deref(), Some("web"));
+        assert_eq!(started.hosts, ["demo"]);
+        assert!(v.start_rotation("web", "web.2", &random(), None).is_err());
+        assert!(
+            v.start_rotation("web.new", "web.3", &random(), None)
+                .is_err()
+        );
+        // A link the old key gains meanwhile follows the rotation.
+        v.link("web", &["other".into()], true).unwrap();
+        let (removed, key) = v.finish_rotation("web").unwrap();
+        assert_eq!(removed.unwrap().fingerprint, fingerprint(&old).unwrap());
+        assert_eq!(key.label, "web");
+        assert_eq!(key.fingerprint, fingerprint(&new).unwrap());
+        assert_eq!(key.hosts, ["demo", "other"]);
+        assert!(v.replacement_of("web").is_none() && !v.has_label("web.new"));
+        // Another key under the old label is never retired in its place.
+        v.start_rotation("web", "web.new", &random(), None).unwrap();
+        v.delete_key("web").unwrap();
+        v.insert_key("web", &unrelated, Storage::Age, None, &[])
+            .unwrap();
+        assert!(v.finish_rotation("web").is_err());
+        assert!(v.has_label("web") && v.has_label("web.new"));
+        // A record naming itself is no vault.
+        v.version = KEY_META_VERSION;
+        v.validate().unwrap();
+        v.keys.get_mut("web").unwrap().replaces = Some(Replaced {
+            label: "web".into(),
+            fingerprint: fingerprint(&old).unwrap(),
+        });
+        assert!(v.validate().is_err());
     }
 
     #[test]

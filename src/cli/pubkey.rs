@@ -65,8 +65,9 @@ pub(crate) fn is_github(host: &Host) -> bool {
 /// The ssh-copy-id arguments that install a key on `host`, when that makes
 /// sense: ssh-copy-id is installed, the host is a server (not a Git forge
 /// or a `git` account) and ssh can reach it. With the agent updated, ssh
-/// resolves the alias as `ssh ALIAS` would; otherwise the vault's HostName,
-/// User and Port are passed along (a ProxyJump alias would not resolve).
+/// resolves the alias as `ssh ALIAS` would (and may use any key to log
+/// in); otherwise the vault's HostName, User and Port are passed along (a
+/// ProxyJump alias would not resolve).
 pub(crate) fn ssh_copy_id(host: &Host, refreshed: &Refreshed) -> Option<Vec<OsString>> {
     program("ssh-copy-id")?;
     if FORGES
@@ -77,7 +78,11 @@ pub(crate) fn ssh_copy_id(host: &Host, refreshed: &Refreshed) -> Option<Vec<OsSt
         return None;
     }
     let mut args: Vec<OsString> = Vec::new();
-    if !matches!(refreshed, Refreshed::Updated(_)) {
+    if matches!(refreshed, Refreshed::Updated(_)) {
+        // The agent offers only the new key for the host, which the server
+        // does not have yet: let ssh log in with any other key too.
+        args.extend(["-o".into(), "IdentitiesOnly=no".into()]);
+    } else {
         if host.jump.is_some() {
             return None;
         }

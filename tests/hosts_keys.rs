@@ -74,7 +74,8 @@ const STUBS: &[(&str, &str)] = &[
          while [ $# -gt 0 ]; do\n  [ \"$1\" = -i ] && cp \"$2\" \"$STUB_LOG/copied.pub\"\n  shift\ndone\nexit 0\n",
     ),
     // A server that accepts exactly the key in IdentityFile, if the agent in
-    // IdentityAgent holds it, as `ssh -o LogLevel=VERBOSE` reports a login.
+    // IdentityAgent holds it, reporting it as `ssh -v` does. With
+    // $STUB_LOG/accept-other, it accepts another key instead.
     (
         "ssh",
         "#!/bin/sh\necho \"$*\" >> \"$STUB_LOG/ssh.log\"\nagent=; file=; host=\n\
@@ -82,8 +83,13 @@ const STUBS: &[(&str, &str)] = &[
            -o) case \"$2\" in IdentityAgent=*) agent=${2#IdentityAgent=};; \
                IdentityFile=*) file=${2#IdentityFile=};; esac; shift;;\n\
            -*) ;;\n  *) [ -z \"$host\" ] && host=$1;;\n  esac\n  shift\ndone\n\
+         if [ -e \"$STUB_LOG/accept-other\" ]; then\n\
+           echo \"debug1: Server accepts key: $HOME/.ssh/id_other ED25519 SHA256:other\" >&2\n\
+           echo \"Authenticated to $host ([127.0.0.1]:22) using \\\"publickey\\\".\" >&2; exit 0\nfi\n\
          key=$(cut -d' ' -f2 \"$file\")\n\
          if SSH_AUTH_SOCK=$agent ssh-add -L 2>/dev/null | grep -q \"$key\" && grep -q \"$key\" \"$STUB_LOG/authorized_keys\" 2>/dev/null; then\n\
+           fp=$(ssh-keygen -lf \"$file\" | cut -d' ' -f2)\n\
+           echo \"debug1: Server accepts key: $file ED25519 $fp explicit agent\" >&2\n\
            echo \"Authenticated to $host ([127.0.0.1]:22) using \\\"publickey\\\".\" >&2; exit 0\nfi\n\
          echo \"$host: Permission denied (publickey).\" >&2; exit 255\n",
     ),
@@ -431,9 +437,9 @@ fn host_add_in_a_terminal_creates_and_links_a_key_and_the_agent_has_it() {
     }
     let key = env.key("vps");
     assert_eq!(key["hosts"], serde_json::json!(["vps"]));
-    assert_eq!(key["comment"], "vps");
-    let line = format!("{} vps", key["public_key"].as_str().unwrap());
-    assert!(shown.contains(&line), "{shown}");
+    assert_eq!(key["comment"], Value::Null, "no comment unless given");
+    let line = key["public_key"].as_str().unwrap().to_owned();
+    assert!(shown.contains(&format!("\n{line}\n")), "{shown}");
     // The agent got the key without another unlock, with the new host.
     assert!(env.offered().contains(key["public_key"].as_str().unwrap()));
     assert!(
@@ -855,6 +861,49 @@ fn host_edit_with_flags_and_raw() {
         stderr(&out)
     );
     assert_eq!(env.vault_bytes(), before);
+    // An editor that changes nothing: one JSON object, and no save.
+    let out = env
+        .command(&["host", "edit", "boxed", "--raw", "--json", "--no-input"])
+        .env("EDITOR", "/usr/bin/true")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let unchanged: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(unchanged["agent"], "unchanged");
+    assert_eq!(unchanged["host"]["name"], "boxed");
+    assert_eq!(env.vault_bytes(), before);
+    // Without a terminal, --raw needs an editor of your choice.
+    env.fails(
+        &["host", "edit", "boxed", "--raw"],
+        2,
+        "--raw needs $VISUAL or $EDITOR",
+    );
+    // Taking an alias off a shared line drops its links.
+    let shared = env.path("shared.conf");
+    fs::write(&shared, "Host s1 s2\n    HostName shared.example\n").unwrap();
+    env.ok(&["host", "import", text(&shared), "--no-input"]);
+    env.ok(&[
+        "key",
+        "new",
+        "sk",
+        "--for",
+        "s1",
+        "--for",
+        "s2",
+        "--no-input",
+    ]);
+    fs::write(
+        &editor,
+        "#!/bin/sh\nsed -i.bak 's/^Host s1 s2$/Host s1/' \"$1\"\n",
+    )
+    .unwrap();
+    let out = env
+        .command(&["host", "edit", "s1", "--raw", "--no-input"])
+        .env("EDITOR", &editor)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(env.key("sk")["hosts"], serde_json::json!(["s1"]));
 }
 
 #[test]
@@ -920,6 +969,24 @@ fn host_rm_in_a_terminal_offers_to_delete_the_unused_key() {
     assert_eq!(status, 1, "{shown}");
     assert!(shown.contains("cancelled"), "{shown}");
     assert_eq!(env.vault_bytes(), before);
+    // --yes asks nothing, also in a terminal: the unused key stays.
+    env.ok(&[
+        "host",
+        "add",
+        "solo",
+        "--hostname",
+        "solo.example",
+        "--new-key",
+        "ed25519",
+        "--no-input",
+    ]);
+    let (status, shown) = terminal(&env, "3-host-rm-yes", &["host", "rm", "solo", "--yes"], &[]);
+    assert_eq!(status, 0, "{shown}");
+    assert!(
+        !shown.contains("is now unused") && shown.contains("key solo stays in the vault"),
+        "{shown}"
+    );
+    assert_eq!(env.key("solo")["hosts"], serde_json::json!([]));
 }
 
 #[test]
@@ -1247,6 +1314,99 @@ fn host_import_with_flags_only() {
 }
 
 #[test]
+fn host_import_keeps_key_files_something_still_uses() {
+    let env = Env::new();
+    env.vault();
+    let ssh = env.home.join(".ssh");
+    let mut fingerprints = Vec::new();
+    for name in ["a_key", "id_ed25519", "c_key"] {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        fs::write(ssh.join(name), key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+        fs::set_permissions(ssh.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        fingerprints.push(key.public_key().fingerprint(HashAlg::Sha256).to_string());
+        if name == "a_key" {
+            fs::write(
+                ssh.join("a_key.pub"),
+                key.public_key().to_openssh().unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    fs::create_dir(ssh.join("config.d")).unwrap();
+    fs::write(
+        ssh.join("config.d/extra.conf"),
+        "Host extra\n    IdentityFile ~/.ssh/c_key\n",
+    )
+    .unwrap();
+    let config = "Include config.d/*\n\nHost alpha\n    HostName alpha.example\n    \
+                  IdentityFile ~/.ssh/a_key\n\nHost gamma\n    HostName gamma.example\n    \
+                  IdentityFile ~/.ssh/id_ed25519\n\nHost delta\n    HostName delta.example\n    \
+                  IdentityFile ~/.ssh/c_key\n";
+    fs::write(ssh.join("config"), config).unwrap();
+    fs::set_permissions(ssh.join("config"), fs::Permissions::from_mode(0o600)).unwrap();
+    // Without taking the entries out, ~/.ssh/config still names every file.
+    let report = env.json(&[
+        "host",
+        "import",
+        "--with-keys",
+        "--delete-key-files",
+        "--yes",
+    ]);
+    assert_eq!(report["keys"].as_array().unwrap().len(), 3, "{report}");
+    assert_eq!(report["deleted"], serde_json::json!([]));
+    let reasons: Vec<_> = report["kept"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            format!(
+                "{}: {}",
+                k["file"].as_str().unwrap(),
+                k["reason"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(
+        reasons.contains(&"~/.ssh/a_key: an IdentityFile line still names it".into())
+            && reasons
+                .contains(&"~/.ssh/id_ed25519: ssh uses it by default for other hosts".into()),
+        "{reasons:?}"
+    );
+    assert_eq!(fs::read_to_string(ssh.join("config")).unwrap(), config);
+    // The preamble's Include stays on this machine, out of the vault.
+    assert!(!env.export().contains("config.d"));
+    // Taken out: only the key file nothing names any more goes.
+    let report = env.json(&[
+        "host",
+        "import",
+        "--with-keys",
+        "--remove-imported",
+        "--delete-key-files",
+        "--yes",
+    ]);
+    assert_eq!(
+        report["deleted"],
+        serde_json::json!([text(&ssh.join("a_key")), text(&ssh.join("a_key.pub"))])
+    );
+    let kept: Vec<_> = report["kept"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["file"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kept, ["~/.ssh/id_ed25519", "~/.ssh/c_key"], "{report}");
+    assert!(ssh.join("id_ed25519").exists() && ssh.join("c_key").exists());
+    let include = format!("Include \"{}\"\n", text(&env.path("run/managed.conf")));
+    assert_eq!(
+        fs::read_to_string(ssh.join("config")).unwrap(),
+        format!("{include}Include config.d/*\n")
+    );
+    for (label, fingerprint) in ["a_key", "id_ed25519", "c_key"].iter().zip(&fingerprints) {
+        assert_eq!(env.key(label)["fingerprint"], fingerprint.as_str());
+    }
+}
+
+#[test]
 fn key_new_in_a_terminal_and_the_agent_has_it() {
     let env = Env::new();
     env.vault();
@@ -1267,7 +1427,10 @@ fn key_new_in_a_terminal_and_the_agent_has_it() {
         shown.contains("✓ Key laptop created (ED25519 SHA256:"),
         "{shown}"
     );
-    assert!(shown.contains(&format!("{} laptop", key["public_key"].as_str().unwrap())));
+    assert!(
+        shown.contains(key["public_key"].as_str().unwrap()),
+        "{shown}"
+    );
     assert!(shown.contains("✓ Public key added to GitHub"), "{shown}");
     assert!(
         env.log("gh.log").contains("ssh-key add") && env.log("gh.log").contains("--title laptop")
@@ -1321,12 +1484,21 @@ fn key_new_with_flags_only() {
     env.no_private_key_files();
     // With the agent unlocked, the key is there at once, with its comment.
     let _agent = env.agent();
-    env.ok(&["key", "new", "second", "--for", "bastion", "--no-input"]);
+    env.ok(&[
+        "key",
+        "new",
+        "second",
+        "--for",
+        "bastion",
+        "--comment",
+        "second@ci",
+        "--no-input",
+    ]);
     let second = env.key("second");
     let offered = env.offered();
     assert!(
         offered.contains(&format!(
-            "{} second",
+            "{} second@ci",
             second["public_key"].as_str().unwrap()
         )),
         "{offered}"
@@ -1472,12 +1644,37 @@ fn key_rotate_in_a_terminal_tests_the_new_key_and_retires_the_old_one() {
         !offered.contains(old["public_key"].as_str().unwrap()),
         "old key retired from the agent"
     );
-    // The test login used only the new key, through a private agent.
+    // The test login used only the new key, through a private agent that
+    // is gone afterwards.
     let ssh = env.log("ssh.log");
     assert!(
         ssh.contains("IdentitiesOnly=yes") && ssh.contains("IdentityAgent=/tmp/kw-test"),
         "{ssh}"
     );
+    let socket = ssh
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("IdentityAgent="))
+        .unwrap();
+    assert!(!Path::new(socket).parent().unwrap().exists(), "{socket}");
+    // A server that lets another key in proves nothing about the new key:
+    // the login fails, and retiring defaults to no.
+    fs::write(env.path("log/accept-other"), "").unwrap();
+    let (status, shown) = terminal(
+        &env,
+        "8-key-rotate-other-key",
+        &["key", "rotate", "web"],
+        &[
+            ("Number [1-2, Enter for 2]: ", ""),
+            ("with the new key? [Y/n] ", ""),
+            ("Retire the old key anyway? [y/N] ", ""),
+        ],
+    );
+    assert_eq!(status, 0, "{shown}");
+    assert!(
+        shown.contains("✗ web accepted another key, not the new one"),
+        "{shown}"
+    );
+    assert_eq!(env.key("web.new")["replaces"], "web");
 }
 
 #[test]
@@ -1506,7 +1703,7 @@ fn key_rotate_with_flags_only() {
     assert_eq!(started["old"]["label"], "web");
     assert_eq!(started["new"]["label"], "web.new");
     assert_eq!(started["new"]["replaces"], "web");
-    assert_eq!(started["new"]["comment"], "web");
+    assert_eq!(started["new"]["comment"], Value::Null);
     assert_eq!(started["new"]["hosts"], serde_json::json!(["web"]));
     assert_eq!(started["agent"], "not_running");
     // Both keys are offered for web in the meantime.

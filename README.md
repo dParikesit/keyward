@@ -178,9 +178,8 @@ and the editor refuse `--json` with exit code 2.
   in `host list`); `keys` (labels of linked keys); `text` (the block's source).
 * **Agent** (in results of commands that change hosts or keys): what a
   running agent did with the change: `updated` (it was unlocked and has it
-  now), `locked`, `not_running` or `failed` (a warning on stderr says why;
-  `kw agent unlock` loads it). `host import` reports `unchanged` when it
-  saved nothing.
+  now), `locked`, `not_running`, `failed` (a warning on stderr says why;
+  `kw agent unlock` loads it) or `unchanged` (nothing was saved).
 * **GPG key**: `label`; `fingerprint` (primary, hex); `storage` (`vault`,
   `fnox` or `public`); `user_ids`; `signing_capable`; `problem` (why the
   certificate is unusable, or null); `expires` (RFC 3339 UTC, or null).
@@ -202,7 +201,7 @@ and the editor refuse `--json` with exit code 2.
 | `host edit --raw` | `{"host": Host, "agent"}` |
 | `host rm` | `{"removed": Host, "deleted_keys": [Key], "agent"}` |
 | `host link`, `host unlink` | the Key after the change |
-| `host import` | `{"entries", "new", "changed", "same", "keys": [Key], "skipped": [{"file", "reason"}], "removed_from", "backup", "deleted", "agent"}` (`entries`: the new number of entries; `new`, `changed`, `same`: entry labels; `deleted`: key files) |
+| `host import` | `{"entries", "new", "changed", "same", "keys": [Key], "skipped": [{"file", "reason"}], "removed_from", "backup", "deleted", "kept": [{"file", "reason"}], "warnings", "agent"}` (`entries`: the new number of entries; `new`, `changed`, `same`: entry labels; `deleted`: key files; `kept`: imported key files that stay) |
 | `host import --replace` | `{"entries", "unlinked", "agent"}` |
 | `host export --install` | `{"file", "include"}` |
 | `key list` | `{"keys": [Key]}` |
@@ -375,18 +374,18 @@ kw key rotate laptop --finish                 # laptop goes; laptop.new becomes 
   global preamble and above any Match block and any Host line with a
   wildcard or negation (and the comment lines just above it), so `Host *`
   defaults never override it. `--user`, `--port`, `--jump ALIAS` (a host in
-  the configuration) and `--set KEY=VALUE` (any OpenSSH client option,
-  repeatable) add settings. `--new-key ed25519` or `--new-key rsa [--bits N]`
-  (4096 by default) creates a key named after the host and links it;
-  `--key KEY` links an existing one. In a terminal, a missing alias or
-  HostName starts a guided setup: Host alias, HostName, User (default
-  `$USER`), Port (22), Jump through (none or a host), Key (a new Ed25519
-  key, recommended; a new RSA 4096 key for old servers; an existing key; a
-  key file; or none), the resulting block, and `Save? [Y/n]`. kw then prints
-  the public key line and offers to copy it (pbcopy, wl-copy or xclip),
-  install it with `ssh-copy-id` (on servers, not on Git forges or `git`
-  accounts) or, for github.com, add it to your account with
-  `gh ssh-key add`.
+  the configuration; `none` means no jump) and `--set KEY=VALUE` (any OpenSSH
+  client option, repeatable) add settings. `--new-key ed25519` or
+  `--new-key rsa [--bits N]` (4096 by default) creates a key named after the
+  host and links it; `--key KEY` links an existing one. In a terminal, a
+  missing alias or HostName starts a guided setup: Host alias, HostName,
+  User (default `$USER`), Port (22), Jump through (none or a host), Key (a
+  new Ed25519 key, recommended; a new RSA 4096 key for old servers; an
+  existing key; a key file; or none), the resulting block, and
+  `Save? [Y/n]`. kw then prints the public key line and offers to copy it
+  (pbcopy, wl-copy or xclip), install it with `ssh-copy-id` (on servers, not
+  on Git forges or `git` accounts; ssh may log in with any of your keys for
+  that) or, for github.com, add it to your account with `gh ssh-key add`.
 * **Changing:** `host edit ALIAS` rewrites only the lines that change in the
   host's own Host block. `--set KEY=VALUE` replaces the first KEY line (or
   adds one), `--unset KEY` removes every KEY line, after `--set`. KEY must be
@@ -395,68 +394,89 @@ kw key rotate laptop --finish                 # laptop goes; laptop.new becomes 
   makes that key the host's only linked key. `--rename NEW` moves the links
   and the ProxyJump lines that go through the host. In a terminal, without
   flags, kw asks the questions of `host add` with the current values as
-  defaults and shows the changes before saving. `--raw` opens the block in
-  `$VISUAL` or `$EDITOR` (`vi`); the result must be one Host (or Match)
-  entry, and a block that names one new alias renames the host. An alias
-  named only together with others (`Host a b`) needs `--raw` or the editor.
+  defaults (Enter keeps a value, also an absent one) and shows the changes
+  before saving. `--raw` opens the block in `$VISUAL` or `$EDITOR` (`vi` in
+  a terminal; without one, set one of them); the result must be one Host (or
+  Match) entry, and a block that names one new alias renames the host.
+  Aliases the edit takes out lose their links. An alias named only together
+  with others (`Host a b`) needs `--raw` or the editor.
 * **Removing:** `host rm ALIAS` removes the host's own Host blocks and its
   links, after asking (or with `--yes`). A key that no other host uses stays
   in the vault, unless you pass `--delete-unused-key`; a terminal asks
-  (`Keep it in the vault` or `Delete it too`).
+  (`Keep it in the vault` or `Delete it too`), unless you passed `--yes`.
 * **Links stay valid:** `host link` (and `--for`, `--key`) only links to
   aliases named on a Host line (exit code 5 otherwise). Renaming a host moves
-  its links, removing it drops them, and `host import --replace` drops links
-  to aliases the new configuration lacks. Links an older vault left dangling
-  still show; `host unlink` removes them.
+  its links, removing it (also with `host edit --raw` or `host import
+  --replace`) drops them. Links an older vault left dangling still show;
+  `host unlink` removes them.
 * **Importing:** `host import [FILE]` (default `~/.ssh/config`) merges: each
   entry is new, changed or the same as the vault's entry with the same Host
   patterns (or Match condition). A changed entry replaces the vault's (that
-  needs `--yes` without a terminal); a new Host entry goes where `host add`
-  puts one; a new wildcard or Match entry goes at the end. When nothing
-  differs, the vault is not rewritten. In a terminal, or with `--with-keys`,
-  each Ed25519 or RSA key that an IdentityFile line of a Host entry names
-  becomes a vault key named after its file (or is matched to the vault key
-  it already is), linked to that entry's aliases, and its IdentityFile line
-  goes; wildcard entries keep theirs. A passphrase-protected key file asks
-  for its passphrase in a terminal and is skipped otherwise; files kw cannot
-  store are listed and keep their lines. Importing `~/.ssh/config` then
-  offers (`--remove-imported`) to take the imported entries out of it: a
-  copy goes to `~/.ssh/config.before-keyward` (or `.2`, `.3`, …), comments
-  that describe a remaining entry stay, and keyward's Include becomes the
-  first line. Those hosts are then defined only while the agent is
-  unlocked. Last, it offers (`--delete-key-files`, default no) to delete the
-  imported private key files in `~/.ssh`, with matching `.pub` files, that
-  no IdentityFile line left in `~/.ssh/config` or the vault names.
+  needs `--yes` without a terminal). A changed preamble adds the option
+  lines the vault's lacks, after the vault's own (a warning names an option
+  the vault already sets: OpenSSH uses its first value). New entries keep
+  the order of the file and their place next to the entries around them
+  there: after the vault's own hosts in that place and before its wildcard
+  and Match entries; the comment lines just above a new entry go with it. A
+  warning names an entry the vault has in another order. When nothing
+  differs, the vault is not rewritten. Include lines of the preamble stay in
+  `~/.ssh/config` and out of the vault (they name files on this machine),
+  and keyward's own Include is never imported. In a terminal, or with
+  `--with-keys`, each Ed25519 or RSA key that an IdentityFile line of a Host
+  entry names becomes a vault key named after its file (or is matched to the
+  vault key it already is), linked to that entry's aliases, and its
+  IdentityFile line goes; wildcard entries keep theirs. A passphrase-protected
+  key file asks for its passphrase in a terminal and is skipped otherwise;
+  files kw cannot store are listed and keep their lines. Importing
+  `~/.ssh/config` then offers (`--remove-imported`) to take the imported
+  entries out of it, once kw checked it may rewrite it (a regular file and
+  directory, yours, not writable by others): a copy goes to
+  `~/.ssh/config.before-keyward` (or `.2`, `.3`, …), comments that describe
+  a remaining entry stay, and keyward's Include becomes the first line.
+  Those hosts are then defined only while the agent is unlocked. Last, it
+  offers (`--delete-key-files`, default no) to delete the imported private
+  key files in `~/.ssh`, with matching `.pub` files, that nothing names any
+  more: no IdentityFile line in `~/.ssh/config` as it now is, in the files it
+  includes or in the vault (a line with tokens such as `%r` names every file
+  it could). A file ssh uses by default (`id_ed25519`, `id_rsa`, …) always
+  stays, and so does one that changed since. kw cannot know about other
+  programs that use a key file (such as Git signing): answer no if one does.
 * **New keys:** `key new NAME [--type ed25519|rsa] [--bits N] [--for HOST…]
   [--comment TEXT]` generates the key pair in memory and seals it straight
-  into the vault; the private key is never written to disk. The comment
-  (default: the label) ends the line `key pub` prints and names the key in
-  `ssh-add -l`. In a terminal, `key new` and `key show` offer to copy the
-  public key or add it to GitHub with `gh`.
+  into the vault; the private key is never written to disk. A comment ends
+  the line `key pub` prints and names the key in `ssh-add -l`; keys have
+  none unless you give one. In a terminal, `key new` and `key show` offer to
+  copy the public key or add it to GitHub with `gh`.
 * **Rotating:** `key rotate KEY` creates `KEY.new` (the old key's type
   unless `--type`; RSA at least 3072 bits) for the same hosts. Both keys are
   offered while you install the new public key, which kw prints with the
   hosts to install it on. In a terminal, kw then offers a test login to the
-  first host with only the new key (a private, temporary ssh-agent holds
-  it; passwords are off) and to retire the old key; after a failed test the
-  default is to keep it. `key rotate KEY --finish` retires the old key: it
-  is removed and the new key takes its label. To cancel, remove the new key
-  (`kw key rm KEY.new --unlink`).
+  first host with only the new key: a private, temporary ssh-agent holds it
+  (5 minutes at most), passwords are off, and the login counts only if the
+  server accepted the new key (another key your configuration names may log
+  in too). Then it offers to retire the old key, by default only after a
+  successful test. `key rotate KEY --finish` retires the old key: it is
+  removed, the new key takes its label and links the old key gained
+  meanwhile. It refuses when another key took the old label. To cancel,
+  remove the new key (`kw key rm KEY.new --unlink`).
 * **Removing keys:** `key rm KEY` of a key linked to hosts needs `--unlink`
   (a terminal asks, naming the hosts); the links go with it.
 * **The agent follows:** after any of these commands, an unlocked agent has
   the change at once, with no new unlock: kw hands it the vault it has just
   decrypted and saved, so no passphrase is asked again, over the agent's
-  same-user control socket. The agent adds keys it does not hold yet, drops
-  keys the vault no longer has and republishes `managed.conf`. Keys kept in
-  fnox are not resolved again; the agent keeps the ones it holds. The idle
-  timer and machine-lock state carry over (a change never extends an
-  unlock), and a locked or stopped agent stays so. An agent older than this
-  kw cannot take a change: restart it.
+  same-user control socket, before it releases the vault (two commands at
+  once reach the agent in the order they saved). The agent adds keys it does
+  not hold yet, drops keys the vault no longer has and republishes
+  `managed.conf`. Keys kept in fnox are not resolved again; the agent keeps
+  the ones it holds (`key import --fnox-secret` hands over the key it just
+  resolved). The idle timer and machine-lock state carry over (a change
+  never extends an unlock), and a locked or stopped agent stays so. An
+  agent older than this kw cannot take a change: restart it.
 
-A key with a comment (from `key new`) or a rotation in progress makes the
-vault schema v4, which older keyward versions refuse to open: upgrade every
-machine that shares the vault first.
+A key with a comment (`key new --comment`) or a rotation in progress makes
+the vault schema v4, which older keyward versions refuse to open: upgrade
+every machine that shares the vault first. Finishing the rotation (without
+comments) brings the vault back to the previous schema.
 
 ## Key storage and providers
 

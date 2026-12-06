@@ -1611,9 +1611,17 @@ fn remove_identity(stream: &mut UnixStream, blob: &[u8]) -> Result<()> {
 /// Writes the public key files of the linked keys and managed.conf, which
 /// is replaced in one rename. Each generation uses new public key paths, so
 /// a concurrent ssh invocation that read the old config cannot pick up a
-/// different key; the files of older generations go afterwards.
+/// different key. The previous generation's files stay (for an ssh that
+/// read the previous managed.conf a moment ago); older ones go.
 fn publish(p: &Paths, config: &str, keys: &[Loaded<'_>]) -> Result<()> {
     let dir = p.runtime.join(IDENTITY_DIR);
+    let previous = fs::read_dir(&dir).ok().and_then(|entries| {
+        entries
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .max()
+            .map(|(_, path)| path)
+    });
     let public_files = if keys.iter().any(|key| !key.hosts.is_empty()) {
         match fs::create_dir(&dir) {
             Ok(()) => fs::set_permissions(&dir, Permissions::from_mode(0o700))?,
@@ -1674,13 +1682,11 @@ fn publish(p: &Paths, config: &str, keys: &[Loaded<'_>]) -> Result<()> {
     let current = public_files.map(|files| files.keep());
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
-            if Some(entry.path()) != current {
+            let path = Some(entry.path());
+            if path != current && path != previous {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
-    }
-    if current.is_none() {
-        let _ = fs::remove_dir(&dir);
     }
     Ok(())
 }
@@ -1907,7 +1913,8 @@ mod tests {
         );
         let config = fs::read_to_string(paths.managed_config())?;
         assert!(!config.contains("Host a.invalid") && config.contains("Host b.invalid"));
-        assert_eq!(fs::read_dir(paths.runtime.join(IDENTITY_DIR))?.count(), 1);
+        // This generation's public key files, and the previous one's.
+        assert_eq!(fs::read_dir(paths.runtime.join(IDENTITY_DIR))?.count(), 2);
 
         // A key the agent does not hold needs its private half: refused,
         // and the current generation stays as it was.

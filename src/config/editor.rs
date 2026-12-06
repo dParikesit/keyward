@@ -123,12 +123,9 @@ impl App {
 
     fn save(&mut self, p: &Paths) -> Result<()> {
         if self.dirty() {
-            let ((), snapshot) = vault::change(p, |vault| {
+            let ((), refreshed) = vault::change(p, |vault| {
                 replace_if_current(&mut vault.config, &self.original, &self.draft)
             })?;
-            // An unlocked agent follows at once (see agent::refresh).
-            let refreshed = crate::agent::refresh(p, &snapshot);
-            drop(snapshot);
             self.original.clone_from(&self.draft);
             self.notice = match refreshed {
                 crate::agent::Refreshed::Updated(_) => {

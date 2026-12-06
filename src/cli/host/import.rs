@@ -2,7 +2,8 @@
 //! keys its IdentityFile lines name into vault keys linked to their hosts,
 //! and can take the imported entries out of ~/.ssh/config.
 use crate::{
-    Paths, agent,
+    Paths,
+    agent::Refreshed,
     cli::{Yes, pubkey},
     config::{
         self,
@@ -28,9 +29,12 @@ use zeroize::Zeroizing;
 
 pub(super) const ABOUT: &str = "\
 Merge the entries of an OpenSSH config file (default ~/.ssh/config) into the vault. Each \
-entry is new, changed (it then replaces the vault's entry with the same Host patterns) or \
-the same as in the vault. New hosts go above Match and wildcard entries, like `host add` \
-puts them. keyward's own Include lines are left out.
+entry is new, changed (it then replaces the vault's entry with the same Host patterns or \
+Match condition) or the same as in the vault. A changed preamble adds its missing option \
+lines to the vault's. New entries keep their order and their place next to the entries \
+around them in the file: after the vault's own hosts there and before its wildcard and Match \
+entries; the comment lines just above a new entry go with it. Include lines of the preamble \
+stay out of the vault (they stay in ~/.ssh/config), and so does keyward's own Include.
 
 With --with-keys (a terminal asks instead), each Ed25519 or RSA key that an IdentityFile \
 line of a Host entry names becomes a vault key, named after its file, linked to that \
@@ -40,8 +44,10 @@ passphrase-protected key is asked for its passphrase in a terminal and skipped w
 --remove-imported then takes the imported entries out of ~/.ssh/config, keeping a copy as \
 ~/.ssh/config.before-keyward and putting keyward's Include at the top; everything that was \
 not imported stays. --delete-key-files then deletes the imported private key files (and \
-their .pub files) in ~/.ssh that nothing left names. A terminal offers both. Without a \
-terminal, updating changed entries, --remove-imported and --delete-key-files need --yes.
+their .pub files) in ~/.ssh that nothing names any more: no IdentityFile line left in \
+~/.ssh/config, the files it includes or the vault; files ssh uses by default (id_ed25519, \
+id_rsa, ...) always stay. A terminal offers both. Without a terminal, updating changed \
+entries, --remove-imported and --delete-key-files need --yes.
 
 --replace replaces the whole configuration with the file instead of merging (asking \
 first, or with --yes, when that changes a non-empty configuration).";
@@ -59,12 +65,24 @@ pub struct ImportArgs {
     /// Then remove the imported entries from ~/.ssh/config (a copy is kept)
     #[arg(long)]
     remove_imported: bool,
-    /// Then delete the imported private key files in ~/.ssh
+    /// Then delete the imported private key files in ~/.ssh that nothing names any more
     #[arg(long, requires = "with_keys")]
     delete_key_files: bool,
     #[command(flatten)]
     yes: Yes,
 }
+
+/// Private key files ssh uses for any host that names none.
+const DEFAULT_KEYS: &[&str] = &[
+    "id_rsa",
+    "id_ecdsa",
+    "id_ecdsa_sk",
+    "id_ed25519",
+    "id_ed25519_sk",
+    "id_xmss",
+    "id_dsa",
+    "identity",
+];
 
 /// A key that IdentityFile lines name, and the entries it came from.
 struct KeyFile {
@@ -97,12 +115,17 @@ struct Imported {
     same: Vec<String>,
     /// Keys stored or linked.
     keys: Vec<KeyInfo>,
+    /// Key files not stored, and why.
     skipped: Vec<Skipped>,
     /// The file the imported entries were removed from, and its copy.
     removed_from: Option<PathBuf>,
     backup: Option<PathBuf>,
     /// Private and public key files deleted.
     deleted: Vec<PathBuf>,
+    /// Imported key files that stay, and why.
+    kept: Vec<Skipped>,
+    /// About the order of entries or preamble lines.
+    warnings: Vec<String>,
     agent: &'static str,
 }
 
@@ -139,6 +162,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 { one } else { many }
+}
+
 pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
     let home = crate::home()?;
     let user_config = home.join(".ssh/config");
@@ -159,15 +186,25 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
     if args.replace {
         return replace(p, ui, &file, text, args.yes.yes);
     }
+    // ~/.ssh/config must be safe to rewrite before anything is saved.
+    if args.remove_imported {
+        check_user_config(&user_config)?;
+    }
     let vault = vault::load(p)?;
-    let include = integration::include_line(&p.managed_config())?;
-    let selected = integration::include_line(&home.join(".ssh").join(config::SELECTED_FILE))?;
-    let own = [include.clone(), selected.clone()];
+    let managed = p.managed_config();
+    let selected = home.join(".ssh").join(config::SELECTED_FILE);
+    let include = integration::include_line(&managed)?;
+    let own = |line: &str| {
+        hosts::includes(line, &home, &managed) || hosts::includes(line, &home, &selected)
+    };
     // keyward's own Includes never enter the vault (managed.conf would
-    // include itself), wherever they are.
+    // include itself), and the preamble's Includes stay on this machine.
     let mut entries = hosts::incoming(&text);
     for entry in &mut entries {
-        entry.remove_lines_where(|line| own.iter().any(|o| o.trim_end() == line));
+        let global = entry.kind == "global";
+        entry.remove_lines_where(|line| {
+            own(line) || (global && config::keyword(line).eq_ignore_ascii_case("Include"))
+        });
     }
     let mut skipped = Vec::new();
     let mut keys = if args.with_keys || ui.interactive() {
@@ -260,13 +297,13 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
         .iter()
         .filter(|e| e.status != Status::Same && e.has_options())
         .count();
-    let (count, stored, merged, refreshed) = if changing == 0 && keys.is_empty() {
+    let (count, stored, merged, warnings, refreshed) = if changing == 0 && keys.is_empty() {
         // Nothing to save: the vault stays as it is, byte for byte.
         let count = config::entries(&vault.config, &[]).len();
-        (count, Vec::new(), vault.config.clone(), None)
+        (count, Vec::new(), vault.config.clone(), Vec::new(), None)
     } else {
         drop(vault);
-        let ((count, stored, merged), snapshot) = vault::change(p, |v| {
+        let ((count, stored, merged, warnings), refreshed) = vault::change(p, |v| {
             let mut check = planned.clone();
             hosts::classify(&v.config, &mut check);
             ensure!(
@@ -277,7 +314,7 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
                 "the vault changed during the import; nothing was saved; run kw host import \
                  again"
             );
-            hosts::merge(&mut v.config, &text, &planned);
+            let warnings = hosts::merge(&mut v.config, &text, &planned);
             let mut stored = Vec::new();
             for key in &keys {
                 let info = match v.key_by_fingerprint(&key.fingerprint) {
@@ -292,44 +329,45 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
                 };
                 stored.push(info);
             }
-            Ok((
-                config::entries(&v.config, &[]).len(),
-                stored,
-                v.config.clone(),
-            ))
+            let count = config::entries(&v.config, &[]).len();
+            Ok((count, stored, v.config.clone(), warnings))
         })?;
-        let refreshed = agent::refresh(p, &snapshot);
-        drop(snapshot);
-        (count, stored, merged, Some(refreshed))
+        (count, stored, merged, warnings, Some(refreshed))
     };
-    // The user's configuration without the imported entries, written or not:
-    // key files it still names stay.
-    let remaining = hosts::without_imported(&text, &hosts::incoming(&text), &own, &include);
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+    // Taking the imported entries out of ~/.ssh/config.
     let removable = planned.iter().filter(|e| e.has_options()).count();
     let remove = from_user_config
         && removable > 0
         && (args.remove_imported
             || (ui.interactive()
-                && ui.yes_no(
-                    &format!(
-                        "Remove the {removable} imported {} from ~/.ssh/config?",
-                        plural(removable, "entry", "entries")
-                    ),
-                    true,
-                )?));
+                && match check_user_config(&user_config) {
+                    Ok(()) => ui.yes_no(
+                        &format!(
+                            "Remove the {removable} imported {} from ~/.ssh/config?",
+                            plural(removable, "entry", "entries")
+                        ),
+                        true,
+                    )?,
+                    Err(e) => {
+                        eprintln!("Cannot take the entries out of ~/.ssh/config: {e:#}");
+                        false
+                    }
+                }));
     let backup = if remove {
-        Some(remove_imported(&user_config, &bytes, &remaining)?)
+        let updated = hosts::without_imported(&text, &planned, own, &include);
+        Some(
+            remove_imported(&user_config, &bytes, &updated)
+                .context("the vault has the imported entries, but ~/.ssh/config was not changed")?,
+        )
     } else {
         None
     };
-    let deletable = deletable(
-        &keys,
-        &home,
-        &remaining,
-        &merged,
-        from_user_config,
-        &user_config,
-    );
+    // Deleting the imported key files nothing names any more.
+    let mut kept = Vec::new();
+    let deletable = deletable(&keys, &home, &user_config, &merged, &mut kept);
     let delete = !deletable.is_empty()
         && (args.delete_key_files
             || (ui.interactive()
@@ -343,7 +381,18 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
                 )?));
     let mut deleted = Vec::new();
     if delete {
-        for (private, public) in &deletable {
+        for (private, public, fingerprint) in &deletable {
+            // The file must still hold the key that went into the vault.
+            let unchanged = vault::read_key_file(private)
+                .and_then(|bytes| vault::peek_key(&bytes))
+                .is_ok_and(|(now, _, _)| now == *fingerprint);
+            if !unchanged {
+                kept.push(Skipped {
+                    file: tilde(private, &home),
+                    reason: "changed since it was imported".into(),
+                });
+                continue;
+            }
             fs::remove_file(private)
                 .with_context(|| format!("could not delete {}", private.display()))?;
             deleted.push(private.clone());
@@ -352,6 +401,11 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
             {
                 deleted.push(public.clone());
             }
+        }
+    }
+    if delete || args.delete_key_files {
+        for keep in &kept {
+            eprintln!("Kept {}: {}", keep.file, keep.reason);
         }
     }
     let labels = |status: Status| -> Vec<String> {
@@ -371,9 +425,9 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
         removed_from: backup.as_ref().map(|_| user_config.clone()),
         backup,
         deleted,
-        agent: refreshed
-            .as_ref()
-            .map_or("unchanged", agent::Refreshed::name),
+        kept,
+        warnings,
+        agent: refreshed.as_ref().map_or("unchanged", Refreshed::name),
     };
     ui.emit(&report, |out| {
         let imported = report.new.len() + report.changed.len();
@@ -410,10 +464,6 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
             None => Ok(()),
         }
     })
-}
-
-fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
-    if n == 1 { one } else { many }
 }
 
 /// The keys IdentityFile lines of literal Host entries name, one per key.
@@ -581,17 +631,36 @@ fn unlock(ui: &Ui, key: &mut KeyFile, home: &Path) -> Result<()> {
     Err(last.expect("three tries"))
 }
 
-/// Takes the imported entries out of ~/.ssh/config: `updated` replaces
-/// `original` (checked unchanged, under keyward's config lock), after a copy
-/// of `original` is saved as config.before-keyward. Returns the copy's path.
-fn remove_imported(path: &Path, original: &[u8], updated: &str) -> Result<PathBuf> {
+/// Fails unless keyward may rewrite ~/.ssh/config: a regular file (not a
+/// symlink) and a directory, both owned by this user and not writable by
+/// others.
+fn check_user_config(path: &Path) -> Result<()> {
+    let euid = unsafe { libc::geteuid() };
     let dir = path.parent().context("~/.ssh/config has no directory")?;
     let meta = fs::symlink_metadata(dir).context("inspect ~/.ssh")?;
-    let euid = unsafe { libc::geteuid() };
     ensure!(
         meta.is_dir() && meta.uid() == euid && meta.mode() & 0o022 == 0,
         "unsafe ~/.ssh ownership or permissions; remove the entries yourself"
     );
+    let meta = fs::symlink_metadata(path).context("inspect ~/.ssh/config")?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "~/.ssh/config is a symlink; remove the entries yourself"
+    );
+    ensure!(
+        meta.is_file() && meta.uid() == euid && meta.mode() & 0o022 == 0,
+        "unsafe ~/.ssh/config; remove the entries yourself"
+    );
+    Ok(())
+}
+
+/// Takes the imported entries out of ~/.ssh/config: `updated` replaces
+/// `original` (checked unchanged, under keyward's config lock), after a copy
+/// of `original` is saved as config.before-keyward. Returns the copy's path.
+fn remove_imported(path: &Path, original: &[u8], updated: &str) -> Result<PathBuf> {
+    check_user_config(path)?;
+    let dir = path.parent().context("~/.ssh/config has no directory")?;
+    let euid = unsafe { libc::geteuid() };
     let _lock = crate::lock_file(&dir.join(".keyward-config.lock"))?;
     let mut file = OpenOptions::new()
         .read(true)
@@ -635,45 +704,85 @@ fn remove_imported(path: &Path, original: &[u8], updated: &str) -> Result<PathBu
     Ok(backup)
 }
 
-/// The imported key files that may go: in ~/.ssh, and named by no
-/// IdentityFile line left in the user's configuration (or the file without
-/// the imported entries) or in the vault's. With the matching .pub file.
+/// The imported key files that may go, with their matching .pub file and
+/// fingerprint: in ~/.ssh (resolved), not a file ssh uses by default, and
+/// named by no IdentityFile line of ~/.ssh/config as it is now, the files it
+/// includes, or the vault's configuration (and what that includes). The
+/// others go to `kept`, with the reason.
 fn deletable(
     keys: &[KeyFile],
     home: &Path,
-    remaining: &str,
-    vault_config: &str,
-    from_user_config: bool,
     user_config: &Path,
-) -> Vec<(PathBuf, Option<PathBuf>)> {
-    let mut named: Vec<String> = hosts::identity_files(remaining);
-    named.extend(hosts::identity_files(vault_config));
-    if !from_user_config && let Ok(bytes) = fs::read(user_config) {
-        named.extend(hosts::identity_files(&crate::source::from_bytes(&bytes)));
-    }
-    let named: Vec<PathBuf> = named
-        .iter()
-        .filter_map(|value| hosts::identity_path(value, home))
-        .collect();
-    let ssh = home.join(".ssh");
+    vault_config: &str,
+    kept: &mut Vec<Skipped>,
+) -> Vec<(PathBuf, Option<PathBuf>, String)> {
+    let keep = |kept: &mut Vec<Skipped>, path: &Path, reason: &str| {
+        kept.push(Skipped {
+            file: tilde(path, home),
+            reason: reason.into(),
+        })
+    };
+    let user_text = match fs::read(user_config) {
+        Ok(bytes) => Some(crate::source::from_bytes(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    };
+    let named = user_text.and_then(|user| {
+        let mut named = hosts::named_identity_files(&user, home)?;
+        named.extend(hosts::named_identity_files(vault_config, home)?);
+        Some(named)
+    });
+    let Some(named) = named else {
+        for path in keys.iter().flat_map(|k| &k.paths) {
+            keep(
+                kept,
+                path,
+                "an Include kw cannot follow (or read) may name it",
+            );
+        }
+        return Vec::new();
+    };
+    // Inside ~/.ssh for real: resolved, so ~/.ssh/../x or a symlinked
+    // directory does not count. A symlink itself is never deleted.
+    let Ok(ssh) = fs::canonicalize(home.join(".ssh")) else {
+        return Vec::new();
+    };
+    let inside = |path: &Path| {
+        path.parent()
+            .and_then(|dir| fs::canonicalize(dir).ok())
+            .is_some_and(|dir| dir.starts_with(&ssh))
+            && path.file_name().is_some_and(|n| n != ".." && n != ".")
+    };
     let mut out = Vec::new();
     for key in keys {
         for path in &key.paths {
-            if !path.starts_with(&ssh) || named.iter().any(|n| same_file(n, path)) {
-                continue;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !inside(path) {
+                keep(kept, path, "not in ~/.ssh");
+            } else if DEFAULT_KEYS.contains(&name.as_str()) {
+                keep(kept, path, "ssh uses it by default for other hosts");
+            } else if named.iter().any(|pattern| hosts::names(pattern, path)) {
+                keep(kept, path, "an IdentityFile line still names it");
+            } else if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                keep(kept, path, "not a regular file");
+            } else {
+                let mut public = path.clone().into_os_string();
+                public.push(".pub");
+                let public = PathBuf::from(public);
+                let matches = fs::read_to_string(&public).ok().is_some_and(|text| {
+                    ssh_key::PublicKey::from_openssh(text.trim()).is_ok_and(|k| {
+                        k.fingerprint(ssh_key::HashAlg::Sha256).to_string() == key.fingerprint
+                    })
+                });
+                out.push((
+                    path.clone(),
+                    matches.then_some(public),
+                    key.fingerprint.clone(),
+                ));
             }
-            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let mut public = path.clone().into_os_string();
-            public.push(".pub");
-            let public = PathBuf::from(public);
-            let matches = fs::read_to_string(&public).ok().is_some_and(|text| {
-                ssh_key::PublicKey::from_openssh(text.trim()).is_ok_and(|k| {
-                    k.fingerprint(ssh_key::HashAlg::Sha256).to_string() == key.fingerprint
-                })
-            });
-            out.push((path.clone(), matches.then_some(public)));
         }
     }
     out
@@ -682,7 +791,7 @@ fn deletable(
 /// `host import --replace`: the whole configuration becomes the file.
 fn replace(p: &Paths, ui: &Ui, file: &Path, text: String, yes: bool) -> Result<()> {
     let count = config::entries(&text, &[]).len();
-    let (unlinked, snapshot) = vault::change(p, |v| {
+    let (unlinked, refreshed) = vault::change(p, |v| {
         if !v.config.is_empty() && v.config != text {
             ui.confirm(
                 yes,
@@ -693,11 +802,9 @@ fn replace(p: &Paths, ui: &Ui, file: &Path, text: String, yes: bool) -> Result<(
                 ),
             )?;
         }
-        v.config = text;
-        Ok(v.drop_undefined_links())
+        let before = std::mem::replace(&mut v.config, text);
+        Ok(v.drop_removed_links(&before))
     })?;
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
     #[derive(Serialize)]
     struct Replaced {
         entries: usize,

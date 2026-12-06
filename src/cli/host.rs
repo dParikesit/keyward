@@ -3,7 +3,7 @@ mod import;
 
 use super::{Yes, pubkey, visible};
 use crate::{
-    Paths, agent,
+    Paths,
     config::{
         self,
         hosts::{self, Host, Op},
@@ -361,9 +361,7 @@ pub fn run(p: &Paths, ui: &Ui, command: HostCommand) -> Result<()> {
             let key = ui.select(key, "--key <KEY>", "Key to offer", false, || {
                 Ok(key_choices(&vault::keys(p)?))
             })?;
-            let (info, snapshot) = vault::link_hosts(p, &key, &names, true)?;
-            let refreshed = agent::refresh(p, &snapshot);
-            drop(snapshot);
+            let (info, refreshed) = vault::link_hosts(p, &key, &names, true)?;
             ui.emit(&info, |out| {
                 writeln!(out, "Linked {} to {}", info.label, names.join(", "))?;
                 pubkey::report_agent(ui, out, &refreshed, None)
@@ -394,9 +392,7 @@ pub fn run(p: &Paths, ui: &Ui, command: HostCommand) -> Result<()> {
                 }
                 Ok(key_choices(&linked))
             })?;
-            let (info, snapshot) = vault::link_hosts(p, &key, &names, false)?;
-            let refreshed = agent::refresh(p, &snapshot);
-            drop(snapshot);
+            let (info, refreshed) = vault::link_hosts(p, &key, &names, false)?;
             ui.emit(&info, |out| {
                 writeln!(out, "Unlinked {} from {}", info.label, names.join(", "))?;
                 pubkey::report_agent(ui, out, &refreshed, None)
@@ -487,10 +483,20 @@ fn apply_key(
     Ok(Some((key, created)))
 }
 
+/// The label a new key for `alias` gets: the alias itself when it is a free
+/// label, else a variant of it.
+fn label_for(vault: &Vault, alias: &str) -> String {
+    let base = if vault::valid_label(alias) {
+        alias.to_owned()
+    } else {
+        vault::suggest_label(alias).unwrap_or_else(|| "key".into())
+    };
+    vault::free_label(vault, &base, &[])
+}
+
 /// A new key for `alias`, generated in memory.
 fn new_key(vault: &Vault, alias: &str, kind: KeyKind, bits: Option<usize>) -> Result<KeyPlan> {
-    let base = vault::suggest_label(alias).unwrap_or_else(|| "key".into());
-    let label = vault::free_label(vault, &base, &[]);
+    let label = label_for(vault, alias);
     if kind == KeyKind::Rsa {
         eprintln!("Generating an RSA key…");
     }
@@ -503,7 +509,7 @@ fn new_key(vault: &Vault, alias: &str, kind: KeyKind, bits: Option<usize>) -> Re
         ),
     };
     Ok(KeyPlan::New {
-        comment: Some(label.clone()),
+        comment: None,
         label,
         key: Box::new(key),
         what,
@@ -572,8 +578,7 @@ fn choose_key(ui: &Ui, vault: &Vault, alias: &str, current: Option<&[KeyInfo]>) 
         File,
         Nothing,
     }
-    let base = vault::suggest_label(alias).unwrap_or_else(|| "key".into());
-    let label = vault::free_label(vault, &base, &[]);
+    let label = label_for(vault, alias);
     let mut choices = Vec::new();
     let mut picks = Vec::new();
     if let Some(current) = current {
@@ -796,14 +801,12 @@ fn add(p: &Paths, ui: &Ui, args: AddArgs) -> Result<()> {
         }
     }
     drop(vault);
-    let ((host, key), snapshot) = vault::change(p, |v| {
+    let ((host, key), refreshed) = vault::change(p, |v| {
         hosts::add_host(&mut v.config, &alias, &ops)?;
         let key = apply_key(v, &alias, plan, false)?;
         let host = hosts::host(&v.config, &alias, &v.keys()).context("the new host")?;
         Ok((host, key))
     })?;
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
     let created = key.as_ref().is_some_and(|(_, created)| *created);
     let key = key.map(|(key, _)| key);
     let changed = Changed {
@@ -941,8 +944,13 @@ fn edit(p: &Paths, ui: &Ui, args: EditArgs) -> Result<()> {
             changes.push(("Key", now.join(", "), plan.describe()));
         }
         if changes.is_empty() {
-            println!("No changes.");
-            return Ok(());
+            let unchanged = Changed {
+                host: &current,
+                key: None,
+                key_created: false,
+                agent: "unchanged",
+            };
+            return ui.emit(&unchanged, |out| writeln!(out, "No changes."));
         }
         let mut err = std::io::stderr().lock();
         writeln!(err, "\nChanges to {alias}:")?;
@@ -990,7 +998,7 @@ fn edit(p: &Paths, ui: &Ui, args: EditArgs) -> Result<()> {
     }
     drop(vault);
     let rename = rename.filter(|new| *new != alias);
-    let (((host, key), jumps), snapshot) = vault::change(p, |v| {
+    let (((host, key), jumps), refreshed) = vault::change(p, |v| {
         hosts::edit_host(&mut v.config, &alias, &ops, rename.as_deref())?;
         let mut jumps = Vec::new();
         if let Some(new) = &rename {
@@ -1002,8 +1010,6 @@ fn edit(p: &Paths, ui: &Ui, args: EditArgs) -> Result<()> {
         let host = hosts::host(&v.config, name, &v.keys()).context("the edited host")?;
         Ok(((host, key), jumps))
     })?;
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
     let created = key.as_ref().is_some_and(|(_, created)| *created);
     let key = key.map(|(key, _)| key);
     let changed = Changed {
@@ -1062,7 +1068,7 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
         .prefix("kw-edit")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let file = dir.path().join(format!("{alias}.conf"));
+    let file = dir.path().join("host.conf");
     std::fs::write(&file, crate::source::to_bytes(&text))?;
     let editor = std::env::var("VISUAL")
         .ok()
@@ -1071,8 +1077,15 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
             std::env::var("EDITOR")
                 .ok()
                 .filter(|e| !e.trim().is_empty())
-        })
-        .unwrap_or_else(|| "vi".into());
+        });
+    let editor = match editor {
+        Some(editor) => editor,
+        // vi needs a terminal; without one, only a chosen editor can run.
+        None if ui.interactive() => "vi".into(),
+        None => bail!(Exit::input(
+            "--raw needs $VISUAL or $EDITOR without a terminal (vi needs one)"
+        )),
+    };
     let (config, renamed, edited) = loop {
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", &format!("{editor} \"$1\""), "sh"])
@@ -1082,8 +1095,16 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
         ensure!(status.success(), "the editor ({editor}) failed ({status})");
         let edited = crate::source::from_bytes(&std::fs::read(&file)?);
         if edited == text {
-            println!("No changes.");
-            return Ok(());
+            #[derive(Serialize)]
+            struct Unchanged {
+                host: Option<Host>,
+                agent: &'static str,
+            }
+            let unchanged = Unchanged {
+                host: hosts::host(&original, alias, &[]),
+                agent: "unchanged",
+            };
+            return ui.emit(&unchanged, |out| writeln!(out, "No changes."));
         }
         let checked = (|| -> Result<(String, Option<String>)> {
             let mut config = original.clone();
@@ -1133,7 +1154,7 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
         );
     }
     let name = renamed.clone().unwrap_or_else(|| alias.to_owned());
-    let ((host, jumps), snapshot) = vault::change(p, |v| {
+    let ((host, jumps), refreshed) = vault::change(p, |v| {
         ensure!(
             v.config == original,
             "the vault's configuration changed while the editor was open; nothing was saved"
@@ -1144,12 +1165,11 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
             v.rename_links(alias, new);
             jumps = hosts::rename_jumps(&mut v.config, alias, new);
         }
-        v.drop_links(alias);
+        // Aliases the edit took out (`Host a b` became `Host a`) lose their links.
+        v.drop_removed_links(&original);
         let host = hosts::host(&v.config, &name, &v.keys());
         Ok((host, jumps))
     })?;
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
     #[derive(Serialize)]
     struct Raw<'a> {
         host: Option<&'a Host>,
@@ -1226,6 +1246,7 @@ fn rm(p: &Paths, ui: &Ui, name: Option<String>, delete_unused: bool, yes: Yes) -
     for key in &unused {
         let gone = delete_unused
             || (ui.interactive()
+                && !yes.yes
                 && ui.menu(
                     &format!("Key {} is now unused", key.label),
                     &[
@@ -1238,7 +1259,7 @@ fn rm(p: &Paths, ui: &Ui, name: Option<String>, delete_unused: bool, yes: Yes) -
             delete.push(key.label.clone());
         }
     }
-    let ((removed, deleted), snapshot) = vault::change(p, |v| {
+    let ((removed, deleted), refreshed) = vault::change(p, |v| {
         let removed = existing(v, &alias)?;
         hosts::remove_host(&mut v.config, &alias)?;
         v.drop_links(&alias);
@@ -1253,8 +1274,6 @@ fn rm(p: &Paths, ui: &Ui, name: Option<String>, delete_unused: bool, yes: Yes) -
         }
         Ok((removed, deleted))
     })?;
-    let refreshed = agent::refresh(p, &snapshot);
-    drop(snapshot);
     #[derive(Serialize)]
     struct Removed<'a> {
         removed: &'a Host,
