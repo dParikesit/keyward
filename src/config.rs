@@ -528,8 +528,9 @@ fn apply_form(block: &str, values: [&str; FIELDS.len()], fallback_eol: &str) -> 
     Ok(updated)
 }
 
-const MANAGED_HEADER: &str = "# sshp-managed selected SSH config; replace through sshp.\n";
-const SELECTED_FILE: &str = "sshp-selected.conf";
+pub(crate) const MANAGED_HEADER: &str =
+    "# keyward-managed selected SSH config; replace through kw.\n";
+pub(crate) const SELECTED_FILE: &str = "keyward-selected.conf";
 const PRECEDENCE_WARNING: &str = "OpenSSH uses the first value for most options; some options accumulate. Review Include order if the runtime config is also included.";
 const AGENT_WARNING: &str = "This export does not contain vaulted keys or runtime key associations; it stays on disk when the agent locks.";
 const INCLUDE_WARNING: &str =
@@ -594,7 +595,7 @@ fn selected_text(config: &str, entries: &BTreeSet<usize>) -> Result<(String, Vec
     for &n in entries {
         ensure!(
             n >= 1 && n <= blocks.len(),
-            Exit::not_found(format!("entry {n} not found; see `sshp host list`"))
+            Exit::not_found(format!("entry {n} not found; see `kw host list`"))
         );
     }
 
@@ -716,7 +717,7 @@ fn selected_metadata(path: &Path) -> Result<Option<Metadata>> {
     let mut header = [0; MANAGED_HEADER.len()];
     ensure!(
         current.read_exact(&mut header).is_ok() && header == MANAGED_HEADER.as_bytes(),
-        "refusing to replace {}; it is not an sshp-managed selected export",
+        "refusing to replace {}; it is not a keyward-managed selected export",
         path.display()
     );
     Ok(Some(meta))
@@ -731,7 +732,7 @@ fn write_selected(path: &Path, text: &str) -> Result<()> {
         .parent()
         .context("selected export has no parent directory")?;
     ssh_dir(dir)?;
-    let _lock = crate::lock_file(&dir.join(".sshp-selected.lock"))?;
+    let _lock = crate::lock_file(&dir.join(".keyward-selected.lock"))?;
     let old = selected_metadata(path)?;
     let mut next = tempfile::NamedTempFile::new_in(dir)?;
     next.as_file()

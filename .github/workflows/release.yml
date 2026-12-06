@@ -88,10 +88,16 @@ jobs:
           while read -r sha; do
             git checkout --quiet --detach "$sha"
             cargo +stable build --locked --release --bins --target "$TARGET"
+            # Name the archive and its contents after this revision's package
+            # and binaries (keyward: kw and kw-agent). A push can also carry
+            # revisions from before the rename, which keep their own names.
+            meta=$(cargo +stable metadata --locked --no-deps --format-version 1)
+            name=$(jq -r '.packages[0].name' <<< "$meta")
+            read -r -a bins < <(jq -r '[.packages[0].targets[] | select(.kind == ["bin"]) | .name] | join(" ")' <<< "$meta")
             out="$RUNNER_TEMP/packages/$sha"
             mkdir -p "$out"
             tar -C "$CARGO_TARGET_DIR/$TARGET/release" \
-              -czf "$out/sshp-$TARGET.tar.gz" sshp sshp-agent
+              -czf "$out/$name-$TARGET.tar.gz" "${bins[@]}"
           done < <(jq -r '.[].sha' <<< "$BUILDS")
       - uses: actions/upload-artifact@v4
         with:
@@ -123,7 +129,11 @@ jobs:
           while read -r sha tag; do
             (
               cd "packages/$sha"
-              files=(sshp-{aarch64,x86_64}-apple-darwin.tar.gz sshp-{aarch64,x86_64}-unknown-linux-gnu.tar.gz)
+              # One archive per target, named after the revision's package:
+              # keyward-<target>.tar.gz. A missing one fails sha256sum.
+              files=(*-aarch64-apple-darwin.tar.gz *-x86_64-apple-darwin.tar.gz
+                *-aarch64-unknown-linux-gnu.tar.gz *-x86_64-unknown-linux-gnu.tar.gz)
+              name=${files[0]%-aarch64-apple-darwin.tar.gz}
               sha256sum "${files[@]}" > SHA256SUMS
               flags=(--latest=false)
               if [[ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
@@ -143,7 +153,7 @@ jobs:
                 fi
               else
                 gh release create "$tag" "${files[@]}" SHA256SUMS --target "$sha" \
-                  --title "sshp ${tag#v}" --notes "Built from $sha." "${flags[@]}"
+                  --title "$name ${tag#v}" --notes "Built from $sha." "${flags[@]}"
               fi
             )
           done < <(jq -r '.[] | [.sha,.tag] | @tsv' <<< "$BUILDS")

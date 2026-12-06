@@ -44,7 +44,7 @@ pub struct Settings {
     pub agent_lock: AgentLock,
 }
 
-fn config_home() -> Result<PathBuf> {
+pub(crate) fn config_home() -> Result<PathBuf> {
     let dir = env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -54,7 +54,7 @@ fn config_home() -> Result<PathBuf> {
 }
 
 fn file() -> Result<PathBuf> {
-    Ok(config_home()?.join("sshp/settings.toml"))
+    Ok(config_home()?.join("keyward/settings.toml"))
 }
 
 pub fn load() -> Result<Settings> {
@@ -89,7 +89,7 @@ pub fn identity_or_default(settings: &Settings) -> Result<PathBuf> {
     }
 }
 
-/// Where sshp looks for the age identity when no path is saved.
+/// Where keyward looks for the age identity when no path is saved.
 pub fn default_identity() -> Result<PathBuf> {
     Ok(config_home()?.join("fnox/age.txt"))
 }
@@ -146,7 +146,7 @@ fn update(p: &crate::Paths, change: impl FnOnce(&mut Settings)) -> Result<()> {
     let dir = path.parent().unwrap();
     ensure!(
         !path.starts_with(&p.repo) && !path.starts_with(&p.runtime),
-        "store sshp settings outside the vault and runtime directories"
+        "store keyward settings outside the vault and runtime directories"
     );
     fs::DirBuilder::new()
         .recursive(true)

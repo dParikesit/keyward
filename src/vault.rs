@@ -59,11 +59,37 @@ struct AgeProvider {
     recipients: [String; 1],
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct AgeSecrets {
-    #[serde(rename = "SSHP_VAULT")]
+    #[serde(rename = "KEYWARD_VAULT")]
     record: AgeSecret,
+}
+
+impl<'de> Deserialize<'de> for AgeSecrets {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        // Vaults saved by sshp, keyward's former name, hold the same record
+        // as SSHP_VAULT. The ciphertext does not depend on the name, so they
+        // open as they are; every save writes KEYWARD_VAULT.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Named {
+            #[serde(rename = "KEYWARD_VAULT")]
+            current: Option<AgeSecret>,
+            #[serde(rename = "SSHP_VAULT")]
+            former: Option<AgeSecret>,
+        }
+        match Named::deserialize(deserializer)? {
+            Named {
+                current: Some(record),
+                former: None,
+            }
+            | Named {
+                current: None,
+                former: Some(record),
+            } => Ok(Self { record }),
+            _ => Err(de::Error::custom("expected exactly one vault record")),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -310,7 +336,7 @@ fn open_snapshot_with_identity(
     let identity = identity_path()?;
     let meta = fs::metadata(&identity).map_err(|_| {
         Exit::input(format!(
-            "no age identity at {}; select yours with `sshp settings set age-key-file PATH`",
+            "no age identity at {}; select yours with `kw settings set age-key-file PATH`",
             identity.display()
         ))
     })?;
@@ -357,7 +383,7 @@ fn seal(snapshot: &Snapshot) -> Result<String> {
     let output = Fnox::run(
         isolated
             .command(&config, None)
-            .args(["set", "SSHP_VAULT", "--provider", "age"]),
+            .args(["set", "KEYWARD_VAULT", "--provider", "age"]),
         Some(&record),
         4096,
     );
@@ -390,7 +416,7 @@ impl Fnox {
 
     fn command(&self, config: &Path, identity: Option<&Path>) -> Command {
         let mut command =
-            Command::new(env::var_os("SSHP_FNOX_BIN").unwrap_or_else(|| "fnox".into()));
+            Command::new(env::var_os("KEYWARD_FNOX_BIN").unwrap_or_else(|| "fnox".into()));
         command
             .env_clear()
             .current_dir(self.directory.path())
@@ -415,7 +441,7 @@ impl Fnox {
             command.env("FNOX_AGE_KEY_FILE", identity);
         }
         // fnox may ask for a protected identity's passphrase on the terminal,
-        // unless the user ruled prompts out (--no-input, SSHP_NO_INPUT, CI).
+        // unless the user ruled prompts out (--no-input, KEYWARD_NO_INPUT, CI).
         if identity.is_some()
             && !crate::ui::no_input()
             && io::stdin().is_terminal()
@@ -441,11 +467,12 @@ impl Fnox {
         // both the manifest and its payload. Before trusting that recipient for
         // future writes, prove fnox can decrypt a fresh message addressed to it.
         // Resolve both records together so fnox unlocks the identity only once.
-        const CHECK: &str = "sshp recipient check";
+        const CHECK: &str = "keyward recipient check";
         let probe = age::encrypt(recipient, CHECK.as_bytes())?;
+        // Always names the record KEYWARD_VAULT, also for a vault read as SSHP_VAULT.
         let mut config = toml::to_string(envelope)?;
         config.push_str(&format!(
-            "\n[secrets.SSHP_RECIPIENT_CHECK]\nprovider = \"age\"\nenv = false\nvalue = \"{}\"\n",
+            "\n[secrets.KEYWARD_RECIPIENT_CHECK]\nprovider = \"age\"\nenv = false\nvalue = \"{}\"\n",
             STANDARD.encode(probe)
         ));
         // This private file contains ciphertext only. Leave stdin available to
@@ -459,8 +486,8 @@ impl Fnox {
                 "json",
                 "--if-missing",
                 "error",
-                "SSHP_VAULT",
-                "SSHP_RECIPIENT_CHECK",
+                "KEYWARD_VAULT",
+                "KEYWARD_RECIPIENT_CHECK",
             ]),
             None,
             2 * MAX_RECORD + 4096, // JSON escaping of the serialized record
@@ -472,16 +499,16 @@ impl Fnox {
         #[derive(Deserialize)]
         #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
         struct Records {
-            sshp_vault: Secret,
-            sshp_recipient_check: String,
+            keyward_vault: Secret,
+            keyward_recipient_check: String,
         }
         let Export { secrets } = serde_json::from_slice(&output)
             .map_err(|_| anyhow!("fnox did not return both requested vault records"))?;
         ensure!(
-            secrets.sshp_recipient_check == CHECK,
+            secrets.keyward_recipient_check == CHECK,
             "age identity does not match the vault recipient"
         );
-        let record = secrets.sshp_vault.as_str();
+        let record = secrets.keyward_vault.as_str();
         ensure!(record.len() <= MAX_RECORD, "vault record is too large");
         serde_json::from_str(record).map_err(|_| anyhow!("invalid encrypted vault schema"))
     }
@@ -493,7 +520,7 @@ impl Fnox {
         let mut child = command
             .stdout(Stdio::piped())
             .spawn()
-            .context("could not start fnox (check PATH or SSHP_FNOX_BIN)")?;
+            .context("could not start fnox (check PATH or KEYWARD_FNOX_BIN)")?;
         let pipe = child.stdin.take().zip(input);
         let stdout = child.stdout.take().context("missing fnox stdout")?;
         std::thread::scope(|scope| {
@@ -566,7 +593,7 @@ fn ensure_repo_directory(p: &Paths, create: bool) -> Result<()> {
 
 fn no_vault(p: &Paths) -> Exit {
     Exit::not_found(format!(
-        "no vault at {}; run `sshp vault init` or `sshp vault clone`",
+        "no vault at {}; run `kw vault init` or `kw vault clone`",
         p.repo.display()
     ))
 }
@@ -848,19 +875,19 @@ pub(crate) fn resolve_fnox_secret(secret: &str, max: usize) -> Result<Zeroizing<
     validate_secret_name(secret)?;
     // Only the name travels in the vault. Config (including imports/plugins),
     // profile selection and provider credentials are local to this client.
-    let config = match env::var_os("SSHP_FNOX_CONFIG") {
+    let config = match env::var_os("KEYWARD_FNOX_CONFIG") {
         Some(path) => PathBuf::from(path),
         None => env::var_os("XDG_CONFIG_HOME")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .unwrap_or(crate::home()?.join(".config"))
-            .join("sshp/fnox.toml"),
+            .join("keyward/fnox.toml"),
     };
     ensure!(
         config.is_absolute() && config.is_file(),
-        "external keys need a local fnox config: set SSHP_FNOX_CONFIG to an absolute file or create ~/.config/sshp/fnox.toml"
+        "external keys need a local fnox config: set KEYWARD_FNOX_CONFIG to an absolute file or create ~/.config/keyward/fnox.toml"
     );
-    let mut cmd = Command::new(env::var_os("SSHP_FNOX_BIN").unwrap_or_else(|| "fnox".into()));
+    let mut cmd = Command::new(env::var_os("KEYWARD_FNOX_BIN").unwrap_or_else(|| "fnox".into()));
     if let Some(identity) = crate::settings::load()?.age_key_file {
         cmd.env("FNOX_AGE_KEY_FILE", identity);
     }
@@ -976,7 +1003,7 @@ impl Key {
             Source::Provider { .. } => {
                 bail!(
                     "legacy provider key; move it with \
-                     `sshp key import LABEL --fnox-secret NAME --replace`"
+                     `kw key import LABEL --fnox-secret NAME --replace`"
                 )
             }
         };
@@ -1388,6 +1415,36 @@ mod tests {
     }
 
     #[test]
+    fn reads_exactly_one_record_under_the_current_or_former_name() {
+        let recipient = x25519::Identity::generate().to_public();
+        let current = toml::to_string(&fake_envelope(b"test", &[recipient])).unwrap();
+        let header = "[secrets.KEYWARD_VAULT]";
+        assert_eq!(current.matches(header).count(), 1, "{current}");
+        // sshp, keyward's former name, saved the same record as SSHP_VAULT.
+        let former = current.replace(header, "[secrets.SSHP_VAULT]");
+        let (envelope, _) = parse_envelope(former.as_bytes(), false).unwrap();
+        let resealed = toml::to_string(&envelope).unwrap();
+        assert!(resealed.contains(header) && !resealed.contains("SSHP_VAULT"));
+        // Both names, another name, or none: not a vault.
+        let section = &current[current.find(header).unwrap()..];
+        let both = format!(
+            "{current}\n{}",
+            section.replace("KEYWARD_VAULT", "SSHP_VAULT")
+        );
+        for invalid in [
+            both,
+            current.replace("KEYWARD_VAULT", "OTHER_VAULT"),
+            current.replace("KEYWARD_VAULT", "keyward_vault"),
+            current[..current.find(header).unwrap()].to_owned(),
+        ] {
+            assert!(
+                parse_envelope(invalid.as_bytes(), false).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn strict_encrypted_schema_and_literal_host_associations() {
         let snap = example(x25519::Identity::generate().to_public());
         let text = serde_json::to_string(&snap.vault).unwrap();
@@ -1418,7 +1475,7 @@ mod tests {
 
     #[test]
     fn fnox_roundtrip_and_recipient_binding() {
-        if !Command::new(env::var_os("SSHP_FNOX_BIN").unwrap_or_else(|| "fnox".into()))
+        if !Command::new(env::var_os("KEYWARD_FNOX_BIN").unwrap_or_else(|| "fnox".into()))
             .arg("--version")
             .output()
             .is_ok_and(|output| output.status.success())
@@ -1434,6 +1491,12 @@ mod tests {
         assert!(!text.contains(&snapshot.vault.config));
         let restored =
             open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into())).unwrap();
+        assert_eq!(restored.vault.config, snapshot.vault.config);
+        // A vault sealed by sshp opens as it is, without re-encryption.
+        assert!(text.contains("[secrets.KEYWARD_VAULT]") && !text.contains("SSHP_VAULT"));
+        let former = text.replace("[secrets.KEYWARD_VAULT]", "[secrets.SSHP_VAULT]");
+        let restored =
+            open_snapshot_with_identity(former.as_bytes(), || Ok(path.path().into())).unwrap();
         assert_eq!(restored.vault.config, snapshot.vault.config);
 
         let false_claim = example(x25519::Identity::generate().to_public());

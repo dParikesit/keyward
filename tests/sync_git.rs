@@ -84,20 +84,20 @@ impl Fixture {
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.home.join("gitconfig"))
-            .env("GIT_AUTHOR_NAME", "sshp test")
-            .env("GIT_AUTHOR_EMAIL", "sshp@example.invalid")
-            .env("GIT_COMMITTER_NAME", "sshp test")
-            .env("GIT_COMMITTER_EMAIL", "sshp@example.invalid")
+            .env("GIT_AUTHOR_NAME", "keyward test")
+            .env("GIT_AUTHOR_EMAIL", "keyward@example.invalid")
+            .env("GIT_COMMITTER_NAME", "keyward test")
+            .env("GIT_COMMITTER_EMAIL", "keyward@example.invalid")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
         // Tool shims may need HOME to find the installed fnox executable.
-        for key in ["HOME", "USER", "SSHP_FNOX_BIN"] {
+        for key in ["HOME", "USER", "KEYWARD_FNOX_BIN"] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
         }
-        if let Some(value) = std::env::var_os("SSHP_TEST_FNOX") {
-            cmd.env("SSHP_FNOX_BIN", value);
+        if let Some(value) = std::env::var_os("KEYWARD_TEST_FNOX") {
+            cmd.env("KEYWARD_FNOX_BIN", value);
         }
         cmd
     }
@@ -113,9 +113,9 @@ impl Fixture {
     }
 
     fn cli(&self, repo: &Path, args: &[&str]) -> Output {
-        self.command(env!("CARGO_BIN_EXE_sshp"))
-            .env("SSHP_REPO", repo)
-            .env("SSHP_RUNTIME_DIR", self._dir.path().join("runtime"))
+        self.command(env!("CARGO_BIN_EXE_kw"))
+            .env("KEYWARD_REPO", repo)
+            .env("KEYWARD_RUNTIME_DIR", self._dir.path().join("runtime"))
             .env("XDG_CONFIG_HOME", self.home.join("config"))
             .args(args)
             .output()
@@ -181,6 +181,65 @@ fn vault_with_plaintext_comment_is_rejected_on_import_and_push() {
     );
     assert_eq!(f.git(&f.origin, &["rev-parse", "main"]), head);
     assert_eq!(f.snapshot(&f.a), (head, index, commented));
+}
+
+/// Rewrites a working vault as sshp, keyward's former name, saved it.
+fn as_saved_by_sshp(repo: &Path) {
+    let file = repo.join("vault.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let header = "[secrets.KEYWARD_VAULT]";
+    assert_eq!(text.matches(header).count(), 1, "{text}");
+    fs::write(&file, text.replace(header, "[secrets.SSHP_VAULT]")).unwrap();
+}
+
+fn record_name(text: &str) -> &'static str {
+    match (text.contains("KEYWARD_VAULT"), text.contains("SSHP_VAULT")) {
+        (true, false) => "KEYWARD_VAULT",
+        (false, true) => "SSHP_VAULT",
+        _ => panic!("not one vault record: {text}"),
+    }
+}
+
+#[test]
+fn history_validation_accepts_commits_saved_before_the_rename() {
+    let f = Fixture::new();
+    f.init();
+    f.edit(&f.a, "Host before\n    HostName before.example\n");
+    as_saved_by_sshp(&f.a);
+    success(f.cli(&f.a, &["vault", "push"]));
+    let first = f.git(&f.origin, &["rev-parse", "main"]);
+    // A clone validates history sealed under the former name.
+    success(f.cli(&f.b, &["vault", "clone", text(&f.origin)]));
+    assert_eq!(f.snapshot(&f.a), f.snapshot(&f.b));
+    assert!(success(f.cli(&f.b, &["host", "export"])).contains("Host before"));
+
+    // The next save, and the history from then on, use the new name.
+    f.edit(&f.a, "Host after\n    HostName after.example\n");
+    success(f.cli(&f.a, &["vault", "push"]));
+    let show = |rev: &str| f.git(&f.origin, &["show", &format!("{rev}:vault.toml")]);
+    assert_eq!(record_name(&show(first.trim())), "SSHP_VAULT");
+    assert_eq!(record_name(&show("main")), "KEYWARD_VAULT");
+    // A pull validates the new commit over a working vault in the old name.
+    success(f.cli(&f.b, &["vault", "pull"]));
+    assert_eq!(f.snapshot(&f.a), f.snapshot(&f.b));
+    assert!(success(f.cli(&f.b, &["host", "export"])).contains("Host after"));
+    // A fresh clone validates both commits.
+    let c = f._dir.path().join("third");
+    success(f.cli(&c, &["vault", "clone", text(&f.origin)]));
+    assert_eq!(f.snapshot(&c), f.snapshot(&f.a));
+
+    // A commit with both names is still refused.
+    let file = f.a.join("vault.toml");
+    let saved = fs::read_to_string(&file).unwrap();
+    let record = &saved[saved.find("[secrets.KEYWARD_VAULT]").unwrap()..];
+    let both = format!("{saved}\n{}", record.replace("KEYWARD_VAULT", "SSHP_VAULT"));
+    fs::write(&file, &both).unwrap();
+    f.git(&f.a, &["add", "--", "vault.toml"]);
+    f.git(&f.a, &["commit", "-m", "Two records"]);
+    f.git(&f.a, &["push", "origin", "main"]);
+    let before = f.snapshot(&f.b);
+    failure(f.cli(&f.b, &["vault", "pull"]), "invalid vault snapshot");
+    assert_eq!(f.snapshot(&f.b), before);
 }
 
 #[test]
@@ -269,7 +328,7 @@ fn dirty_and_diverged_copies_are_not_overwritten() {
 fn rejects_a_foreign_staged_file_without_consuming_the_index() {
     let f = Fixture::new();
     f.ready();
-    fs::write(f.b.join("private"), "never stage this via sshp").unwrap();
+    fs::write(f.b.join("private"), "never stage this via kw").unwrap();
     f.git(&f.b, &["add", "--", "private"]);
     let before = f.snapshot(&f.b);
     failure(f.cli(&f.b, &["vault", "push"]), "staged changes");

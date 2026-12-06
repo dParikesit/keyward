@@ -348,9 +348,9 @@ impl App {
         ])
         .areas(f.area());
         let title = if self.dirty() {
-            "sshp · SSH config  [unsaved]"
+            "keyward · SSH config  [unsaved]"
         } else {
-            "sshp · SSH config"
+            "keyward · SSH config"
         };
         f.render_widget(
             Paragraph::new(title).style(Style::new().add_modifier(Modifier::BOLD)),

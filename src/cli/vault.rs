@@ -1,4 +1,4 @@
-//! `sshp vault`: create, clone, synchronize, back up and restore the vault.
+//! `kw vault`: create, clone, synchronize, back up and restore the vault.
 use super::Yes;
 use crate::{Paths, error::Exit, settings, sync, ui::Ui, vault};
 use anyhow::{Result, bail};

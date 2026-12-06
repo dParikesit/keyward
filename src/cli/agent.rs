@@ -1,4 +1,4 @@
-//! `sshp agent`: the signing agent. `sshp-agent` has the same commands with
+//! `kw agent`: the signing agent. `kw-agent` has the same commands with
 //! plain-text output (`crate::agent::standalone_cmd`).
 use crate::{
     Paths,

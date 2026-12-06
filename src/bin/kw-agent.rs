@@ -1,12 +1,16 @@
 use clap::Parser;
-use sshp::{
+use keyward::{
     Paths,
     agent::{AgentCommand, standalone_cmd},
 };
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(version, about = "Run or control the sshp OpenSSH signing agent")]
+#[command(
+    name = "kw-agent",
+    version,
+    about = "Run or control the keyward OpenSSH signing agent"
+)]
 struct Cli {
     #[command(subcommand)]
     command: AgentCommand,
@@ -14,7 +18,7 @@ struct Cli {
 
 fn main() -> ExitCode {
     let command = Cli::parse().command;
-    sshp::cli::finish(
+    keyward::cli::finish(
         Paths::discover().and_then(|p| standalone_cmd(&p, command)),
         false,
     )

@@ -123,7 +123,7 @@ impl Cached {
         ensure!(
             cert.fingerprint() == *pin,
             "offered OpenPGP key {} is not {pin}, the key the vault pinned for this label at \
-             unlock; run sshp agent unlock after changing GPG keys",
+             unlock; run kw agent unlock after changing GPG keys",
             cert.fingerprint()
         );
         ensure!(
@@ -189,7 +189,7 @@ fn request(
     key: Option<&[u8]>,
 ) -> Result<Option<UnixStream>> {
     let mut s = connect(&p.runtime.join(CONTROL_SOCKET))?.ok_or_else(|| {
-        Exit::locked("agent is not running; run `sshp agent start`, then `sshp agent unlock`")
+        Exit::locked("agent is not running; run `kw agent start`, then `kw agent unlock`")
     })?;
     deadlines(&s, CLIENT_TIMEOUT)?;
     let mut request = vec![GPG_SIGN, mode];
@@ -271,7 +271,7 @@ impl Operation<'_> {
             .unlocked
             .as_ref()
             .filter(|u| !self.server.policy.expired(u))
-            .context("agent is locked; run sshp agent unlock")
+            .context("agent is locked; run kw agent unlock")
     }
     fn key<'a>(&self, u: &'a Unlocked) -> Option<&'a Cached> {
         u.gpg
@@ -352,7 +352,7 @@ pub(super) fn serve_sign(socket: &mut UnixStream, server: &Server, data: &[u8]) 
             let pin = u.gpg.pins.get(label).cloned().with_context(|| {
                 format!(
                     "no OpenPGP signing key was pinned for {label} at unlock: the label is \
-                     unknown, public only, or new (then run sshp agent unlock)"
+                     unknown, public only, or new (then run kw agent unlock)"
                 )
             })?;
             (pin, op.key(u).is_some())

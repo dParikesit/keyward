@@ -1,4 +1,4 @@
-//! `sshp host`: the SSH configuration and the keys linked to each host.
+//! `kw host`: the SSH configuration and the keys linked to each host.
 use super::{Yes, visible};
 use crate::{
     Paths, config,
@@ -56,7 +56,7 @@ pub enum HostCommand {
         /// Entry numbers from `host list`, comma-separated or repeated
         #[arg(long, value_name = "N", value_delimiter = ',')]
         entry: Vec<usize>,
-        /// Write the selected entries to ~/.ssh/sshp-selected.conf (plaintext)
+        /// Write the selected entries to ~/.ssh/keyward-selected.conf (plaintext)
         #[arg(long, requires = "entry")]
         install: bool,
         /// Also add an Include for that file to ~/.ssh/config
@@ -159,7 +159,7 @@ pub fn run(p: &Paths, ui: &Ui, command: HostCommand) -> Result<()> {
             ensure!(
                 !entries.is_empty() || !keys.is_empty(),
                 Exit::not_found(format!(
-                    "no Host line names {name:?} and no key is linked to it; see `sshp host list`"
+                    "no Host line names {name:?} and no key is linked to it; see `kw host list`"
                 ))
             );
             let shown = Shown {

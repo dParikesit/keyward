@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Detached-signature interoperability, with throwaway GnuPG homes and an isolated sshp agent."""
+"""Detached-signature interoperability, with throwaway GnuPG homes and an isolated keyward agent."""
 import contextlib
 import hashlib
 import os
@@ -74,12 +74,12 @@ def mode(path):
 
 def main():
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix="sshp-pgp-", dir="/tmp") as tmp, contextlib.ExitStack() as cleanup:
+    with tempfile.TemporaryDirectory(prefix="keyward-pgp-", dir="/tmp") as tmp, contextlib.ExitStack() as cleanup:
         d = Path(tmp)
         tools = d / "tools"
         tools.mkdir()
-        (tools / "fnox").symlink_to(os.environ.get("SSHP_TEST_FNOX") or shutil.which("fnox"))
-        age = os.environ.get("SSHP_TEST_AGE_KEYGEN", "age-keygen")
+        (tools / "fnox").symlink_to(os.environ.get("KEYWARD_TEST_FNOX") or shutil.which("fnox"))
+        age = os.environ.get("KEYWARD_TEST_AGE_KEYGEN", "age-keygen")
         identity = d / "age"
         run(age, "-o", identity)
         recipient = run(age, "-y", identity).stdout.decode().strip()
@@ -166,7 +166,7 @@ def main():
         gpg("--local-user", release, "--output", native, "--detach-sign", payload, pw=password)
         assert release.encode() in run(CLI, "gpg", "verify", "--cert", pubfile, native, payload,
                                        env={"PATH": "/usr/bin:/bin"}).stdout
-        # GnuPG can verify the math on an old signature; sshp additionally
+        # GnuPG can verify the math on an old signature; keyward additionally
         # requires the pinned certificate and signer to be valid today.
         old = int(time.time()) - 7 * 86400
         expired_uid = "Retired <retired@example.invalid>"
@@ -180,7 +180,7 @@ def main():
 
         # An in-flight stream is bound to an unlock generation. A fresh unlock
         # must not authorize completing the previous session's signature.
-        vf = Path(env["SSHP_REPO"]) / "vault.toml"
+        vf = Path(env["KEYWARD_REPO"]) / "vault.toml"
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(3)
             s.connect(str(d / "run/control.sock"))
@@ -242,7 +242,7 @@ def main():
 
         # And the CLI checks each signature against the vault's pinned record
         # before writing anything, whatever the agent returns.
-        fake = {**env, "SSHP_RUNTIME_DIR": str(d / "fake")}
+        fake = {**env, "KEYWARD_RUNTIME_DIR": str(d / "fake")}
         (d / "fake").mkdir(mode=0o700)
         genuine = gpg("--local-user", release, "--detach-sign", "-o", "-", payload, pw=password).stdout
         foreign = gpg("--local-user", other, "--detach-sign", "-o", "-", payload).stdout
@@ -258,7 +258,7 @@ def main():
         cli("gpg", "rm", "vendor", "--yes")
         cfg = d / "fnox.toml"
         cfg.write_text(f'[providers.store]\ntype="age"\nrecipients=["{recipient}"]\n')
-        env["SSHP_FNOX_CONFIG"] = str(cfg)
+        env["KEYWARD_FNOX_CONFIG"] = str(cfg)
         ext = d / "ext.asc"
         ext.write_bytes(gpg("--armor", "--export-secret-subkeys", other).stdout)
         def store():
@@ -269,7 +269,7 @@ def main():
         cli("gpg", "import", "external", "--fnox-secret", "SIGNER")
         def sign_external(**kwargs):
             return cli("gpg", "sign", "--key", "external", "-", data=b"fixture", **kwargs)
-        assert b"run sshp agent unlock" in sign_external(code=None).stderr
+        assert b"run kw agent unlock" in sign_external(code=None).stderr
         cli("agent", "unlock")
         external_sig = sign_external().stdout
         assert cli("gpg", "verify", "--signer", "external", "-", bad, data=external_sig, code=None).returncode

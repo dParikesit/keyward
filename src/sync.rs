@@ -136,7 +136,7 @@ impl Repo {
             fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
                 && fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_dir()),
             Exit::not_found(format!(
-                "{} is not an sshp Git checkout; run `sshp vault init` or `sshp vault clone` first",
+                "{} is not a keyward Git checkout; run `kw vault init` or `kw vault clone` first",
                 dir.display()
             ))
         );
@@ -179,7 +179,7 @@ impl Repo {
     fn head(&self) -> Result<Head> {
         let branch = self
             .text(&["symbolic-ref", "--quiet", "HEAD"])
-            .context("sshp sync requires a checked-out branch (not detached HEAD)")?;
+            .context("keyward sync requires a checked-out branch (not detached HEAD)")?;
         ensure!(
             branch.starts_with("refs/heads/") && !branch.ends_with('/'),
             "HEAD does not point at a local branch"

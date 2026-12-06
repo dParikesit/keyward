@@ -1709,6 +1709,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyward"
+version = "0.2.0"
+dependencies = [
+ "age",
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "core-foundation",
+ "core-foundation-sys",
+ "crossterm",
+ "libc",
+ "openssl-sys",
+ "ratatui",
+ "rpassword",
+ "rsa",
+ "sequoia-openpgp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ssh-key",
+ "tempfile",
+ "toml 0.8.23",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
 name = "lalrpop"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2914,33 +2941,6 @@ dependencies = [
  "ssh-cipher",
  "ssh-encoding",
  "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "sshp"
-version = "0.1.0"
-dependencies = [
- "age",
- "anyhow",
- "base64 0.22.1",
- "clap",
- "core-foundation",
- "core-foundation-sys",
- "crossterm",
- "libc",
- "openssl-sys",
- "ratatui",
- "rpassword",
- "rsa",
- "sequoia-openpgp",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "ssh-key",
- "tempfile",
- "toml 0.8.23",
- "zbus",
  "zeroize",
 ]
 

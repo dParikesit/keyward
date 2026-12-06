@@ -275,7 +275,7 @@ pub(crate) fn signer(
         .max_by_key(|k| (!k.primary(), k.key().creation_time()))
         .context(
             "no current software signing secret key in the vault's certificate \
-             (sshp gpg import LABEL FILE --refresh adds new subkeys)",
+             (kw gpg import LABEL FILE --refresh adds new subkeys)",
         )?;
     let mut key = ka.key().clone();
     if key.secret().is_encrypted() {

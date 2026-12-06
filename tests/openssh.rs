@@ -11,10 +11,10 @@ fn native_include_preserves_user_bytes_and_openssh_precedence() {
     let original = b"# existing comments\r\nHost fixture\n  Port 44\n  IdentityFile /user.pub\nHost *\n ServerAliveInterval 9\n";
     fs::write(&user, original).unwrap();
     for _ in 0..2 {
-        let r = Command::new(env!("CARGO_BIN_EXE_sshp"))
+        let r = Command::new(env!("CARGO_BIN_EXE_kw"))
             .env("HOME", home.path())
-            .env("SSHP_RUNTIME_DIR", &runtime)
-            .env("SSHP_REPO", home.path().join("vault"))
+            .env("KEYWARD_RUNTIME_DIR", &runtime)
+            .env("KEYWARD_REPO", home.path().join("vault"))
             .args(["settings", "include", "--apply"])
             .output()
             .unwrap();

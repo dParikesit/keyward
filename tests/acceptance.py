@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loopback interoperability suite. Requires cargo build, fnox, age and OpenSSH.
 
-Run with a real fnox binary on PATH (or set SSHP_TEST_FNOX if using a shim).
+Run with a real fnox binary on PATH (or set KEYWARD_TEST_FNOX if using a shim).
 Does not write to your home, use your keys, or contact a hosted Git service.
 """
 import argparse
@@ -27,8 +27,8 @@ import time
 
 P = pathlib.Path
 ROOT = P(__file__).resolve().parents[1]
-BIN = P(os.environ.get("SSHP_TEST_BIN", ROOT / "target/debug")).resolve()
-CLI = BIN / "sshp"
+BIN = P(os.environ.get("KEYWARD_TEST_BIN", ROOT / "target/debug")).resolve()
+CLI = BIN / "kw"
 USER = pwd.getpwuid(os.getuid()).pw_name
 
 
@@ -68,7 +68,7 @@ UsePAM no
 StrictModes no
 Subsystem sftp internal-sftp
 """)
-    binary = os.environ.get("SSHP_TEST_SSHD", "/usr/sbin/sshd")
+    binary = os.environ.get("KEYWARD_TEST_SSHD", "/usr/sbin/sshd")
     with (directory / "sshd.log").open("wb") as log, subprocess.Popen(
             [binary, "-D", "-e", "-f", conf], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=log) as proc:
@@ -92,7 +92,7 @@ def client_env(directory, tools, runtime):
     directory.mkdir()
     return {
         "HOME": str(directory), "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-        "SSHP_RUNTIME_DIR": str(runtime), "SSHP_REPO": str(directory / "vault"),
+        "KEYWARD_RUNTIME_DIR": str(runtime), "KEYWARD_REPO": str(directory / "vault"),
         "SSH_ASKPASS_REQUIRE": "never",
         "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
@@ -161,11 +161,11 @@ def protected_unlock(env, d, identity, age_keygen):
                           [b"enter passphrase", b"confirm passphrase"], phrase) == 0
     run(CLI, "settings", "set", "age-key-file", wrapped, env=env)
     protected = env
-    sock = P(env["SSHP_RUNTIME_DIR"]) / "agent.sock"
+    sock = P(env["KEYWARD_RUNTIME_DIR"]) / "agent.sock"
     config = sock.with_name("managed.conf")
     client = {**protected, "SSH_AUTH_SOCK": str(sock)}
     cli = [CLI, "agent", "unlock"]
-    vault_file = P(env["SSHP_REPO"]) / "vault.toml"
+    vault_file = P(env["KEYWARD_REPO"]) / "vault.toml"
     before = vault_file.read_bytes()
     run(CLI, "agent", "lock", env=env)
     assert run(*cli, env=protected, code=None).returncode, "headless unlock must fail"
@@ -297,20 +297,20 @@ def main():
     parser.add_argument("--agent-only", action="store_true", help="omit live sshd and transfer checks")
     parser.add_argument("--native-login", action="store_true",
                         help="also test bare ssh ALIAS and default Git transport; requires a disposable login "
-                             "with Include /ABSOLUTE/HOME/.sshp-e2e/sshp-*/first/.ssh/config")
+                             "with Include /ABSOLUTE/HOME/.keyward-e2e/keyward-*/first/.ssh/config")
     args = parser.parse_args()
     os.umask(0o077)
     # Short paths for sockaddr_un on macOS; all material inside mkdtemp(0700).
-    base = P(pwd.getpwuid(os.getuid()).pw_dir) / ".sshp-e2e" if args.native_login else P("/tmp")
+    base = P(pwd.getpwuid(os.getuid()).pw_dir) / ".keyward-e2e" if args.native_login else P("/tmp")
     if args.native_login and (base.is_symlink() or not base.is_dir() or base.stat().st_mode & 0o077):
-        raise SystemExit("--native-login requires a pre-created private ~/.sshp-e2e (mode 0700)")
-    with tempfile.TemporaryDirectory(prefix="sshp-e2e-", dir=base) as tmp:
+        raise SystemExit("--native-login requires a pre-created private ~/.keyward-e2e (mode 0700)")
+    with tempfile.TemporaryDirectory(prefix="keyward-e2e-", dir=base) as tmp:
         d = P(tmp)
         tools = d / "tools"
         tools.mkdir()
-        (tools / "fnox").symlink_to(os.environ.get("SSHP_TEST_FNOX") or shutil.which("fnox"))
+        (tools / "fnox").symlink_to(os.environ.get("KEYWARD_TEST_FNOX") or shutil.which("fnox"))
         identity = d / "age-id"
-        age = os.environ.get("SSHP_TEST_AGE_KEYGEN", "age-keygen")
+        age = os.environ.get("KEYWARD_TEST_AGE_KEYGEN", "age-keygen")
         run(age, "-o", identity)
         recipient = run(age, "-y", identity).stdout.decode().strip()
         keys(d)
@@ -318,7 +318,7 @@ def main():
             port = 22 if args.agent_only else cleanup.enter_context(sshd(d))
             env = client_env(d / "first", tools, d / "r1")
             run(CLI, "settings", "set", "age-key-file", identity, env=env)
-            alias = "sshp-example-hidden"
+            alias = "keyward-example-hidden"
             remote = d / "sync.git"
             run("git", "init", "--bare", "-q", remote, env=env)
             run(CLI, "vault", "init", "--recipient", recipient, "--remote", remote, env=env)
@@ -336,7 +336,7 @@ Host {alias}
 Host *.example.invalid !excluded.example.invalid
     IdentityFile "first path"
     IdentityFile second
-    Include no-such-sshp-fixture
+    Include no-such-keyward-fixture
 Match originalhost another.invalid
     ConnectTimeout 2""".replace("\n", "\r\n").encode())
             fixture.write_bytes(fixture.read_bytes().replace(b"round trip", b"round trip \xff"))
@@ -344,13 +344,13 @@ Match originalhost another.invalid
             assert run(CLI, "host", "export", env=env).stdout == fixture.read_bytes()
             edit_alias(env)
             alias += "-edited"
-            expected = fixture.read_bytes().replace(b"Host sshp-example-hidden\r\n",
+            expected = fixture.read_bytes().replace(b"Host keyward-example-hidden\r\n",
                                                     b"Host " + alias.encode() + b"\r\n", 1)
             assert run(CLI, "host", "export", env=env).stdout == expected
             selected = run(CLI, "host", "export", "--entry", "2", env=env)
             assert b"warning:" in selected.stderr and b"Include " in selected.stderr
             run(CLI, "host", "export", "--entry", "2", "--install", env=env)
-            assert (d / "first/.ssh/sshp-selected.conf").read_bytes() == selected.stdout
+            assert (d / "first/.ssh/keyward-selected.conf").read_bytes() == selected.stdout
             original = (d / "assigned").read_bytes()
             run(CLI, "key", "import", "work", d / "assigned", "--passphrase-stdin",
                 env=env, data=b"fixture passphrase\n")
@@ -363,11 +363,11 @@ Match originalhost another.invalid
             run(CLI, "settings", "set", "age-key-file", identity, env=restored)
             run(CLI, "vault", "import", backup, env=restored)
             assert run(CLI, "host", "export", env=restored).stdout == expected
-            assert not (P(restored["SSHP_REPO"]) / ".git").exists()
+            assert not (P(restored["KEYWARD_REPO"]) / ".git").exists()
             corrupt = d / "broken-backup"
             corrupt.write_bytes(backup.read_bytes() + b"\n# accidental plaintext\n")
             assert run(CLI, "vault", "import", corrupt, env=restored, code=None).returncode
-            assert (P(restored["SSHP_REPO"]) / "vault.toml").read_bytes() == backup.read_bytes()
+            assert (P(restored["KEYWARD_REPO"]) / "vault.toml").read_bytes() == backup.read_bytes()
             run(CLI, "settings", "include", "--apply", env=env)
             run(CLI, "agent", "start", env=env)
             cleanup.callback(run, CLI, "agent", "stop", env=env, code=None)
@@ -405,8 +405,8 @@ Match originalhost another.invalid
             shutil.copyfile(identity, second_key)
             run(CLI, "vault", "clone", remote, "--age-key-file", second_key, env=env2)
             run(CLI, "settings", "include", "--apply", env=env2)
-            run(BIN / "sshp-agent", "start", "--idle-timeout", "2", env=env2)
-            cleanup.callback(run, BIN / "sshp-agent", "stop", env=env2, code=None)
+            run(BIN / "kw-agent", "start", "--idle-timeout", "2", env=env2)
+            cleanup.callback(run, BIN / "kw-agent", "stop", env=env2, code=None)
             run(CLI, "agent", "unlock", env=env2)
             ordinary = {**env2, "SSH_AUTH_SOCK": str(d/"r2/agent.sock")}
             with ThreadPoolExecutor(max_workers=6) as pool:
@@ -435,7 +435,7 @@ end }
                                        '[profiles.fixture.secrets.WORK_SSH]\nprovider = "manager"\n'
                                        'value = "fixture-item"\nenv = false\n')
             available = {**env, "FIXTURE_SESSION": "fixture-only",
-                         "FNOX_PROFILE": "fixture", "SSHP_FNOX_CONFIG": str(external_config)}
+                         "FNOX_PROFILE": "fixture", "KEYWARD_FNOX_CONFIG": str(external_config)}
             run(CLI, "key", "import", "ext", "--fnox-secret", "WORK_SSH", env=available)
             run(CLI, "host", "link", "external-host", "--key", "ext", env=available)
             sources = run(CLI, "key", "list", env=available).stdout
@@ -455,10 +455,10 @@ end }
             cleanup.callback(run, CLI, "agent", "stop", env=env3, code=None)
             # Clone/list do not require the external provider. Unlock does.
             missing = run(CLI, "agent", "unlock", env=env3, code=None)
-            assert missing.returncode and b"SSHP_FNOX_CONFIG" in missing.stderr
+            assert missing.returncode and b"KEYWARD_FNOX_CONFIG" in missing.stderr
             # The same logical secret may use a different backend on another
             # machine. Build a real encrypted fnox config, using the default path.
-            cfg = P(env3["HOME"]) / ".config/sshp/fnox.toml"
+            cfg = P(env3["HOME"]) / ".config/keyward/fnox.toml"
             cfg.parent.mkdir(parents=True, exist_ok=True)
             cfg.write_text(f'[providers.other]\ntype = "age"\nrecipients = ["{recipient}"]\n')
             store = [tools / "fnox", "--no-daemon", "--config", cfg, "set", "WORK_SSH",
@@ -481,17 +481,17 @@ end }
             # A pre-upgrade vault may have both embedded and old provider
             # records. Registration must preserve labels/hosts and require the
             # same key, without executing its old backend configuration.
-            vf = P(restored["SSHP_REPO"]) / "vault.toml"
+            vf = P(restored["KEYWARD_REPO"]) / "vault.toml"
             vault_fnox = [tools / "fnox", "--no-daemon", "--config", vf]
             direct_fnox = {**restored, "FNOX_AGE_KEY_FILE": str(identity)}
-            record = json.loads(run(*vault_fnox, "get", "SSHP_VAULT", env=direct_fnox).stdout)
+            record = json.loads(run(*vault_fnox, "get", "KEYWARD_VAULT", env=direct_fnox).stdout)
             record.update(version=1, providers={"old": {"type":"keychain","service":"fixture"}})
             record["keys"]["other"]["source"] = {"type":"provider","provider":"old","reference":"existing"}
             record["keys"]["other"]["hosts"] = ["legacy-alias"]
-            run(*vault_fnox, "set", "SSHP_VAULT", "--provider", "age", env=direct_fnox,
+            run(*vault_fnox, "set", "KEYWARD_VAULT", "--provider", "age", env=direct_fnox,
                 data=json.dumps(record).encode())
             assert b"legacy (needs key import --replace)" in run(CLI, "key", "list", env=restored).stdout
-            restore_cfg = {**restored, "SSHP_FNOX_CONFIG": str(cfg)}
+            restore_cfg = {**restored, "KEYWARD_FNOX_CONFIG": str(cfg)}
             before = vf.read_bytes()
             relink = [CLI, "key", "import", "other", "--fnox-secret", "WORK_SSH", "--replace", "--yes"]
             wrong = run(*relink, env=restore_cfg, code=None)
@@ -500,7 +500,7 @@ end }
             run(*relink, env=restore_cfg)
             migrated = run(CLI, "key", "list", env=restore_cfg).stdout
             assert b"external (fnox)\tlegacy-alias" in migrated and b"encrypted in Git (age)" in migrated
-            updated = json.loads(run(*vault_fnox, "get", "SSHP_VAULT", env=direct_fnox).stdout)
+            updated = json.loads(run(*vault_fnox, "get", "KEYWARD_VAULT", env=direct_fnox).stdout)
             assert updated["version"] == 2 and "providers" not in updated
             assert updated["keys"]["other"]["source"] == {"type":"fnox","secret":"WORK_SSH"}
             assert run(CLI, "host", "export", env=restore_cfg).stdout == expected

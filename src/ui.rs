@@ -1,7 +1,7 @@
 //! The interaction layer shared by every command.
 //!
 //! A command is interactive only when stdin and stdout are terminals and the
-//! user did not rule prompts out (`--no-input`, `SSHP_NO_INPUT`, `CI`). Then a
+//! user did not rule prompts out (`--no-input`, `KEYWARD_NO_INPUT`, `CI`). Then a
 //! missing argument is asked for and a destructive step asks to confirm.
 //! Otherwise nothing prompts: a missing argument exits 2 naming it, and a
 //! confirmation needs `--yes`. Prompts go to stderr, so stdout stays data
@@ -27,10 +27,10 @@ fn env_flag(name: &str) -> bool {
     env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
 }
 
-/// The user ruled out prompts: `--no-input`, `SSHP_NO_INPUT=1` or `CI`.
+/// The user ruled out prompts: `--no-input`, `KEYWARD_NO_INPUT=1` or `CI`.
 /// fnox then never prompts either (e.g. for a protected age identity).
 pub fn no_input() -> bool {
-    NO_INPUT.load(Ordering::Relaxed) || env_flag("SSHP_NO_INPUT") || env_flag("CI")
+    NO_INPUT.load(Ordering::Relaxed) || env_flag("KEYWARD_NO_INPUT") || env_flag("CI")
 }
 
 /// One option of a selection prompt.
@@ -73,7 +73,7 @@ impl Ui {
     fn missing(arg: &str) -> anyhow::Error {
         Exit::input(format!(
             "missing required argument {arg} (no prompts without a terminal, or with \
-             --no-input, SSHP_NO_INPUT or CI)"
+             --no-input, KEYWARD_NO_INPUT or CI)"
         ))
         .into()
     }

@@ -31,7 +31,7 @@ pub fn install_include(file: &Path) -> Result<()> {
         m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
         "unsafe ~/.ssh ownership or permissions"
     );
-    let _lock = crate::lock_file(&dir.join(".sshp-config.lock"))?;
+    let _lock = crate::lock_file(&dir.join(".keyward-config.lock"))?;
     let path = dir.join("config");
     let mut prev = Vec::new();
     match OpenOptions::new()
@@ -52,7 +52,7 @@ pub fn install_include(file: &Path) -> Result<()> {
             return Err(e).context("read ~/.ssh/config; for a symlink, add the Include manually");
         }
     }
-    // Multiple sshp-managed includes may have been prepended over time. Do
+    // Multiple keyward-managed includes may have been prepended over time. Do
     // not introduce duplicates: IdentityFile and other directives accumulate.
     if prev
         .split_inclusive(|b| *b == b'\n')

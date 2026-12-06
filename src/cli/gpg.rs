@@ -1,4 +1,4 @@
-//! `sshp gpg`: OpenPGP keys, detached signatures and their verification.
+//! `kw gpg`: OpenPGP keys, detached signatures and their verification.
 use super::{Yes, visible};
 use crate::{
     Paths, agent,
@@ -64,7 +64,7 @@ subkeys, expiry and revocations are merged; the primary fingerprint must match."
     /// Make a detached signature with the agent
     #[command(long_about = "Make a detached signature with the agent.
 
-The agent must be unlocked; in a terminal sshp offers to start and unlock it. The first \
+The agent must be unlocked; in a terminal kw offers to start and unlock it. The first \
 signature after unlock loads the key, which asks for its passphrase if it has one (in a \
 terminal, or from --passphrase-fd). The signature is checked against the certificate the vault \
 pins for the label before it is written. An existing file is never replaced.")]

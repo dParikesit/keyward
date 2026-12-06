@@ -1,4 +1,4 @@
-//! `sshp key`: SSH keys stored in the vault or in fnox secrets.
+//! `kw key`: SSH keys stored in the vault or in fnox secrets.
 use super::{Yes, host::key_choices};
 use crate::{
     Paths,

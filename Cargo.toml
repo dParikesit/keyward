@@ -1,9 +1,18 @@
 [package]
-name = "sshp"
-version = "0.1.0"
+name = "keyward"
+version = "0.2.0"
 edition = "2024"
 description = "Encrypted OpenSSH configuration and signing agent"
-default-run = "sshp"
+repository = "https://github.com/dParikesit/keyward"
+default-run = "kw"
+
+[[bin]]
+name = "kw"
+path = "src/main.rs"
+
+[[bin]]
+name = "kw-agent"
+path = "src/bin/kw-agent.rs"
 
 [dependencies]
 age = "0.11"

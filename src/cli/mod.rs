@@ -1,4 +1,4 @@
-//! The `sshp` command line: one module per noun. All of them share the
+//! The `kw` command line: one module per noun. All of them share the
 //! interaction layer (`crate::ui`: prompts, confirmations, JSON output) and
 //! the exit codes (`crate::error`).
 mod agent;
@@ -18,17 +18,17 @@ use clap::{Args, Parser, Subcommand};
 use std::process::ExitCode;
 
 const AFTER_HELP: &str = "\
-Run sshp without a command to open the configuration editor.
+Run kw without a command to open the configuration editor.
 
 Missing arguments are asked for only when stdin and stdout are a terminal;
---no-input, SSHP_NO_INPUT=1 or CI turn prompts off.
+--no-input, KEYWARD_NO_INPUT=1 or CI turn prompts off.
 
 Exit codes: 0 ok, 1 failed, 2 missing or invalid input, 3 agent locked or
 not running, 4 sync conflict or remote newer, 5 not found.";
 
 #[derive(Parser)]
 #[command(
-    name = "sshp",
+    name = "kw",
     version,
     about = "Keep OpenSSH configuration, SSH keys and OpenPGP keys in an encrypted Git vault",
     after_help = AFTER_HELP
@@ -82,7 +82,36 @@ enum Command {
         #[command(subcommand)]
         command: Option<settings::SettingsCommand>,
     },
+    /// Move this machine's sshp setup to keyward, once (temporary command)
+    #[command(long_about = MIGRATE_ABOUT)]
+    Migrate {
+        /// Only show what would change
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+        /// Migrate without asking (without a terminal, the default is a dry run)
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
+
+const MIGRATE_ABOUT: &str = "\
+Move this machine's sshp setup to keyward, once. sshp is keyward's former name; \
+this command is temporary and goes away in a later release.
+
+It moves the vault repository (with its Git history), settings.toml and \
+fnox.toml from sshp's default locations to keyward's, changes Includes of \
+sshp's files in ~/.ssh/config to keyward's (every other byte stays), moves \
+~/.ssh/sshp-selected.conf, and removes sshp's stale lock files and agent \
+runtime directory. First it copies everything it changes into a private \
+migration-backup-<UTC time> directory beside keyward's default vault and \
+checks the copies byte for byte.
+
+It never decrypts the vault and never moves age identities: settings keep \
+their age-key-file path. It refuses while an sshp agent or command runs, and \
+never replaces an existing keyward vault, settings or fnox config. Without \
+--yes it shows the plan and asks in a terminal; otherwise it changes nothing. \
+Run it again to finish a migration that stopped; when nothing is left, it \
+does nothing.";
 
 /// Confirmation for commands that replace or delete data.
 #[derive(Args, Debug)]
@@ -92,7 +121,7 @@ pub(crate) struct Yes {
     pub yes: bool,
 }
 
-/// Runs `sshp` and returns its exit code.
+/// Runs `kw` and returns its exit code.
 pub fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -150,12 +179,12 @@ fn run(command: Option<Command>, ui: &Ui) -> Result<()> {
     let p = Paths::discover()?;
     match command {
         None => {
-            ui.no_json("sshp without a command opens the interactive editor")?;
+            ui.no_json("kw without a command opens the interactive editor")?;
             ensure!(
                 ui.interactive(),
                 Exit::input(
-                    "sshp without a command opens the configuration editor, which needs a \
-                     terminal; see `sshp --help` for commands"
+                    "kw without a command opens the configuration editor, which needs a \
+                     terminal; see `kw --help` for commands"
                 )
             );
             crate::config::tui(&p)
@@ -166,6 +195,7 @@ fn run(command: Option<Command>, ui: &Ui) -> Result<()> {
         Some(Command::Vault { command }) => vault::run(&p, ui, command),
         Some(Command::Agent { command }) => agent::run(&p, ui, command),
         Some(Command::Settings { command }) => settings::run(&p, ui, command),
+        Some(Command::Migrate { dry_run, yes }) => crate::migrate::run(&p, ui, dry_run, yes),
     }
 }
 
@@ -197,6 +227,6 @@ mod tests {
             }
         }
         Cli::command().debug_assert();
-        walk(&Cli::command(), "sshp");
+        walk(&Cli::command(), "kw");
     }
 }

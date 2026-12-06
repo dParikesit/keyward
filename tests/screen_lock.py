@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run on Linux under dbus-run-session: a private desktop lock service and real sshp-agent."""
+"""Run on Linux under dbus-run-session: a private desktop lock service and real kw-agent."""
 import os
 import pathlib
 import subprocess
@@ -14,7 +14,7 @@ from gi.repository import GLib
 
 SERVICE = "org.freedesktop.ScreenSaver"
 PATH = "/org/freedesktop/ScreenSaver"
-CLI = pathlib.Path(__file__).resolve().parents[1] / "target/debug/sshp"
+CLI = pathlib.Path(__file__).resolve().parents[1] / "target/debug/kw"
 
 
 class Locker(dbus.service.Object):
@@ -36,7 +36,7 @@ class Locker(dbus.service.Object):
 
 def test(d):
     env = {**os.environ, "HOME": str(d), "XDG_CONFIG_HOME": str(d / "config"),
-           "SSHP_REPO": str(d / "vault"), "SSHP_RUNTIME_DIR": str(d / "run"),
+           "KEYWARD_REPO": str(d / "vault"), "KEYWARD_RUNTIME_DIR": str(d / "run"),
            "SSH_AUTH_SOCK": str(d / "run/agent.sock")}
 
     def run(*args, ok=True):
@@ -99,6 +99,6 @@ if __name__ == "__main__":
         if sys.argv[1:] != ["--private-bus"]:
             os.execvp("dbus-run-session", ["dbus-run-session", "--", sys.executable,
                                           __file__, "--private-bus"])
-        with tempfile.TemporaryDirectory(prefix="sshp-screen-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="keyward-screen-") as tmp:
             test(pathlib.Path(tmp))
         print("Passed: desktop lock revokes signing, unlock does not reload, monitor loss fails closed")

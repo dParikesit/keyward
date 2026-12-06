@@ -15,6 +15,7 @@ pub mod config;
 pub mod error;
 pub mod gpg;
 pub mod integration;
+mod migrate;
 pub mod settings;
 mod source;
 pub mod sync;
@@ -53,16 +54,14 @@ pub fn private_dir(dir: &Path) -> Result<()> {
 
 impl Paths {
     pub fn discover() -> Result<Self> {
-        let repo = match env::var_os("SSHP_REPO") {
+        let repo = match env::var_os("KEYWARD_REPO") {
             Some(p) => PathBuf::from(p),
-            None => env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .unwrap_or(home()?.join(".local/share"))
-                .join("sshp/vault"),
+            None => data_home()?.join("keyward/vault"),
         };
-        let runtime = env::var_os("SSHP_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or(default_runtime()?);
+        let runtime = match env::var_os("KEYWARD_RUNTIME_DIR") {
+            Some(p) => PathBuf::from(p),
+            None => default_runtime("keyward")?,
+        };
         ensure!(
             repo.is_absolute() && runtime.is_absolute(),
             "vault and runtime paths must be absolute"
@@ -123,14 +122,23 @@ impl Paths {
             .file_name()
             .context("invalid vault path")?
             .to_owned();
-        name.push(".sshp.lock");
+        name.push(".keyward.lock");
         Ok(parent.join(name))
     }
 }
 
-/// Use a per-user parent. A predictable Include beneath shared /tmp would
-/// allow another user to claim the path after a reboot, before the first unlock.
-fn default_runtime() -> Result<PathBuf> {
+/// `$XDG_DATA_HOME`, or ~/.local/share.
+pub(crate) fn data_home() -> Result<PathBuf> {
+    Ok(match env::var_os("XDG_DATA_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => home()?.join(".local/share"),
+    })
+}
+
+/// `name` in a per-user runtime parent, else ~/.`name`/run. A predictable
+/// Include beneath shared /tmp would allow another user to claim the path
+/// after a reboot, before the first unlock.
+pub(crate) fn default_runtime(name: &str) -> Result<PathBuf> {
     let mut bases = vec![env::var_os("XDG_RUNTIME_DIR")];
     if cfg!(target_os = "macos") {
         bases.push(env::var_os("TMPDIR"));
@@ -141,10 +149,10 @@ fn default_runtime() -> Result<PathBuf> {
                 m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0
             })
         {
-            return Ok(base.join("sshp"));
+            return Ok(base.join(name));
         }
     }
-    Ok(home()?.join(".sshp/run"))
+    Ok(home()?.join(format!(".{name}/run")))
 }
 
 pub(crate) fn lock_file(path: &Path) -> Result<File> {

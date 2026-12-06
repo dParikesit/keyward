@@ -1,4 +1,4 @@
-//! `sshp settings`: this machine's preferences, never synced, plus the
+//! `kw settings`: this machine's preferences, never synced, plus the
 //! one-time OpenSSH Include.
 use crate::{
     Paths, integration,

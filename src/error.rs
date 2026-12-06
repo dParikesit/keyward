@@ -96,7 +96,7 @@ mod tests {
         assert_eq!(code(&check(false).unwrap_err()), Code::Input);
         let plain: Result<()> = Err(anyhow::anyhow!("plain"));
         assert_eq!(code(&plain.context("outer").unwrap_err()), Code::Failed);
-        let io = std::fs::read("/nonexistent/sshp").context(Exit::locked("locked"));
+        let io = std::fs::read("/nonexistent/keyward").context(Exit::locked("locked"));
         assert_eq!(code(&io.unwrap_err()), Code::Locked);
     }
 }

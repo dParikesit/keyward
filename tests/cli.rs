@@ -84,7 +84,7 @@ impl Env {
     fn new() -> Self {
         // Socket paths must stay short (104 bytes on macOS).
         let dir = tempfile::Builder::new()
-            .prefix("sshp-cli")
+            .prefix("kw-cli")
             .tempdir_in("/tmp")
             .unwrap();
         fs::create_dir(dir.path().join("config")).unwrap();
@@ -99,24 +99,24 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sshp"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kw"));
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("SSHP_REPO", &self.repo)
-            .env("SSHP_RUNTIME_DIR", self.path("run"))
+            .env("KEYWARD_REPO", &self.repo)
+            .env("KEYWARD_RUNTIME_DIR", self.path("run"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("LC_ALL", "C")
             .args(args)
             .stdin(Stdio::null());
         // Tool shims (such as mise) may need HOME to find fnox.
-        for key in ["HOME", "USER", "SSHP_FNOX_BIN"] {
+        for key in ["HOME", "USER", "KEYWARD_FNOX_BIN"] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
         }
-        if let Some(value) = std::env::var_os("SSHP_TEST_FNOX") {
-            cmd.env("SSHP_FNOX_BIN", value);
+        if let Some(value) = std::env::var_os("KEYWARD_TEST_FNOX") {
+            cmd.env("KEYWARD_FNOX_BIN", value);
         }
         cmd
     }
@@ -320,7 +320,7 @@ fn missing_arguments_exit_2_and_name_the_argument_without_a_terminal() {
         assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
     }
     // The environment rules out prompts the same way, even before any vault exists.
-    for (name, value) in [("SSHP_NO_INPUT", "1"), ("CI", "true")] {
+    for (name, value) in [("KEYWARD_NO_INPUT", "1"), ("CI", "true")] {
         let out = env
             .command(&["key", "rm"])
             .env(name, value)
@@ -366,6 +366,56 @@ fn destructive_commands_need_yes_and_change_nothing_without_it() {
     let moved = env.json(&["key", "import", "work", text(&file), "--replace", "--yes"]);
     assert_eq!(moved["storage"], "age");
     assert_eq!(moved["hosts"], serde_json::json!(["work"]));
+}
+
+#[test]
+fn a_vault_saved_by_sshp_opens_as_is_and_is_saved_as_keyward_vault() {
+    let env = Env::new();
+    let (key, _) = env.vault();
+    let header = "[secrets.KEYWARD_VAULT]";
+    let sealed = String::from_utf8(env.vault_bytes()).unwrap();
+    assert_eq!(sealed.matches(header).count(), 1, "{sealed}");
+    // sshp, keyward's former name, saved the same record as SSHP_VAULT.
+    let former = sealed.replace(header, "[secrets.SSHP_VAULT]");
+    fs::write(env.repo.join("vault.toml"), &former).unwrap();
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    assert_eq!(
+        env.json(&["key", "show", "work"])["fingerprint"],
+        fingerprint.as_str()
+    );
+    assert!(
+        env.ok(&["host", "export"])
+            .contains("HostName work.example")
+    );
+    assert_eq!(env.json(&["gpg", "list"])["keys"][0]["label"], "release");
+    // Reading never re-encrypts; export and import carry the file as it is.
+    assert_eq!(env.vault_bytes(), former.as_bytes());
+    let backup = env.path("former.toml");
+    env.ok(&["vault", "export", text(&backup)]);
+    assert_eq!(fs::read(&backup).unwrap(), former.as_bytes());
+    env.ok(&["vault", "import", "--yes", text(&backup)]);
+    assert_eq!(env.vault_bytes(), former.as_bytes());
+
+    // The next save writes the record as KEYWARD_VAULT, with the same contents.
+    env.ok(&["host", "link", "work", "spare", "--key", "work"]);
+    let saved = String::from_utf8(env.vault_bytes()).unwrap();
+    assert!(
+        saved.contains(header) && !saved.contains("SSHP_VAULT"),
+        "{saved}"
+    );
+    let shown = env.json(&["key", "show", "work"]);
+    assert_eq!(shown["hosts"], serde_json::json!(["work", "spare"]));
+    assert_eq!(env.json(&["gpg", "list"])["keys"][0]["label"], "release");
+
+    // Exactly one of the two names: both, or another, is not a vault.
+    let record = &saved[saved.find(header).unwrap()..];
+    for invalid in [
+        format!("{saved}\n{}", record.replace("KEYWARD_VAULT", "SSHP_VAULT")),
+        saved.replace("KEYWARD_VAULT", "OTHER_VAULT"),
+    ] {
+        fs::write(env.repo.join("vault.toml"), &invalid).unwrap();
+        env.fails(&["key", "list"], 1, "not a supported fnox age config");
+    }
 }
 
 #[test]
@@ -563,7 +613,7 @@ fn json_output_follows_the_documented_schema() {
 fn unknown_names_exit_5() {
     let env = Env::new();
     env.fails(&["key", "list"], 5, "no vault at");
-    env.fails(&["host", "list", "--no-input"], 5, "sshp vault init");
+    env.fails(&["host", "list", "--no-input"], 5, "kw vault init");
     env.vault();
     env.fails(&["key", "show", "nope"], 5, "no SSH key");
     env.fails(&["key", "rm", "SHA256:nope", "--yes"], 5, "no SSH key");
@@ -616,7 +666,7 @@ fn signing_with_a_locked_or_stopped_agent_exits_3() {
     assert!(!env.path("artifact.sig").exists());
 }
 
-/// Runs sshp on a new pseudo-terminal, answering each prompt in `script`
+/// Runs kw on a new pseudo-terminal, answering each prompt in `script`
 /// once it appears. Returns the exit code and everything the terminal showed.
 fn terminal(env: &Env, args: &[&str], script: &[(&str, &str)]) -> (i32, String) {
     on_terminal(env, args, script, true)
