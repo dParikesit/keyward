@@ -483,15 +483,19 @@ terminal) `kw agent unlock` asks for it.
 kw gpg subkey list work            # ★ marks the subkey that signs
 kw gpg subkey new work             # a new signing subkey, now ★ (--no-use keeps ★)
 kw gpg subkey use work SUBKEY      # move ★ (fingerprint or long key ID)
-kw gpg subkey revoke work SUBKEY   # retire a subkey; its earlier signatures stay valid
+kw gpg subkey revoke work SUBKEY   # retire a subkey; git still accepts what it signed before
 kw gpg use work                    # this machine's default key, for programs that name none
 kw gpg revoke work > revoked.asc   # revoke the whole key; publish the printed certificate
 ```
 
 Subkeys can only be added or revoked for a key whose primary secret key is
-in the vault (made by `kw gpg new`, or imported in full). `gpg revoke` uses
-the stored revocation certificate (or makes one from the vault's primary
-key); it cannot be undone. The default key (`gpg use`) is kept in this
+in the vault (made by `kw gpg new`, or imported in full). `gpg subkey revoke`
+retires a subkey (a soft revocation): it stops signing, and git still
+accepts the signatures it made before. `gpg revoke` revokes the whole key
+with the stored revocation certificate (or one made from the vault's primary
+key), a hard revocation for a lost or compromised key: git then reports
+every signature of the key as made by a revoked key. It cannot be undone.
+`kw gpg verify` accepts only keys that are valid today. The default key (`gpg use`) is kept in this
 machine's `settings.toml` as `default-gpg-key`.
 
 ### Which key signs
@@ -624,7 +628,11 @@ since. Vault links stay (`kw host unlink`).
   `kw --status-fd=1 --keyid-format=long --verify SIG -` verifies with
   `GOODSIG`, `VALIDSIG` and `TRUST_ULTIMATE` (your keys) or `TRUST_FULLY`
   (public certificates in the vault), or `BADSIG`, `EXPKEYSIG`, `REVKEYSIG`,
-  `ERRSIG` and `NO_PUBKEY`. `-u`/`--local-user`, `-b`/`--detach-sign`,
+  `ERRSIG` and `NO_PUBKEY`: a key that expired since gives `EXPKEYSIG`; a
+  revoked one `REVKEYSIG`, unless it was only retired after the signature
+  was made. A public certificate you imported is trusted for the user IDs it
+  claims (`TRUST_FULLY`): import only certificates you checked, for example
+  by fingerprint. `-u`/`--local-user`, `-b`/`--detach-sign`,
   `-s`, `-a`/`--armor` and `-o` are understood; encryption and other gpg
   operations are refused (exit code 2). Verification uses the certificates
   cached at unlock, so `git log --show-signature` works while the agent is
@@ -650,7 +658,10 @@ since. Vault links stay (`kw host unlink`).
   one no longer needs), "sign" (gpg, ssh or none), "key", "fingerprint",
   "github_key", "allowed_signers", "email_matches", "uploaded" (gpg,
   ssh_signing, ssh_authentication), "test_signature" and "github_check"
-  ({"ok", "message"} or null)}`.
+  ({"ok", "skipped", "message"} or null)}`. The test signature is skipped,
+  and setup still succeeds, when the agent is locked or not running or does
+  not hold the key; a test signature that fails otherwise makes setup exit
+  with code 1 (the settings stay applied).
 
 ## Synchronization and recovery
 

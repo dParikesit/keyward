@@ -3,7 +3,8 @@
 //! (and the agent), so there is no export of them.
 use super::{
     Info, Passphrase, Record, Source, armor_signature, current_signers, decrypt, default_label,
-    edit, load::Changed, public_armor, revocation_signature, tsk_bytes, unknown, usable_secret,
+    edit, load::Changed, public_armor, record, revocation_signature, tsk_bytes, unknown,
+    usable_secret,
 };
 use crate::{
     Paths,
@@ -219,8 +220,8 @@ fn primary_signer(
         let password: Password = answer.as_str().into();
         match decrypt(&key, true, &password) {
             Ok(open) => return Ok((open.role_into_primary().into_keypair()?, Some(password))),
-            Err(e) if attempt < super::PASSPHRASE_ATTEMPTS => {
-                eprintln!("Could not unlock the OpenPGP primary key ({e:#}); try again.");
+            Err(_) if attempt < super::PASSPHRASE_ATTEMPTS => {
+                eprintln!("That passphrase did not unlock the OpenPGP primary key; try again.");
                 attempt += 1;
             }
             Err(e) => return Err(e.context("could not unlock the OpenPGP primary key")),
@@ -278,49 +279,67 @@ pub fn subkey_new(
     passphrase: Passphrase,
 ) -> Result<NewSubkey> {
     let default = default_label().as_deref() == Some(label);
-    edit(p, |gpg| {
-        let rec = gpg.get_mut(label).ok_or_else(|| unknown(label))?;
-        let tsk = rec.vault_secret(label)?;
-        let (signer, password) = primary_signer(&tsk, label, passphrase)?;
-        let policy = StandardPolicy::new();
-        let packets = KeyBuilder::new(KeyFlags::empty().set_signing())
-            .set_cipher_suite(algo.suite())
-            .set_password(password.clone())
-            .subkey(tsk.with_policy(&policy, None).map_err(|e| {
-                Exit::input(format!("OpenPGP key {label} cannot get new subkeys: {e}"))
-            })?)?
-            .set_key_validity_period(expiry.duration())?
-            .set_primary_key_signer(signer)
-            .attach()?;
-        let fingerprint = packets
+    // Ask for the passphrase without holding the vault's lock.
+    let read = record(p, label)?;
+    let tsk = read.vault_secret(label)?;
+    let (signer, password) = primary_signer(&tsk, label, passphrase)?;
+    let policy = StandardPolicy::new();
+    let packets = KeyBuilder::new(KeyFlags::empty().set_signing())
+        .set_cipher_suite(algo.suite())
+        .set_password(password.clone())
+        .subkey(tsk.with_policy(&policy, None).map_err(|e| {
+            Exit::input(format!("OpenPGP key {label} cannot get new subkeys: {e}"))
+        })?)?
+        .set_key_validity_period(expiry.duration())?
+        .set_primary_key_signer(signer)
+        .attach()?;
+    let fingerprint = packets
+        .iter()
+        .find_map(|p| match p {
+            Packet::SecretSubkey(k) => Some(k.fingerprint()),
+            _ => None,
+        })
+        .context("no new subkey")?;
+    let tsk = tsk.insert_packets(packets)?.0;
+    ensure!(
+        current_signers(&tsk)
             .iter()
-            .find_map(|p| match p {
-                Packet::SecretSubkey(k) => Some(k.fingerprint()),
-                _ => None,
-            })
-            .context("no new subkey")?;
-        let tsk = tsk.insert_packets(packets)?.0;
+            .any(|(fp, ..)| *fp == fingerprint),
+        "the new subkey cannot sign"
+    );
+    let mut updated = read.clone();
+    updated.public = public_armor(&tsk)?;
+    updated.source = vault_source(&tsk)?;
+    if !keep_star {
+        updated.star = Some(fingerprint.to_hex());
+    }
+    updated.validate()?;
+    let open = unlocked(&tsk, password.as_ref())?;
+    let info = updated.info(label, true, default)?;
+    replace(p, label, &read, updated, Some(open))?;
+    Ok(NewSubkey {
+        info,
+        fingerprint: fingerprint.to_hex(),
+    })
+}
+
+/// Puts `updated` in place of `label`'s record, if that is still `read`:
+/// prompts and confirmations ran without the vault's lock.
+fn replace(
+    p: &Paths,
+    label: &str,
+    read: &Record,
+    updated: Record,
+    unlocked: Option<Cert>,
+) -> Result<()> {
+    edit(p, |gpg| {
+        let current = gpg.get_mut(label).ok_or_else(|| unknown(label))?;
         ensure!(
-            current_signers(&tsk)
-                .iter()
-                .any(|(fp, ..)| *fp == fingerprint),
-            "the new subkey cannot sign"
+            current.same(read),
+            "OpenPGP key {label} changed meanwhile; nothing was changed, try again"
         );
-        rec.public = public_armor(&tsk)?;
-        rec.source = vault_source(&tsk)?;
-        if !keep_star {
-            rec.star = Some(fingerprint.to_hex());
-        }
-        rec.validate()?;
-        let open = unlocked(&tsk, password.as_ref())?;
-        let info = rec.info(label, true, default)?;
-        Ok((
-            NewSubkey {
-                info,
-                fingerprint: fingerprint.to_hex(),
-            },
-            vec![Changed::new(label, Some(open))],
-        ))
+        *current = updated;
+        Ok(((), vec![Changed::new(label, unlocked)]))
     })
 }
 
@@ -362,34 +381,32 @@ pub fn subkey_revoke(
     confirm: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Info> {
     let default = default_label().as_deref() == Some(label);
-    edit(p, |gpg| {
-        let rec = gpg.get_mut(label).ok_or_else(|| unknown(label))?;
-        let tsk = rec.vault_secret(label)?;
-        let fp = find_subkey(&tsk, label, subkey)?;
-        confirm(&fp.to_hex())?;
-        let (mut signer, _) = primary_signer(&tsk, label, passphrase)?;
-        let key = tsk
-            .keys()
-            .subkeys()
-            .find(|k| k.key().fingerprint() == fp)
-            .context("subkey vanished")?
-            .key()
-            .clone();
-        let revocation = SubkeyRevocationBuilder::new()
-            .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"retired by kw")?
-            .build(&mut signer, &tsk, &key, None)?;
-        let tsk = tsk.insert_packets(revocation)?.0;
-        rec.public = public_armor(&tsk)?;
-        rec.source = vault_source(&tsk)?;
-        if rec.star.as_deref() == Some(fp.to_hex().as_str()) {
-            rec.star = None;
-        }
-        rec.validate()?;
-        Ok((
-            rec.info(label, true, default)?,
-            vec![Changed::new(label, None)],
-        ))
-    })
+    let read = record(p, label)?;
+    let tsk = read.vault_secret(label)?;
+    let fp = find_subkey(&tsk, label, subkey)?;
+    confirm(&fp.to_hex())?;
+    let (mut signer, _) = primary_signer(&tsk, label, passphrase)?;
+    let key = tsk
+        .keys()
+        .subkeys()
+        .find(|k| k.key().fingerprint() == fp)
+        .context("subkey vanished")?
+        .key()
+        .clone();
+    let revocation = SubkeyRevocationBuilder::new()
+        .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"retired by kw")?
+        .build(&mut signer, &tsk, &key, None)?;
+    let tsk = tsk.insert_packets(revocation)?.0;
+    let mut updated = read.clone();
+    updated.public = public_armor(&tsk)?;
+    updated.source = vault_source(&tsk)?;
+    if updated.star.as_deref() == Some(fp.to_hex().as_str()) {
+        updated.star = None;
+    }
+    updated.validate()?;
+    let info = updated.info(label, true, default)?;
+    replace(p, label, &read, updated, None)?;
+    Ok(info)
 }
 
 /// What `kw gpg revoke` did: the key, and its updated public certificate.
@@ -408,45 +425,43 @@ pub fn revoke(
     confirm: impl FnOnce(&Info) -> Result<()>,
 ) -> Result<Revoked> {
     let default = default_label().as_deref() == Some(label);
-    edit(p, |gpg| {
-        let rec: &mut Record = gpg.get_mut(label).ok_or_else(|| unknown(label))?;
-        confirm(&rec.info(label, false, default)?)?;
-        let public = rec.public()?;
-        let revocation = match &rec.revocation {
-            Some(stored) => revocation_signature(&public, stored)?,
-            None => {
-                ensure!(
-                    matches!(rec.source, Source::Vault { .. }),
-                    Exit::input(format!(
-                        "the vault has no revocation certificate for {label} and not its \
-                         primary key: revoke it where the primary key is, then kw gpg import \
-                         {label} FILE --refresh"
-                    ))
-                );
-                let tsk = rec.vault_secret(label)?;
-                let (mut signer, _) = primary_signer(&tsk, label, passphrase)?;
-                let sig = CertRevocationBuilder::new()
-                    .set_reason_for_revocation(ReasonForRevocation::Unspecified, b"revoked by kw")?
-                    .build(&mut signer, &tsk, None)?;
-                rec.revocation = Some(armor_signature(&sig)?);
-                sig
-            }
-        };
-        let revoked = public.insert_packets(revocation.clone())?.0;
-        rec.public = public_armor(&revoked)?;
-        if matches!(rec.source, Source::Vault { .. }) {
-            let tsk = rec.vault_secret(label)?.insert_packets(revocation)?.0;
-            rec.source = vault_source(&tsk)?;
+    let read = record(p, label)?;
+    confirm(&read.info(label, false, default)?)?;
+    let public = read.public()?;
+    let mut updated = read.clone();
+    let revocation = match &read.revocation {
+        Some(stored) => revocation_signature(&public, stored)?,
+        None => {
+            ensure!(
+                matches!(read.source, Source::Vault { .. }),
+                Exit::input(format!(
+                    "the vault has no revocation certificate for {label} and not its primary \
+                     key: revoke it where the primary key is, then kw gpg import {label} FILE \
+                     --refresh"
+                ))
+            );
+            let tsk = read.vault_secret(label)?;
+            let (mut signer, _) = primary_signer(&tsk, label, passphrase)?;
+            let sig = CertRevocationBuilder::new()
+                .set_reason_for_revocation(ReasonForRevocation::Unspecified, b"revoked by kw")?
+                .build(&mut signer, &tsk, None)?;
+            updated.revocation = Some(armor_signature(&sig)?);
+            sig
         }
-        rec.validate()?;
-        Ok((
-            Revoked {
-                info: rec.info(label, true, default)?,
-                certificate: rec.public.clone(),
-            },
-            vec![Changed::new(label, None)],
-        ))
-    })
+    };
+    let revoked = public.insert_packets(revocation.clone())?.0;
+    updated.public = public_armor(&revoked)?;
+    if matches!(read.source, Source::Vault { .. }) {
+        let tsk = read.vault_secret(label)?.insert_packets(revocation)?.0;
+        updated.source = vault_source(&tsk)?;
+    }
+    updated.validate()?;
+    let result = Revoked {
+        info: updated.info(label, true, default)?,
+        certificate: updated.public.clone(),
+    };
+    replace(p, label, &read, updated, None)?;
+    Ok(result)
 }
 
 #[cfg(test)]

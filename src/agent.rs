@@ -182,6 +182,9 @@ pub fn unlock(p: &Paths) -> Result<String> {
     // Never give passphrases to the daemon. Only the decrypted snapshot
     // travels over the authenticated local socket. Provider resolution
     // can prompt indefinitely, so do not hold a connection during it.
+    // OpenPGP key changes wait until the agent has this snapshot, so the
+    // certificate cache and the agent never end up older than the vault.
+    let _order = crate::gpg::order_lock()?;
     let (config, keys, gpg, revision) = vault::unlock_material(p)?;
     let ui = crate::ui::Ui::new(false, false);
     let gpg = crate::gpg::unlock_snapshot(&gpg, revision, &ui)?;

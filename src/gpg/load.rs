@@ -116,9 +116,23 @@ pub(crate) fn unlock_snapshot(
 /// certificates of `records` and gives an unlocked agent the `changed` keys,
 /// without asking for anything. Problems are warnings: the vault changed.
 pub(crate) fn after_change(p: &Paths, records: &BTreeMap<String, Record>, changed: Vec<Changed>) {
+    let revision = match crate::vault::revision(p) {
+        Ok(revision) => revision,
+        Err(e) => {
+            eprintln!(
+                "warning: the vault changed, but could not be read again ({e:#}); run kw agent \
+                 unlock"
+            );
+            return;
+        }
+    };
+    if let Err(e) = cache::write(records, &revision) {
+        eprintln!(
+            "warning: the vault changed, but the OpenPGP certificate cache was not updated \
+             ({e:#}); run kw agent unlock"
+        );
+    }
     let result = (|| -> Result<()> {
-        let revision = crate::vault::revision(p)?;
-        cache::write(records, &revision)?;
         let mut updates = Vec::new();
         for Changed { label, unlocked } in changed {
             let Some(record) = records.get(&label).filter(|r| r.can_sign()) else {
@@ -146,8 +160,8 @@ pub(crate) fn after_change(p: &Paths, records: &BTreeMap<String, Record>, change
     })();
     if let Err(e) = result {
         eprintln!(
-            "warning: the vault changed, but the agent and the OpenPGP certificate cache \
-             were not updated ({e:#}); run kw agent unlock"
+            "warning: the vault changed, but the agent was not updated ({e:#}); run kw agent \
+             unlock"
         );
     }
 }

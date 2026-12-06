@@ -13,7 +13,7 @@ mod load;
 mod select;
 pub mod status;
 
-pub(crate) use cache::{Known, config_dir};
+pub(crate) use cache::{Known, config_dir, lock as order_lock};
 pub use keys::{
     Algo, Expiry, NewKey, NewSubkey, Revoked, generate, revoke, subkey_new, subkey_revoke,
     subkey_use, user_id,
@@ -106,7 +106,7 @@ pub fn read_small(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 
 // Armor readers may stop at the first END marker. For commands taking one
 // certificate/signature, don't silently ignore a second block or trailing text.
-fn single_block(bytes: &[u8]) -> Result<()> {
+pub(crate) fn single_block(bytes: &[u8]) -> Result<()> {
     let bytes = bytes.trim_ascii();
     if bytes.first().is_some_and(|b| b & 0x80 != 0) {
         return Ok(());
@@ -328,6 +328,21 @@ impl Record {
             .context("merge the pinned certificate")
     }
 
+    /// The same record: nothing changed it between a read and an edit.
+    fn same(&self, other: &Self) -> bool {
+        let source = match (&self.source, &other.source) {
+            (Source::Public, Source::Public) => true,
+            (Source::Vault { data: a }, Source::Vault { data: b }) => a.as_str() == b.as_str(),
+            (Source::Fnox { secret: a }, Source::Fnox { secret: b }) => a == b,
+            _ => false,
+        };
+        source
+            && self.fingerprint == other.fingerprint
+            && self.public == other.public
+            && self.star == other.star
+            && self.revocation == other.revocation
+    }
+
     fn storage(&self) -> &'static str {
         match self.source {
             Source::Public => "public",
@@ -383,6 +398,7 @@ fn edit<T>(
     p: &Paths,
     f: impl FnOnce(&mut BTreeMap<String, Record>) -> Result<(T, Vec<load::Changed>)>,
 ) -> Result<T> {
+    let _order = cache::lock()?;
     let mut done = None;
     vault::mutate(p, |v| {
         let (value, changed) = f(&mut v.gpg)?;
@@ -506,7 +522,7 @@ pub(crate) fn unlock_signers(
                 note = Some(format!("could not unlock its signing key ({e:#})"));
                 break;
             }
-            eprintln!("Could not unlock the OpenPGP signing key ({e:#}); try again.");
+            eprintln!("That passphrase did not unlock the OpenPGP signing key; try again.");
             attempt += 1;
         }
     }
@@ -823,6 +839,7 @@ pub fn agent_holds(p: &Paths, chosen: &Chosen) -> Result<Option<String>> {
 /// Loads `chosen`'s signing keys into the agent from the vault, asking
 /// `passphrase` for a protected key: for a key that was skipped at unlock.
 pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Result<()> {
+    let _order = cache::lock()?;
     let (mut vault, revision) = vault::load_revision(p)?;
     vault::forget();
     let records = vault.gpg.clone();
@@ -1140,14 +1157,18 @@ pub fn refresh(p: &Paths, label: &str, bytes: &[u8]) -> Result<Info> {
 /// history stay. This machine's default key setting is cleared with it.
 pub fn remove(p: &Paths, label: &str, confirm: impl FnOnce(&Info) -> Result<()>) -> Result<Info> {
     let default = default_label().as_deref() == Some(label);
-    let removed = edit(p, |gpg| {
-        let removed = gpg
-            .get(label)
-            .ok_or_else(|| unknown(label))?
-            .info(label, false, default)?;
-        confirm(&removed)?;
+    // Confirm without holding the vault's lock.
+    let read = record(p, label)?;
+    let removed = read.info(label, false, default)?;
+    confirm(&removed)?;
+    edit(p, |gpg| {
+        let current = gpg.get(label).ok_or_else(|| unknown(label))?;
+        ensure!(
+            current.same(&read),
+            "OpenPGP key {label} changed meanwhile; nothing was removed, try again"
+        );
         gpg.remove(label);
-        Ok((removed, vec![load::Changed::new(label, None)]))
+        Ok(((), vec![load::Changed::new(label, None)]))
     })?;
     if default {
         crate::settings::set_default_gpg_key(p, None)?;

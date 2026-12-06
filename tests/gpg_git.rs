@@ -464,7 +464,7 @@ fn gpg_new_in_a_terminal_asks_for_each_value_and_offers_the_next_steps() {
     );
     assert_eq!(status, 0, "{shown}");
     assert!(
-        shown.contains("Could not unlock the OpenPGP signing key"),
+        shown.contains("That passphrase did not unlock the OpenPGP signing key"),
         "{shown}"
     );
     let agent = env.json(&["agent", "status"]);
@@ -758,7 +758,7 @@ fn subkeys_and_revocation_in_a_terminal() {
     );
     assert_eq!(status, 0, "{shown}");
     assert!(
-        shown.contains("Subkey:") && shown.contains("★ moved"),
+        shown.contains("Subkey:") && shown.contains("★ is now"),
         "{shown}"
     );
     assert_eq!(star(&env.json(&["gpg", "show", "work"])), other);
@@ -770,7 +770,7 @@ fn subkeys_and_revocation_in_a_terminal() {
     );
     assert_eq!(status, 0, "{shown}");
     assert!(
-        shown.contains("Revoke subkey") && shown.contains("revoked"),
+        shown.contains("Revoked subkey") && shown.contains("revoked;"),
         "{shown}"
     );
     let (status, shown) = kw_in_terminal(
@@ -1370,4 +1370,353 @@ fn git_setup_status_and_reset_with_flags_only() {
         5,
         "made no settings",
     );
+}
+
+#[test]
+fn git_signs_in_a_terminal_without_asking_anything() {
+    let env = Env::new();
+    env.vault();
+    let _agent = env.start();
+    env.ok(&["agent", "unlock"]);
+    env.json(&[
+        "gpg",
+        "new",
+        "work",
+        "--name",
+        "Ada Lovelace",
+        "--email",
+        "ada@example.invalid",
+    ]);
+    env.json(&["git", "setup", "--global", "--sign", "gpg:work", "--yes"]);
+    let repo = env.repo("project");
+    let mut commit = env.git_cmd(
+        &repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-S",
+            "-m",
+            "signed from a terminal",
+        ],
+    );
+    commit.env("TERM", "dumb");
+    let (status, shown) = terminal("git-commit-gpg", commit, &[]);
+    assert_eq!(status, 0, "{shown}");
+    assert!(shown.contains("signed from a terminal"), "{shown}");
+    let mut log = env.git_cmd(&repo, &["--no-pager", "log", "--show-signature", "-1"]);
+    log.env("TERM", "dumb");
+    let (status, shown) = terminal("git-log-show-signature", log, &[]);
+    assert_eq!(status, 0, "{shown}");
+    assert!(
+        shown.contains("kw: Good signature from \"Ada Lovelace <ada@example.invalid>\""),
+        "{shown}"
+    );
+}
+
+#[test]
+fn kw_gpg_sign_in_a_terminal_asks_which_key_when_none_is_named() {
+    let env = Env::new();
+    env.vault();
+    let _agent = env.start();
+    env.ok(&["agent", "unlock"]);
+    for label in ["alpha", "beta"] {
+        env.json(&[
+            "gpg",
+            "new",
+            label,
+            "--name",
+            "Ada",
+            "--email",
+            "ada@example.invalid",
+        ]);
+    }
+    let file = env.path("artifact");
+    fs::write(&file, b"artifact").unwrap();
+    let (status, shown) = kw_in_terminal(
+        &env,
+        "gpg-sign-choose-key",
+        &["gpg", "sign", text(&file)],
+        &[("Number [1-2]: ", "2")],
+    );
+    assert_eq!(status, 0, "{shown}");
+    assert!(
+        shown.contains("Signing key:") && shown.contains("Wrote "),
+        "{shown}"
+    );
+    let beta = env.json(&["gpg", "show", "beta"]);
+    let signature = fs::read(env.path("artifact.sig")).unwrap();
+    let (code, status) = env.verified_by(&signature, b"artifact");
+    assert_eq!(code, 0, "{status}");
+    assert_eq!(validsig(&status).1, beta["fingerprint"].as_str().unwrap());
+    // A name that matches more than one key is refused, even in a terminal.
+    let (status, shown) = kw_in_terminal(
+        &env,
+        "gpg-sign-ambiguous",
+        &[
+            "gpg",
+            "sign",
+            "--key",
+            "ada@example.invalid",
+            "--armor",
+            "-o",
+            "-",
+            text(&file),
+        ],
+        &[],
+    );
+    assert_eq!(status, 2, "{shown}");
+    assert!(
+        shown.contains("matches more than one OpenPGP key")
+            && shown.contains("alpha")
+            && shown.contains("beta")
+            && !shown.contains("Number"),
+        "{shown}"
+    );
+    let (status, shown) = kw_in_terminal(
+        &env,
+        "gpg-sign-named",
+        &[
+            "gpg",
+            "sign",
+            "--key",
+            "alpha",
+            "--armor",
+            "-o",
+            "-",
+            text(&file),
+        ],
+        &[],
+    );
+    assert_eq!(status, 0, "{shown}");
+    assert!(shown.contains("BEGIN PGP SIGNATURE"), "{shown}");
+}
+
+#[test]
+fn ssh_signing_chosen_in_a_terminal() {
+    let env = Env::new();
+    env.vault();
+    let private = env.path("laptop");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f", text(&private)])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.ok(&["key", "import", "laptop", text(&private)]);
+    fs::remove_file(&private).unwrap();
+    let _agent = env.start();
+    env.ok(&["agent", "unlock"]);
+    let repo = env.repo("project");
+    let mut setup = env.command(&["git", "setup"]);
+    setup.current_dir(&repo);
+    let (status, shown) = terminal(
+        "git-setup-ssh",
+        setup,
+        &[
+            ("Number [1-2]: ", "2"),
+            ("Number [1-2]: ", "1"),
+            ("Sign tags too? [Y/n] ", "n"),
+            ("Number [1-3]: ", "3"),
+            (
+                "Add the SSH signing key laptop to GitHub with gh? [Y/n] ",
+                "n",
+            ),
+            ("Apply? [Y/n] ", "y"),
+        ],
+    );
+    assert_eq!(status, 0, "{shown}");
+    for expected in [
+        "SSH key laptop (SHA256:",
+        "gpg.format = ssh",
+        "gpg.ssh.program = ",
+        "user.signingkey = key::ssh-ed25519 ",
+        "gpg.ssh.allowedSignersFile = ",
+        "allowed signers: ada@example.invalid namespaces=\"git\" ssh-ed25519 ",
+        "Test signature: good: signed and verified for ada@example.invalid",
+    ] {
+        assert!(shown.contains(expected), "{expected:?} in {shown}");
+    }
+    assert!(!shown.contains("tag.gpgsign"), "{shown}");
+    assert!(!env.stub_log("gh.log").contains("ssh-key add"));
+    let mut commit = env.git_cmd(
+        &repo,
+        &["commit", "--allow-empty", "-m", "ssh from a terminal"],
+    );
+    commit.env("TERM", "dumb");
+    let (status, shown) = terminal("git-commit-ssh", commit, &[]);
+    assert_eq!(status, 0, "{shown}");
+    let verified = env.git_ok(&repo, &["verify-commit", "HEAD"]);
+    assert!(
+        verified.contains("Good \"git\" signature for ada@example.invalid"),
+        "{verified}"
+    );
+}
+
+#[test]
+fn git_reports_bad_unknown_revoked_and_retired_signatures() {
+    let env = Env::new();
+    env.vault();
+    let _agent = env.start();
+    env.ok(&["agent", "unlock"]);
+    let first = star(&env.json(&[
+        "gpg",
+        "new",
+        "work",
+        "--name",
+        "Ada",
+        "--email",
+        "ada@example.invalid",
+    ]));
+    env.json(&["git", "setup", "--global", "--sign", "gpg:work", "--yes"]);
+    let repo = env.repo("project");
+    let commit = |message: &str| {
+        env.git_ok(&repo, &["commit", "-q", "--allow-empty", "-m", message]);
+        env.git_ok(&repo, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let verdict = |rev: &str| {
+        env.git_ok(&repo, &["log", "-1", "--format=%G?", rev])
+            .trim()
+            .to_owned()
+    };
+    let old = commit("signed by the first subkey");
+    assert_eq!(verdict(&old), "G");
+    // A tampered commit keeps its signature but not its contents.
+    let object = env.git_ok(&repo, &["cat-file", "commit", &old]);
+    let forged = object.replace("signed by the first subkey", "forged contents");
+    let mut hash = env.git_cmd(&repo, &["hash-object", "-t", "commit", "-w", "--stdin"]);
+    let mut child = hash
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(forged.as_bytes())
+        .unwrap();
+    let forged = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(verdict(forged.trim()), "B");
+    let out = env.git(&repo, &["verify-commit", forged.trim()]);
+    assert!(
+        !out.status.success() && stderr(&out).contains("BAD signature"),
+        "{}",
+        stderr(&out)
+    );
+    // Rotating: a new ★ subkey, then the first one retired. What the first
+    // one signed before stays good; new commits use the new subkey.
+    std::thread::sleep(Duration::from_millis(1500));
+    env.json(&["gpg", "subkey", "new", "work"]);
+    env.json(&["gpg", "subkey", "revoke", "work", &first, "--yes"]);
+    assert_eq!(verdict(&old), "G", "retired after it signed");
+    let new = commit("signed by the new subkey");
+    assert_eq!(verdict(&new), "G");
+    // Revoking the whole key (its stored certificate, a hard revocation)
+    // spoils every signature.
+    env.ok(&["gpg", "revoke", "work", "--yes"]);
+    assert_eq!(verdict(&old), "R");
+    assert_eq!(verdict(&new), "R");
+    let out = env.git(&repo, &["verify-commit", &new]);
+    assert!(!out.status.success());
+    // A key that is not in the vault: no certificate to check with.
+    env.ok(&["gpg", "rm", "work", "--yes"]);
+    assert_eq!(verdict(&new), "E");
+    let log = env.git_ok(&repo, &["log", "--show-signature", "-1"]);
+    assert!(log.contains("Can't check signature"), "{log}");
+}
+
+#[test]
+fn git_setup_without_a_running_agent_skips_the_test_signature() {
+    let env = Env::new();
+    env.vault();
+    env.json(&[
+        "gpg",
+        "new",
+        "work",
+        "--name",
+        "Ada",
+        "--email",
+        "ada@example.invalid",
+    ]);
+    // Settings that already have setup's values are left to the user.
+    env.git_ok(
+        &env.home(),
+        &["config", "--global", "gpg.format", "openpgp"],
+    );
+    env.git_ok(
+        &env.home(),
+        &["config", "--global", "commit.gpgsign", "true"],
+    );
+    let setup = env.json(&["git", "setup", "--global", "--sign", "gpg:work", "--yes"]);
+    assert_eq!(setup["test_signature"]["ok"], false);
+    assert_eq!(setup["test_signature"]["skipped"], true);
+    assert!(
+        setup["test_signature"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("keyward agent is not running"),
+        "{setup}"
+    );
+    let managed = env.git_ok(
+        &env.home(),
+        &["config", "--global", "--get-all", "keyward.set"],
+    );
+    assert!(
+        !managed.contains("gpg.format") && !managed.contains("commit.gpgsign"),
+        "{managed}"
+    );
+    let reset = env.json(&["git", "reset", "--global", "--yes"]);
+    assert_eq!(
+        reset["removed"],
+        serde_json::json!(["gpg.program", "user.signingkey"])
+    );
+    let global = fs::read_to_string(env.home().join(".gitconfig")).unwrap();
+    assert!(
+        global.contains("format = openpgp") && global.contains("gpgsign = true"),
+        "{global}"
+    );
+}
+
+#[test]
+fn an_unusual_git_email_never_reaches_the_allowed_signers_file() {
+    let env = Env::new();
+    env.vault();
+    let private = env.path("laptop");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f", text(&private)])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.ok(&["key", "import", "laptop", text(&private)]);
+    let _agent = env.start();
+    env.ok(&["agent", "unlock"]);
+    let repo = env.repo("project");
+    env.git_ok(
+        &repo,
+        &["config", "--local", "user.email", "*@example.invalid"],
+    );
+    let mut setup = env.command(&[
+        "git",
+        "setup",
+        "--repo",
+        "--sign",
+        "ssh:laptop",
+        "--yes",
+        "--json",
+    ]);
+    setup.current_dir(&repo);
+    let out = setup.output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not a plain address"),
+        "{}",
+        stderr(&out)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["allowed_signers"], Value::Null);
+    assert_eq!(result["test_signature"]["ok"], true, "{result}");
+    assert!(!env.config().join("allowed_signers").exists());
 }

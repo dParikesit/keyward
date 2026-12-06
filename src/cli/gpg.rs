@@ -215,7 +215,7 @@ pub enum SubkeyCommand {
         /// The subkey: fingerprint or long key ID
         subkey: Option<String>,
     },
-    /// Revoke a subkey (retired: signatures it made earlier stay valid)
+    /// Retire a subkey: it stops signing; git still accepts what it signed before
     Revoke {
         /// Label of the key
         label: Option<String>,
@@ -767,8 +767,10 @@ fn next_steps(p: &Paths, ui: &Ui, info: &Info) -> Result<()> {
 }
 
 fn subkey(p: &Paths, ui: &Ui, command: SubkeyCommand) -> Result<()> {
-    let summary = |out: &mut dyn Write, verb: &str, key: &Info| -> std::io::Result<()> {
-        writeln!(out, "{verb} {}", key.label)?;
+    // What happened, then the key's subkeys (★ marks the one that signs).
+    let summary = |out: &mut dyn Write, what: &str, key: &Info| -> std::io::Result<()> {
+        writeln!(out, "{what}")?;
+        writeln!(out, "Subkeys of {}:", key.label)?;
         for sub in key.subkeys.iter().flatten() {
             subkey_line(out, sub)?;
         }
@@ -805,9 +807,17 @@ fn subkey(p: &Paths, ui: &Ui, command: SubkeyCommand) -> Result<()> {
             let mut ask = asker(ui, &passphrase, "OpenPGP primary key passphrase: ");
             let added = gpg::subkey_new(p, &label, algo, expire, no_use, &mut ask)?;
             ui.emit(&added.info, |out| {
+                let star = if no_use {
+                    ""
+                } else {
+                    "; it is ★ and signs now"
+                };
                 summary(
                     out,
-                    &format!("Added subkey {} to", added.fingerprint),
+                    &format!(
+                        "Added signing subkey {} to {label}{star}",
+                        added.fingerprint
+                    ),
                     &added.info,
                 )
             })
@@ -816,7 +826,10 @@ fn subkey(p: &Paths, ui: &Ui, command: SubkeyCommand) -> Result<()> {
             let label = choose(p, ui, label, "<LABEL>", "OpenPGP key", true)?;
             let subkey = pick_subkey(p, ui, &label, subkey, true)?;
             let key = gpg::subkey_use(p, &label, &subkey)?;
-            ui.emit(&key, |out| summary(out, "★ moved; subkeys of", &key))
+            ui.emit(&key, |out| {
+                let star = key.signing_key.as_deref().unwrap_or_default();
+                summary(out, &format!("★ is now {star}: it signs for {label}"), &key)
+            })
         }
         SubkeyCommand::Revoke {
             label,
@@ -830,7 +843,9 @@ fn subkey(p: &Paths, ui: &Ui, command: SubkeyCommand) -> Result<()> {
             let key = gpg::subkey_revoke(p, &label, &subkey, &mut ask, |fp| {
                 ui.confirm(yes.yes, &format!("revoke subkey {fp} of {label}"))
             })?;
-            ui.emit(&key, |out| summary(out, "Revoked a subkey of", &key))
+            ui.emit(&key, |out| {
+                summary(out, &format!("Revoked subkey {subkey} of {label}"), &key)
+            })
         }
     }
 }

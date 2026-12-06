@@ -70,6 +70,14 @@ pub(crate) fn path() -> Result<PathBuf> {
     Ok(crate::settings::config_home()?.join("keyward").join(FILE))
 }
 
+/// Serializes everything that brings the cache and the agent up to date
+/// with the vault (unlock, key changes, loading a key), from reading the
+/// vault to the agent's reply, so an older state never lands last. Taken
+/// before the vault's own lock.
+pub(crate) fn lock() -> Result<std::fs::File> {
+    crate::lock_file(&config_dir()?.join(".openpgp-certs.lock"))
+}
+
 /// Replaces the cache with the public certificates of `records`.
 pub(crate) fn write(records: &BTreeMap<String, Record>, revision: &[u8; 32]) -> Result<()> {
     let keys = records

@@ -72,6 +72,8 @@ struct Entry {
     signers: Vec<Loaded>,
     /// Why signing keys are missing, from the client.
     note: String,
+    /// The vault revision it comes from (an unlock, or a key change).
+    revision: [u8; 32],
 }
 
 struct Loaded {
@@ -82,7 +84,7 @@ struct Loaded {
 impl Entry {
     /// A certificate whose secret keys, if any, are all unlocked signing
     /// keys that can sign now.
-    fn parse(cert: &[u8], note: &str) -> Result<Self> {
+    fn parse(cert: &[u8], note: &str, revision: [u8; 32]) -> Result<Self> {
         let cert = gpg::parse(cert)?;
         let mut keys = Vec::new();
         for ka in cert.keys().secret() {
@@ -109,6 +111,7 @@ impl Entry {
             public,
             signers,
             note: crate::cli::visible(note),
+            revision,
         })
     }
 
@@ -135,8 +138,6 @@ impl Entry {
 /// The OpenPGP keys of one unlock generation.
 #[derive(Default)]
 pub(super) struct Keys {
-    /// The vault revision they come from (the unlock or the last update).
-    revision: Option<[u8; 32]>,
     entries: BTreeMap<String, Entry>,
 }
 
@@ -165,7 +166,7 @@ impl Keys {
             take_u32(data)? == SECTION as usize,
             "invalid OpenPGP section in unlock request"
         );
-        keys.revision = Some(take_revision(data)?);
+        let revision = take_revision(data)?;
         let count = take_u32(data)?;
         ensure!(
             count <= MAX_IDENTITIES,
@@ -173,7 +174,7 @@ impl Keys {
         );
         for _ in 0..count {
             let label = take_label(data)?;
-            let entry = Entry::parse(take_string(data)?, take_str(data)?)
+            let entry = Entry::parse(take_string(data)?, take_str(data)?, revision)
                 .with_context(|| format!("OpenPGP key {label}"))?;
             ensure!(
                 keys.entries.insert(label.to_owned(), entry).is_none(),
@@ -183,15 +184,16 @@ impl Keys {
         Ok(keys)
     }
 
-    /// Public description of the keys, for `agent status`.
+    /// Public description of the keys, for `agent status`. A key is marked
+    /// when the vault changed since the agent got it.
     pub(super) fn describe(&self, revision: Option<[u8; 32]>) -> String {
-        let stale = if self.revision.is_some() && revision != self.revision {
-            "; vault changed since unlock"
-        } else {
-            ""
-        };
         let mut text = String::new();
         for (label, entry) in &self.entries {
+            let stale = if revision.is_some_and(|r| r != entry.revision) {
+                "; vault changed since unlock"
+            } else {
+                ""
+            };
             let primary = entry.public.fingerprint();
             for signer in &entry.signers {
                 text.push_str(&format!(
@@ -369,7 +371,7 @@ pub(super) fn serve_update(server: &Server, mut data: &[u8]) -> Result<String> {
         let entry = match kind {
             REMOVE => None,
             MERGE => Some(
-                Entry::parse(take_string(&mut data)?, take_str(&mut data)?)
+                Entry::parse(take_string(&mut data)?, take_str(&mut data)?, revision)
                     .with_context(|| format!("OpenPGP key {label}"))?,
             ),
             _ => bail!("invalid OpenPGP update"),
@@ -406,7 +408,6 @@ pub(super) fn serve_update(server: &Server, mut data: &[u8]) -> Result<String> {
         keys.entries.len() <= MAX_IDENTITIES,
         "too many OpenPGP keys"
     );
-    keys.revision = Some(revision);
     Ok("OpenPGP keys updated".into())
 }
 
@@ -1038,6 +1039,16 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn an_older_agent_and_a_locked_one_are_reported_as_such() {
+        let old = refusal(b"unsupported control request").to_string();
+        assert!(old.contains("older than this kw; restart it"), "{old}");
+        let locked = refusal(b"keyward agent is locked; run kw agent unlock");
+        assert_eq!(crate::error::code(&locked), Code::Locked);
+        let other = refusal(b"too many concurrent OpenPGP signing requests");
+        assert_eq!(crate::error::code(&other), Code::Failed);
     }
 
     #[test]

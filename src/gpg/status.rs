@@ -8,7 +8,7 @@ use sequoia_openpgp::{
     cert::prelude::*,
     parse::{Parse, stream::*},
     policy::StandardPolicy,
-    types::RevocationStatus,
+    types::{RevocationStatus, RevocationType},
 };
 use std::{io::Read, time::SystemTime};
 
@@ -101,21 +101,48 @@ fn signer(keys: &[Known], cert: &Cert, key: Fingerprint) -> Signer {
     }
 }
 
-/// Valid now, else expired or revoked (now).
+/// Every revocation in `revocations` retires the key (a soft reason, such as
+/// a subkey rotated out) after `signed`: signatures made before stay good.
+fn retired_after(revocations: &[&pgp::packet::Signature], signed: SystemTime) -> bool {
+    revocations.iter().all(|r| {
+        r.reason_for_revocation()
+            .is_some_and(|(reason, _)| reason.revocation_type() == RevocationType::Soft)
+            && r.signature_creation_time().is_some_and(|t| t > signed)
+    })
+}
+
+/// Valid now, else revoked or expired. A key retired after the signature
+/// was made (a soft revocation) does not spoil it; a hard revocation
+/// (compromised, or no reason) does, whenever it was made.
 fn judge(cert: &Cert, key: &Fingerprint, signer: Signer, made: Made) -> Outcome {
     if usable_signer(cert, key).is_ok() {
         return Outcome::Good(signer, made);
     }
     let policy = StandardPolicy::new();
-    let revoked = |status: RevocationStatus| !matches!(status, RevocationStatus::NotAsFarAsWeKnow);
-    let is_revoked = revoked(cert.revocation_status(&policy, None))
-        || cert
-            .keys()
-            .key_handle(key.clone())
-            .filter_map(|ka| ka.with_policy(&policy, None).ok())
-            .any(|ka| revoked(ka.revocation_status()));
-    if is_revoked {
-        Outcome::RevokedKey(signer, made)
+    let revoked = |status: RevocationStatus| match status {
+        RevocationStatus::NotAsFarAsWeKnow => false,
+        RevocationStatus::Revoked(sigs) => !retired_after(&sigs, made.created),
+        // A third party's revocation: not checked, so not trusted either.
+        RevocationStatus::CouldBe(_) => true,
+    };
+    let now = cert
+        .keys()
+        .key_handle(key.clone())
+        .next()
+        .and_then(|ka| ka.with_policy(&policy, None).ok());
+    if revoked(cert.revocation_status(&policy, None))
+        || now
+            .as_ref()
+            .is_some_and(|ka| revoked(ka.revocation_status()))
+    {
+        return Outcome::RevokedKey(signer, made);
+    }
+    let alive = cert
+        .with_policy(&policy, None)
+        .is_ok_and(|vc| vc.alive().is_ok())
+        && now.is_some_and(|ka| ka.alive().is_ok() && ka.for_signing());
+    if alive {
+        Outcome::Good(signer, made)
     } else {
         Outcome::ExpiredKey(signer, made)
     }
@@ -185,6 +212,16 @@ impl VerificationHelper for Helper<'_> {
                     Outcome::Bad(who, made)
                 }
             }
+            // A policy rejection (such as SHA-1) is not a forgery: GnuPG's
+            // "cannot check" rather than "bad".
+            Err(VerificationError::BadSignature { sig, error, .. })
+                if matches!(
+                    error.downcast_ref::<pgp::Error>(),
+                    Some(pgp::Error::PolicyViolation(..))
+                ) =>
+            {
+                Outcome::Error(issuer(sig).0, Some(Made::of(sig)), format!("{error:#}"))
+            }
             Err(VerificationError::BadSignature { sig, ka, .. }) => {
                 let key = ka.key().fingerprint();
                 Outcome::Bad(signer(self.keys, ka.cert(), key), Made::of(sig))
@@ -236,11 +273,12 @@ mod tests {
     };
     use std::{io::Write, time::Duration};
 
-    fn sign(cert: &Cert, data: &[u8]) -> Vec<u8> {
+    /// A detached signature by `cert`'s signing key as of `at`.
+    fn sign_at(cert: &Cert, data: &[u8], at: SystemTime) -> Vec<u8> {
         let policy = StandardPolicy::new();
         let key = cert
             .keys()
-            .with_policy(&policy, None)
+            .with_policy(&policy, at)
             .for_signing()
             .secret()
             .next()
@@ -252,12 +290,37 @@ mod tests {
         let mut sig = Vec::new();
         let mut signer = StreamSigner::new(Message::new(&mut sig), key)
             .unwrap()
+            .creation_time(at)
             .detached()
             .build()
             .unwrap();
         signer.write_all(data).unwrap();
         signer.finalize().unwrap();
         sig
+    }
+
+    fn sign(cert: &Cert, data: &[u8]) -> Vec<u8> {
+        sign_at(cert, data, SystemTime::now())
+    }
+
+    fn revoke_subkey(cert: &Cert, reason: ReasonForRevocation, at: SystemTime) -> Cert {
+        let mut primary = cert
+            .primary_key()
+            .key()
+            .clone()
+            .parts_into_secret()
+            .unwrap()
+            .into_keypair()
+            .unwrap();
+        let subkey = cert.keys().subkeys().next().unwrap().key().clone();
+        let revocation = SubkeyRevocationBuilder::new()
+            .set_reason_for_revocation(reason, b"")
+            .unwrap()
+            .set_signature_creation_time(at)
+            .unwrap()
+            .build(&mut primary, cert, &subkey, None)
+            .unwrap();
+        cert.clone().insert_packets(revocation).unwrap().0
     }
 
     fn known(label: &str, cert: &Cert, secret: bool) -> Known {
@@ -319,6 +382,64 @@ mod tests {
             verify(&keys, &sig, &b"data"[..])?,
             Outcome::RevokedKey(..)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_retired_subkey_keeps_its_earlier_signatures_good() -> Result<()> {
+        let now = SystemTime::now();
+        let (cert, _) = CertBuilder::new()
+            .set_creation_time(now - Duration::from_secs(7200))
+            .add_userid("Rotating <rotating@example.invalid>")
+            .add_signing_subkey()
+            .generate()?;
+        let before = sign_at(&cert, b"data", now - Duration::from_secs(600));
+        let retired = revoke_subkey(
+            &cert,
+            ReasonForRevocation::KeyRetired,
+            now - Duration::from_secs(60),
+        );
+        let keys = vec![known("rot", &retired, true)];
+        assert!(matches!(
+            verify(&keys, &before, &b"data"[..])?,
+            Outcome::Good(..)
+        ));
+        // Made after the retirement: the key could not have made it.
+        let after = sign_at(&cert, b"data", now - Duration::from_secs(30));
+        assert!(matches!(
+            verify(&keys, &after, &b"data"[..])?,
+            Outcome::RevokedKey(..)
+        ));
+        // A compromised key spoils every signature, also earlier ones.
+        let compromised = revoke_subkey(
+            &cert,
+            ReasonForRevocation::KeyCompromised,
+            now - Duration::from_secs(60),
+        );
+        let keys = vec![known("rot", &compromised, true)];
+        assert!(matches!(
+            verify(&keys, &before, &b"data"[..])?,
+            Outcome::RevokedKey(..)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_that_expired_since_reports_an_expired_key() -> Result<()> {
+        let now = SystemTime::now();
+        let day = Duration::from_secs(86400);
+        let (cert, _) = CertBuilder::new()
+            .set_creation_time(now - 3 * day)
+            .set_validity_period(2 * day)
+            .add_userid("Expired <expired@example.invalid>")
+            .add_signing_subkey()
+            .generate()?;
+        let sig = sign_at(&cert, b"data", now - 2 * day);
+        let keys = vec![known("old", &cert, false)];
+        match verify(&keys, &sig, &b"data"[..])? {
+            Outcome::ExpiredKey(who, _) => assert!(!who.own),
+            other => panic!("{other:?}"),
+        }
         Ok(())
     }
 }

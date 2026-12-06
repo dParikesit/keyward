@@ -318,6 +318,8 @@ fn verify(args: GpgArgs, status: &mut StatusFd) -> Result<ExitCode> {
         Exit::input("only one input can be stdin")
     );
     let bytes = gpg::read_small(&signature)?;
+    // One signature block, nothing after it (like kw gpg verify).
+    gpg::single_block(&bytes).map_err(|e| Exit::input(format!("{e:#}")))?;
     let keys = gpg::known()?;
     let input: Box<dyn Read + Send + Sync> = if data == Path::new("-") {
         Box::new(io::stdin())

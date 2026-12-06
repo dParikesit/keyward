@@ -23,24 +23,24 @@ pub struct Chosen {
     pub signer: Fingerprint,
 }
 
-fn describe(key: &Known) -> String {
-    let uid = key
-        .cert
-        .userids()
-        .next()
-        .map(|ua| String::from_utf8_lossy(ua.userid().value()).into_owned())
-        .unwrap_or_default();
-    format!(
-        "  {}  {}  {}",
-        key.label,
-        key.cert.fingerprint(),
-        crate::cli::visible(&uid)
-    )
-}
-
 fn listing<'a>(keys: impl IntoIterator<Item = &'a Known>) -> String {
-    keys.into_iter()
-        .map(describe)
+    let keys: Vec<_> = keys.into_iter().collect();
+    let width = keys.iter().map(|k| k.label.len()).max().unwrap_or(0);
+    keys.iter()
+        .map(|key| {
+            let uid = key
+                .cert
+                .userids()
+                .next()
+                .map(|ua| String::from_utf8_lossy(ua.userid().value()).into_owned())
+                .unwrap_or_default();
+            format!(
+                "  {:width$}  {}  {}",
+                key.label,
+                key.cert.fingerprint(),
+                crate::cli::visible(&uid)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -73,11 +73,9 @@ fn email_spec(spec: &str) -> Option<String> {
 
 /// The keys `spec` names, each with the exact key a `!` selected.
 fn find<'a>(keys: &'a [Known], spec: &str) -> Vec<(&'a Known, Option<Fingerprint>)> {
-    if let Some(key) = keys.iter().find(|k| k.label == spec) {
-        return vec![(key, None)];
-    }
+    let by_label = keys.iter().find(|k| k.label == spec);
     if let Some((hex, exact)) = hex_spec(spec) {
-        return keys
+        let mut found: Vec<_> = keys
             .iter()
             .filter_map(|known| {
                 let key = known.cert.keys().find(|ka| {
@@ -86,6 +84,17 @@ fn find<'a>(keys: &'a [Known], spec: &str) -> Vec<(&'a Known, Option<Fingerprint
                 Some((known, exact.then(|| key.key().fingerprint())))
             })
             .collect();
+        // A label that looks like hex names its key too: if it is not the
+        // key with that fingerprint, both are candidates.
+        if let Some(key) = by_label
+            && !found.iter().any(|(k, _)| k.label == key.label)
+        {
+            found.push((key, None));
+        }
+        return found;
+    }
+    if let Some(key) = by_label {
+        return vec![(key, None)];
     }
     let email = email_spec(spec);
     keys.iter()
@@ -334,6 +343,25 @@ mod tests {
             choose(keys.clone(), None, Some("gone")),
             Code::NotFound,
             "default OpenPGP key gone",
+        );
+    }
+
+    #[test]
+    fn a_label_that_looks_like_another_keys_id_is_ambiguous() {
+        let other = key("other", "Other <other@example.invalid>", true);
+        let id = other.cert.keyid().to_hex();
+        let hexlike = key(&id.to_lowercase(), "Hex <hex@example.invalid>", true);
+        let keys = vec![other, hexlike];
+        fails(
+            choose(keys.clone(), Some(&id.to_lowercase()), None),
+            Code::Input,
+            "more than one",
+        );
+        // Its own fingerprint is still one key.
+        let own = keys[1].cert.fingerprint().to_hex();
+        assert_eq!(
+            choose(keys, Some(&own), None).unwrap().label,
+            id.to_lowercase()
         );
     }
 

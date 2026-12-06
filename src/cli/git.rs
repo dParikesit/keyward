@@ -181,8 +181,15 @@ impl Scope {
         }
     }
 
+    /// The value git uses: the last one of a multi-valued key.
     fn get(&self, key: &str) -> Result<Option<String>> {
-        self.run(&["--get", key], &[1])
+        match self.run(&["--get", key], &[1, 2]) {
+            // 2: several values (or another error, which --get-all reports).
+            Ok(None) if self.run(&["--get-all", key], &[1])?.is_some() => {
+                Ok(self.get_all(key)?.pop())
+            }
+            other => other,
+        }
     }
 
     fn get_all(&self, key: &str) -> Result<Vec<String>> {
@@ -236,23 +243,45 @@ fn is_true(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
 }
 
-/// `kw` as git should run it: the first on PATH, else this executable.
+/// `kw` as git should run it: the first `kw` on PATH if it is keyward (it
+/// follows upgrades, such as a mise shim), else this executable.
 fn kw_program() -> Result<(PathBuf, Option<String>)> {
+    let exe = env::current_exe()?;
+    let real = fs::canonicalize(&exe).ok();
     let path = env::var_os("PATH").unwrap_or_default();
-    for dir in env::split_paths(&path).filter(|d| d.is_absolute()) {
-        let candidate = dir.join("kw");
-        if fs::metadata(&candidate)
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        {
+    let found = env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("kw"))
+        .find(|c| {
+            fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        });
+    let note = match found {
+        Some(candidate) if fs::canonicalize(&candidate).ok() == real || is_keyward(&candidate) => {
             return Ok((candidate, None));
         }
-    }
-    let exe = env::current_exe()?;
-    let note = format!(
-        "kw is not on PATH; git will run {} (run kw git setup again after moving it)",
-        exe.display()
-    );
+        Some(candidate) => format!(
+            "{} is not keyward's kw; git will run {}",
+            candidate.display(),
+            exe.display()
+        ),
+        None => format!(
+            "kw is not on PATH; git will run {} (run kw git setup again after moving it)",
+            exe.display()
+        ),
+    };
     Ok((exe, Some(note)))
+}
+
+/// `candidate --version` names keyward's kw.
+fn is_keyward(candidate: &Path) -> bool {
+    Command::new(candidate)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("kw ")
+        })
 }
 
 /// What `[keyward]` in a git config file says setup set.
@@ -555,7 +584,36 @@ pub(crate) fn upload_gpg(label: &str, armored: &str) -> Result<String> {
 #[derive(Serialize)]
 struct Check {
     ok: bool,
+    /// It could not run: the agent is locked or not running, or does not
+    /// hold the key (exit code 3).
+    skipped: bool,
     message: String,
+}
+
+impl Check {
+    fn ok(message: String) -> Self {
+        Self {
+            ok: true,
+            skipped: false,
+            message,
+        }
+    }
+
+    fn failed(message: String) -> Self {
+        Self {
+            ok: false,
+            skipped: false,
+            message,
+        }
+    }
+
+    fn skipped(message: String) -> Self {
+        Self {
+            ok: false,
+            skipped: true,
+            message: format!("skipped: {message}"),
+        }
+    }
 }
 
 /// What `kw git setup` did, for `--json`.
@@ -796,10 +854,27 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
                 put("tag.gpgsign", "true");
             }
             match &email {
-                Some(email) => {
-                    signer_line = Some(format!("{email} namespaces=\"git\" {}", key.public_key));
+                // Allowed-signers principals are patterns, and options follow
+                // them: only a plain address goes into the file.
+                Some(email)
+                    if email.contains('@')
+                        && !email.chars().any(|c| {
+                            c.is_whitespace()
+                                || c.is_control()
+                                || matches!(c, ',' | '"' | '*' | '?' | '!' | '#')
+                        }) =>
+                {
+                    signer_line = Some(format!(
+                        "{email} namespaces=\"git\" {}",
+                        ssh_key_text(&key.public_key)
+                    ));
                     email_matches = Some(true);
                 }
+                Some(email) => notes.push(format!(
+                    "git user.email {:?} is not a plain address; git cannot check your SSH \
+                     signatures until it is one",
+                    visible(email)
+                )),
                 None => notes.push(
                     "git user.email is not set: set it, then run kw git setup again, so git can \
                      check your SSH signatures"
@@ -875,29 +950,32 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         for label in &unlink {
             writeln!(err, "  vault: unlink SSH key {label} from {GITHUB}")?;
         }
-        match (&sign, &email, email_matches) {
-            (Sign::Gpg(key), Some(email), Some(true)) => writeln!(
+        if let (Sign::Gpg(key), Some(email), Some(true)) = (&sign, &email, email_matches) {
+            writeln!(
                 err,
-                "Email: git user.email {email} is a user ID of {}; GitHub can show Verified.",
+                "Email: git user.email {} is a user ID of {}; GitHub can show Verified.",
+                visible(email),
                 key.label
-            )?,
-            (Sign::Gpg(key), Some(email), _) => writeln!(
-                err,
-                "Warning: git user.email {email} is not a user ID of {} ({}); GitHub will not \
-                 show Verified.",
-                key.label,
-                visible(&key.user_ids.join(", "))
-            )?,
-            (Sign::Gpg(_), None, _) => writeln!(
-                err,
-                "Warning: git user.email is not set; GitHub shows Verified only for a commit \
-                 email that is a user ID of the key."
-            )?,
-            _ => {}
+            )?;
         }
-        for note in &notes {
-            writeln!(err, "Note: {note}")?;
-        }
+    }
+    // Warnings and notes reach stderr also with --json.
+    match (&sign, &email, email_matches) {
+        (Sign::Gpg(key), Some(email), Some(false)) => eprintln!(
+            "Warning: git user.email {} is not a user ID of {} ({}); GitHub will not show \
+             Verified.",
+            visible(email),
+            key.label,
+            visible(&key.user_ids.join(", "))
+        ),
+        (Sign::Gpg(_), None, _) => eprintln!(
+            "Warning: git user.email is not set; GitHub shows Verified only for a commit email \
+             that is a user ID of the key."
+        ),
+        _ => {}
+    }
+    for note in &notes {
+        eprintln!("Note: {note}");
     }
 
     // Uploads to GitHub.
@@ -958,31 +1036,45 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         }
         vault::link_hosts(p, &key.label, &[GITHUB.to_owned()], true)?;
     }
-    let mut was = before.was.clone();
+    // Git config, in an order a run that stops part way can be reset from:
+    // undo what an earlier setup no longer needs, record what this one
+    // changes and what was there before, then change it.
+    let mut managed_now = BTreeMap::new();
+    let mut was = BTreeMap::new();
+    for (key, value) in &sets {
+        if before.set.contains_key(key) {
+            if let Some(old) = before.was.get(key) {
+                was.insert(key.clone(), old.clone());
+            }
+        } else {
+            match scope.get(key)? {
+                // Already so: not a change of setup's, and reset leaves it.
+                Some(old) if old == *value => continue,
+                Some(old) => {
+                    was.insert(key.clone(), old);
+                }
+                None => {}
+            }
+        }
+        managed_now.insert(key.clone(), value.clone());
+    }
     for key in &reset {
         undo(&scope, key, &before.set[key], before.was.get(key))?;
-        was.remove(key);
-    }
-    for (key, value) in &sets {
-        if !before.set.contains_key(key)
-            && let Some(old) = scope.get(key)?
-            && old != *value
-        {
-            was.insert(key.clone(), old);
-        }
-        scope.set(key, value)?;
     }
     scope.unset("keyward.set")?;
     scope.unset("keyward.was")?;
     scope.unset("keyward.signer")?;
-    for (key, value) in &sets {
+    for (key, value) in &managed_now {
         scope.add("keyward.set", &format!("{key}={value}"))?;
     }
-    for (key, value) in was
-        .iter()
-        .filter(|(k, _)| sets.iter().any(|(s, _)| s == *k))
-    {
+    for (key, value) in &was {
         scope.add("keyward.was", &format!("{key}={value}"))?;
+    }
+    if let Some(line) = &signer_line {
+        scope.add("keyward.signer", line)?;
+    }
+    for (key, value) in &managed_now {
+        scope.set(key, value)?;
     }
     let stale: Vec<String> = before
         .signers
@@ -991,17 +1083,10 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         .cloned()
         .collect();
     let allowed_signers = match &signer_line {
-        Some(line) => {
-            scope.add("keyward.signer", line)?;
-            let path = edit_signers(Some(line), &[])?;
-            drop_signers(&scope, &stale)?;
-            Some(path)
-        }
-        None => {
-            drop_signers(&scope, &stale)?;
-            None
-        }
+        Some(line) => Some(edit_signers(Some(line), &[])?),
+        None => None,
     };
+    drop_signers(&scope, &stale)?;
     let mut uploaded = Vec::new();
     for item in &wanted {
         match upload(item) {
@@ -1016,7 +1101,10 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
     // Check that it works.
     let test_signature = match &sign {
         Sign::None => None,
-        sign => Some(test_signature(p, ui, &program, sign, email.as_deref())),
+        sign => {
+            let verify_as = signer_line.as_ref().and(email.as_deref());
+            Some(test_signature(p, ui, &program, sign, verify_as))
+        }
     };
     let github_check = github_key.as_ref().map(|key| {
         if link_changes {
@@ -1060,8 +1148,12 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
     ui.emit(&result, |out| {
         writeln!(out, "Git settings applied for {}.", scope.describe())?;
         if let Some(check) = &result.test_signature {
-            let word = if check.ok { "good" } else { "FAILED" };
-            writeln!(out, "Test signature: {word}: {}", check.message)?;
+            let word = match (check.ok, check.skipped) {
+                (true, _) => "good: ",
+                (false, true) => "",
+                (false, false) => "FAILED: ",
+            };
+            writeln!(out, "Test signature: {word}{}", check.message)?;
         }
         if let Some(check) = &result.github_check {
             let word = if check.ok { "ok" } else { "FAILED" };
@@ -1069,10 +1161,7 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         }
         Ok(())
     })?;
-    if let Some(check) = result
-        .test_signature
-        .filter(|c| !c.ok && !c.message.contains("locked"))
-    {
+    if let Some(check) = result.test_signature.filter(|c| !c.ok && !c.skipped) {
         bail!(Exit::failed(format!(
             "git settings applied, but the test signature failed: {}",
             check.message
@@ -1081,30 +1170,20 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
     Ok(())
 }
 
-/// Signs and verifies a test message the way git does.
+/// Signs and verifies a test message the way git does. Skipped (not failed)
+/// when the agent cannot sign yet: locked, stopped, or without the key.
 fn test_signature(p: &Paths, ui: &Ui, program: &str, sign: &Sign, email: Option<&str>) -> Check {
     if let Err(e) = agent_ready(p) {
         match offer_unlock(p, ui, &e) {
             Ok(true) => {}
-            _ => {
-                return Check {
-                    ok: false,
-                    message: format!("skipped: {e:#}"),
-                };
-            }
+            Ok(false) => return Check::skipped(format!("{e:#}")),
+            Err(e) => return Check::failed(format!("{e:#}")),
         }
     }
-    let result = match sign {
+    match sign {
         Sign::Gpg(key) => test_gpg(program, &key.fingerprint),
         Sign::Ssh(key) => test_ssh(program, &key.public_key, email),
-        Sign::None => Ok(String::new()),
-    };
-    match result {
-        Ok(message) => Check { ok: true, message },
-        Err(e) => Check {
-            ok: false,
-            message: format!("{e:#}"),
-        },
+        Sign::None => Check::ok(String::new()),
     }
 }
 
@@ -1125,76 +1204,99 @@ fn run_with_input(command: &mut Command, input: &[u8]) -> Result<std::process::O
     Ok(out)
 }
 
-fn test_gpg(program: &str, key: &str) -> Result<String> {
-    let signed = run_with_input(
-        Command::new(program).args(["--status-fd=2", "-bsau", key]),
-        TEST_PAYLOAD,
-    )?;
-    let status = String::from_utf8_lossy(&signed.stderr);
-    ensure!(
-        signed.status.success() && status.contains("[GNUPG:] SIG_CREATED "),
-        "{}",
-        status.trim()
-    );
-    let mut sig = tempfile::NamedTempFile::new()?;
-    sig.write_all(&signed.stdout)?;
-    let checked = run_with_input(
-        Command::new(program)
-            .args(["--keyid-format=long", "--status-fd=1", "--verify"])
-            .arg(sig.path())
-            .arg("-"),
-        TEST_PAYLOAD,
-    )?;
-    let status = String::from_utf8_lossy(&checked.stdout);
-    ensure!(
-        checked.status.success() && status.contains("\n[GNUPG:] GOODSIG "),
-        "verification failed: {}",
-        String::from_utf8_lossy(&checked.stderr).trim()
-    );
-    let signer = status
+/// A failed signing step: skipped when kw exited 3 (the agent cannot sign).
+fn signing_failed(out: &std::process::Output) -> Check {
+    let message = String::from_utf8_lossy(&out.stderr)
         .lines()
-        .find_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
-        .and_then(|l| l.split(' ').next())
-        .unwrap_or_default();
-    Ok(format!("signed and verified with subkey {signer}"))
+        .filter(|l| !l.starts_with("[GNUPG:] "))
+        .map(|l| l.trim_start_matches("kw: "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if out.status.code() == Some(crate::error::Code::Locked as i32) {
+        Check::skipped(message)
+    } else {
+        Check::failed(message)
+    }
 }
 
-fn test_ssh(program: &str, public_key: &str, email: Option<&str>) -> Result<String> {
-    let dir = tempfile::tempdir()?;
-    let key = dir.path().join("key.pub");
-    fs::write(&key, format!("{public_key}\n"))?;
-    let data = dir.path().join("payload");
-    fs::write(&data, TEST_PAYLOAD)?;
-    let signed = Command::new(program)
-        .args(["-Y", "sign", "-n", "git", "-f"])
-        .arg(&key)
-        .arg("-U")
-        .arg(&data)
-        .stdin(Stdio::null())
-        .output()?;
-    ensure!(
-        signed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&signed.stderr).trim()
-    );
-    let sig = dir.path().join("payload.sig");
-    let Some(email) = email else {
-        return Ok("signed (not verified: git user.email is not set)".into());
-    };
-    let checked = run_with_input(
-        Command::new(program)
-            .args(["-Y", "verify", "-n", "git", "-f"])
-            .arg(signers_file()?)
-            .args(["-I", email, "-s"])
-            .arg(&sig),
-        TEST_PAYLOAD,
-    )?;
-    ensure!(
-        checked.status.success(),
-        "verification failed: {}",
-        String::from_utf8_lossy(&checked.stderr).trim()
-    );
-    Ok(format!("signed and verified for {email}"))
+fn test_gpg(program: &str, key: &str) -> Check {
+    let result = (|| -> Result<Check> {
+        let signed = run_with_input(
+            Command::new(program).args(["--status-fd=2", "-bsau", key]),
+            TEST_PAYLOAD,
+        )?;
+        let status = String::from_utf8_lossy(&signed.stderr);
+        if !(signed.status.success() && status.contains("[GNUPG:] SIG_CREATED ")) {
+            return Ok(signing_failed(&signed));
+        }
+        let mut sig = tempfile::NamedTempFile::new()?;
+        sig.write_all(&signed.stdout)?;
+        let checked = run_with_input(
+            Command::new(program)
+                .args(["--keyid-format=long", "--status-fd=1", "--verify"])
+                .arg(sig.path())
+                .arg("-"),
+            TEST_PAYLOAD,
+        )?;
+        let status = String::from_utf8_lossy(&checked.stdout);
+        if !(checked.status.success() && status.contains("\n[GNUPG:] GOODSIG ")) {
+            return Ok(Check::failed(format!(
+                "verification failed: {}",
+                String::from_utf8_lossy(&checked.stderr).trim()
+            )));
+        }
+        let signer = status
+            .lines()
+            .find_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
+            .and_then(|l| l.split(' ').next())
+            .unwrap_or_default();
+        Ok(Check::ok(format!(
+            "signed and verified with subkey {signer}"
+        )))
+    })();
+    result.unwrap_or_else(|e| Check::failed(format!("{e:#}")))
+}
+
+fn test_ssh(program: &str, public_key: &str, email: Option<&str>) -> Check {
+    let result = (|| -> Result<Check> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("key.pub");
+        fs::write(&key, format!("{public_key}\n"))?;
+        let data = dir.path().join("payload");
+        fs::write(&data, TEST_PAYLOAD)?;
+        let signed = Command::new(program)
+            .args(["-Y", "sign", "-n", "git", "-f"])
+            .arg(&key)
+            .arg("-U")
+            .arg(&data)
+            .stdin(Stdio::null())
+            .output()?;
+        if !signed.status.success() {
+            return Ok(signing_failed(&signed));
+        }
+        let sig = dir.path().join("payload.sig");
+        let Some(email) = email else {
+            return Ok(Check::ok(
+                "signed (not verified: no allowed signer for git user.email)".into(),
+            ));
+        };
+        let checked = run_with_input(
+            Command::new(program)
+                .args(["-Y", "verify", "-n", "git", "-f"])
+                .arg(signers_file()?)
+                .args(["-I", email, "-s"])
+                .arg(&sig),
+            TEST_PAYLOAD,
+        )?;
+        if !checked.status.success() {
+            return Ok(Check::failed(format!(
+                "verification failed: {}",
+                String::from_utf8_lossy(&checked.stderr).trim()
+            )));
+        }
+        Ok(Check::ok(format!("signed and verified for {email}")))
+    })();
+    result.unwrap_or_else(|e| Check::failed(format!("{e:#}")))
 }
 
 /// `ssh -T git@github.com`: GitHub greets an authenticated key and exits 1.
@@ -1213,15 +1315,13 @@ fn ssh_github() -> Check {
     match out {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            Check {
-                ok: text.contains("successfully authenticated"),
-                message: text,
+            if text.contains("successfully authenticated") {
+                Check::ok(text)
+            } else {
+                Check::failed(text)
             }
         }
-        Err(e) => Check {
-            ok: false,
-            message: format!("could not run ssh: {e}"),
-        },
+        Err(e) => Check::failed(format!("could not run ssh: {e}")),
     }
 }
 
