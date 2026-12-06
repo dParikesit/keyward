@@ -20,7 +20,9 @@ kw --version
 
 With mise activated in your shell, `kw` and `kw-agent` are now
 on `PATH`. Run `mise upgrade github:dParikesit/keyward` to update. Each pushed
-commit gets its own release; commits on other branches are prereleases.
+commit gets its own release; commits on other branches are prereleases. A
+commit whose `.github/workflows` differ from the default branch's gets none:
+GitHub does not let the workflow's token release it.
 
 mise's minimum release age can delay `@latest` (24 hours by default). To
 install the newest default-branch release immediately, pin its exact version
@@ -1304,6 +1306,10 @@ On Linux, the server needs its distribution's privilege-separation directory
 through a home-dependent version-manager shim, set `KEYWARD_TEST_FNOX` to the
 real installed executable; similarly, `KEYWARD_TEST_AGE_KEYGEN` selects
 `age-keygen`. `--agent-only` skips tests requiring a server.
+
+`bash tests/release-publish.sh` runs the release workflow's publishing
+script (`.github/scripts/publish-releases.sh`) against a stub `gh` in a
+throwaway Git repository; nothing reaches GitHub.
 
 `bash tests/secret-service.sh` additionally exercises `fnox set` and `get` with
 a private Linux keyring and stock `ssh-add -T`. The main suite resolves one
