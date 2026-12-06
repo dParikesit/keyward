@@ -8,7 +8,7 @@
 //! Needs git, OpenSSH (ssh-agent, ssh-keygen), age and a real fnox binary:
 //! set KEYWARD_TEST_FNOX when fnox on PATH is a shim that needs the real HOME.
 //! GnuPG is optional (the interoperability check is skipped without it).
-//! With KEYWARD_TEST_TRANSCRIPTS=DIR, each terminal session is saved there.
+//! With KEYWARD_TRANSCRIPTS=DIR, each terminal session is saved there.
 
 use age::secrecy::ExposeSecret;
 use serde_json::Value;
@@ -348,7 +348,9 @@ fn terminal(name: &str, mut cmd: Command, script: &[(&str, &str)]) -> (i32, Stri
     let status = child.wait().unwrap();
     let shown = String::from_utf8_lossy(&shown).replace('\r', "");
     assert!(next.is_none(), "never prompted for {next:?}:\n{shown}");
-    if let Some(dir) = std::env::var_os("KEYWARD_TEST_TRANSCRIPTS") {
+    if let Some(dir) = std::env::var_os("KEYWARD_TRANSCRIPTS")
+        .or_else(|| std::env::var_os("KEYWARD_TEST_TRANSCRIPTS"))
+    {
         fs::create_dir_all(&dir).unwrap();
         fs::write(Path::new(&dir).join(format!("{name}.txt")), &shown).unwrap();
     }

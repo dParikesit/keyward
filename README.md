@@ -210,10 +210,11 @@ refuse `--json` with exit code 2.
 * **Host**: `name` (the alias); `hostname`, `user`, `port`, `jump` (the
   ProxyJump value), each null when the block has none; `entry` (its number
   in `host list`); `keys` (labels of linked keys); `text` (the block's source).
-* **Agent** (in results of commands that change hosts or keys): what a
-  running agent did with the change: `updated` (it was unlocked and has it
-  now), `locked`, `not_running`, `failed` (a warning on stderr says why;
-  `kw agent unlock` loads it) or `unchanged` (nothing was saved).
+* **Agent** (in results of commands that change the vault: hosts, keys,
+  `vault pull`, `push`, `import` and `rekey`): what a running agent did with
+  the change: `updated` (it was unlocked and has it now), `locked`,
+  `not_running`, `failed` (a warning on stderr says why; `kw agent unlock`
+  loads it) or `unchanged` (nothing was saved).
 * **GPG key**: `label`; `fingerprint` (primary, hex); `storage` (`vault`,
   `fnox` or `public`); `user_ids`; `signing_capable`; `problem` (why the
   certificate is unusable, or null); `expires` (RFC 3339 UTC, or null);
@@ -271,11 +272,11 @@ refuse `--json` with exit code 2.
 | `vault init` | `{"repository", "recipient", "remote", "age_key_file", "created_age_key", "revision"}` (`remote` and `age_key_file` only if set) |
 | `vault clone` | `{"repository", "remote", "age_key_file", "revision", "commit"}` |
 | `vault status` | `{"repository", "branch", "commit", "upstream", "ahead", "behind", "clean", "changes": [{"path", "status"}], "revision", "synced_revision", "seen_revision", "unpushed": [Change], "remote", "agent"}` |
-| `vault push` | `{"commit", "revision", "replaced", "pushed", "changes": [Change]}` |
-| `vault pull` | `{"result", "commit", "revision", "remote_revision", "changes": [Change], "unpushed"}` |
+| `vault push` | `{"commit", "revision", "replaced", "pushed", "changes": [Change], "agent"}` |
+| `vault pull` | `{"result", "commit", "revision", "remote_revision", "changes": [Change], "unpushed", "agent"}` |
 | `vault export FILE` | `{"file"}`; with `--plaintext`: `{"file", "plaintext", "secrets_revealed"}` |
-| `vault import` | `{"repository", "file", "revision", "replaced", "changes": [Change]}` |
-| `vault rekey` | `{"recipient", "previous", "revision", "age_key_file", "created_age_key"}` |
+| `vault import` | `{"repository", "file", "revision", "replaced", "changes": [Change], "agent"}` |
+| `vault rekey` | `{"recipient", "previous", "revision", "age_key_file", "created_age_key", "agent"}` |
 | `agent start`, `stop`, `status`, `unlock`, `lock` | Agent status after the command |
 | `settings`, `settings set` | `{"file", "age_key_file", "age_key_file_saved", "agent_lock"}` |
 | `settings include` | `{"include", "file", "applied"}` |
@@ -405,7 +406,10 @@ bytes with private-use characters. Use ↑/↓ to pick a block,
 `n`/`d` to add/remove and `J`/`K` to reorder. Ctrl-S (or F2) stages the form
 or raw edit; use it again in the block list to save. Reordering changes
 evaluation order. To export from the TUI, select blocks with Space and
-press `p` to preview.
+press `p` to preview. Saving keeps key links valid, as `kw host edit` does:
+a block edit that replaces one alias on its Host line with a new one moves
+that alias's key links to the new alias, and links to aliases the saved
+configuration no longer names go. An unlocked agent has the change at once.
 
 ```sh
 kw host export > backup.conf                 # complete plaintext source
@@ -540,21 +544,13 @@ kw key rotate laptop --finish                 # laptop goes; laptop.new becomes 
 * **Removing keys:** `key rm KEY` of a key linked to hosts needs `--unlink`
   (a terminal asks, naming the hosts); the links go with it.
 * **The agent follows:** after any of these commands, an unlocked agent has
-  the change at once, with no new unlock: kw hands it the vault it has just
-  decrypted and saved, so no passphrase is asked again, over the agent's
-  same-user control socket, before it releases the vault (two commands at
-  once reach the agent in the order they saved). The agent adds keys it does
-  not hold yet, drops keys the vault no longer has and republishes
-  `managed.conf`. Keys kept in fnox are not resolved again; the agent keeps
-  the ones it holds (`key import --fnox-secret` hands over the key it just
-  resolved). The idle timer and machine-lock state carry over (a change
-  never extends an unlock), and a locked or stopped agent stays so. An
-  agent older than this kw cannot take a change: restart it.
+  the change at once, with no new unlock (see
+  [The agent follows the vault](#the-agent-follows-the-vault)). Keys kept in
+  fnox are not resolved again; the agent keeps the ones it holds
+  (`key import --fnox-secret` hands over the key it just resolved).
 
-A key with a comment (`key new --comment`) or a rotation in progress makes
-the vault schema v4, which older keyward versions refuse to open: upgrade
-every machine that shares the vault first. Finishing the rotation (without
-comments) brings the vault back to the previous schema.
+Key comments and rotations in progress are part of vault schema v4; see
+[Vault format and compatibility](#vault-format-and-compatibility).
 
 ## Key storage and providers
 
@@ -611,7 +607,8 @@ to sign. Deleting a key from keyward does not change the external item.
 ### Upgrade from the per-provider CLI
 
 Existing age-stored keys and SSH configuration need no migration. Upgrade all
-clients before editing: the first vault edit writes schema v2. To keep a
+clients before editing: the first vault edit writes the current schema (see
+[Vault format and compatibility](#vault-format-and-compatibility)). To keep a
 pre-upgrade snapshot, use `kw vault export backup.toml` before editing.
 `kw key list` marks old external keys as
 `legacy (needs key import --replace)`. Define each existing item as a secret
@@ -750,13 +747,16 @@ When a program asks `kw` to sign (`-u` for gpg, `--key` for `kw gpg sign`):
   signature the agent returns against it before writing anything, and
   verifies signatures with it (for `git log --show-signature`, also while the
   agent is locked).
-* **Changes.** `gpg new`, `import`, `rm`, `revoke` and `subkey new|use|revoke`
-  update the cache and an unlocked agent at once, without asking again. A
-  vault changed elsewhere (`kw vault pull`, `kw vault import`) reaches the
-  agent and the cache at the next `kw agent unlock`. A lock file beside the
-  cache orders these updates (never while kw prompts); a command that finds
-  it busy says it is waiting. If the cache cannot be written, unlock warns and
-  SSH still unlocks.
+* **Changes.** Every vault change kw makes (`gpg new`, `import`, `rm`,
+  `revoke`, `subkey new|use|revoke`, and also `kw vault pull`, `import` and
+  `rekey`) updates the cache and an unlocked agent at once, without asking
+  again: new signing keys the command has (a new key or subkey, or one
+  without a passphrase in the vault) are loaded, loaded ones that can still
+  sign stay, and revoked or removed ones go (see
+  [The agent follows the vault](#the-agent-follows-the-vault)). A key with
+  a passphrase that the agent does not hold yet waits for `kw agent unlock`
+  or `kw gpg sign` in a terminal. If the cache cannot be written, kw warns
+  and SSH still unlocks.
 * **Output:** to check the signature, a regular file is read twice; stdin or
   pipe input is buffered in memory, beyond 8 MiB in an unnamed temporary
   file. For binary output omit `--armor`; use `-o PATH` to choose a new
@@ -792,13 +792,10 @@ kw gpg import release <(gpg --armor --export-secret-subkeys "$FINGERPRINT")
   and revocations without changing the pinned primary fingerprint.
   `kw gpg rm LABEL` removes the record, not an external item or older
   encrypted Git history. `kw gpg list` shows each primary key's expiry in UTC.
-* **Compatibility:** SSH-only vaults remain compatible. The first OpenPGP
-  record uses schema v3; upgrade other clients before syncing that history.
-  A record with a ★ subkey or a stored revocation certificate (keys made or
-  changed by this version) cannot be read by older clients. `kw vault push`,
-  `clone`, `pull`, `export` and `import` carry GPG records alongside SSH
-  identities. After upgrading, restart a running agent (`kw agent stop`, then
-  `start`).
+* **Compatibility:** `kw vault push`, `clone`, `pull`, `export` and
+  `import` carry GPG records alongside SSH identities. The ★ subkey and the
+  stored revocation certificate are part of vault schema v4 (see
+  [Vault format and compatibility](#vault-format-and-compatibility)).
 
 ## Git signing
 
@@ -837,8 +834,9 @@ the test signature is skipped.
 | `commit.gpgsign`, `tag.gpgsign` | `true` (tags if chosen) | `true` (tags if chosen) |
 
 `--sign none` sets `commit.gpgsign` and `tag.gpgsign` to `false`. `--auth`
-links the SSH key to `github.com` in the vault and unlinks other keys from
-it; `kw agent unlock` loads the change. Setup records what it set in the
+(or a new key) links the SSH key to `github.com` in the vault, adding a
+`Host github.com` entry (`HostName github.com`, `User git`) if the vault has
+none, and unlinks other keys from it; an unlocked agent has it at once. Setup records what it set in the
 same git config file under `[keyward]`, so `kw git reset` removes exactly
 that, puts back the values it replaced, and leaves settings you changed
 since. Vault links stay (`kw host unlink`).
@@ -1006,8 +1004,65 @@ The format is still a single regular `vault.toml` per commit; history is
 never merged or published.
 
 **Compatibility.** The first save by this version adds the revision counter
-and the sync key to the encrypted record. Older keyward versions cannot open
-such a vault: upgrade every machine before you push from an upgraded one.
+and the sync key to the encrypted record (vault schema v4, see
+[Vault format and compatibility](#vault-format-and-compatibility)). Older
+keyward versions cannot open such a vault: upgrade every machine before you
+push from an upgraded one.
+
+### The agent follows the vault
+
+An unlocked agent holds a snapshot of the vault: its SSH keys, the
+configuration it publishes as `managed.conf`, and the signing keys of its
+OpenPGP keys. Every change kw saves reaches it at once, with no new unlock:
+`kw host` and `kw key` changes, the editor, `kw gpg` key changes,
+`kw git setup` with a new GitHub key, and `kw vault pull` (an update or a
+merge), `import`, `rekey` and a push that re-encrypts. kw hands the agent
+the vault it has just decrypted and written, so nothing is decrypted or
+asked again, over the agent's same-user control socket. The agent adds SSH
+keys it does not hold yet and drops keys the vault no longer has (keys kept
+in fnox are not resolved again: the agent keeps the ones it holds, and one
+it lacks waits for `kw agent unlock`), republishes `managed.conf`, and takes
+the vault's OpenPGP keys, keeping the signing keys it holds that can still
+sign. The idle timer and machine-lock state carry over (a change never
+extends an unlock), and a locked or stopped agent stays so; commands say
+what happened (`✓ Agent is unlocked and up to date`, JSON `agent`).
+
+One lock orders all of this: the vault lock beside the repository
+(`vault.keyward.lock`). Every write of the working vault, the agent update
+and the OpenPGP certificate cache update that follow it happen while it is
+held, so two commands at once reach the agent in the order they saved.
+`kw agent unlock` asks its questions (passphrases) without the lock, then
+takes it and hands over its snapshot only if the vault is still the one it
+decrypted; if a change was saved meanwhile, it reads the vault again. A
+command that finds the lock busy (a push in progress, say) says it is
+waiting. Changes made outside kw (plain Git, another tool) reach the agent
+at the next `kw agent unlock`; until then `kw agent status` marks its
+OpenPGP keys `stale`.
+
+An agent older than this kw cannot take these updates: kw says so ("the
+running agent is older than this kw; restart it") and the change applies
+after `kw agent stop`, `kw agent start` and `kw agent unlock`.
+
+## Vault format and compatibility
+
+The encrypted record inside `vault.toml` has a schema version:
+
+| Version | Written by | Adds |
+| --- | --- | --- |
+| 1 | early sshp | keys that reference per-provider settings (read only; `key import --replace` moves them) |
+| 2 | sshp, keyward | SSH configuration and keys, stored with age or as fnox secret names |
+| 3 | sshp, keyward 0.2.0 | OpenPGP keys |
+| 4 | this version | the revision counter and sync keys; SSH key comments and rotations in progress; the ★ subkey and the revocation certificate of OpenPGP keys |
+
+This version opens vaults of versions 1 to 4 as they are, also vaults that
+sshp saved (record `SSHP_VAULT`): reading never re-encrypts anything. Every
+change it saves writes version 4. keyward 0.2.0 and older cannot read a
+version 4 vault and refuse it before changing anything (0.2.0 reports
+`invalid encrypted vault schema`): upgrade kw on every machine that shares
+the vault before you push from an upgraded one. A vault saved by a newer
+keyward than this one is refused the same way, with "the vault was saved by
+a newer keyward (vault schema v5; this kw reads up to v4): upgrade kw on this
+machine".
 
 ## Moving from sshp
 
@@ -1144,7 +1199,7 @@ python3 tests/openpgp.py     # requires gpg and gpgconf; uses throwaway keyrings
 `status` and `reset` in a pseudo-terminal and with flags, and signs and
 verifies real git commits and tags with OpenPGP and SSH keys, in a throwaway
 home with stub `gh` and `ssh` (it needs a real fnox binary: set
-`KEYWARD_TEST_FNOX` for a shim). With `KEYWARD_TEST_TRANSCRIPTS=DIR` it saves
+`KEYWARD_TEST_FNOX` for a shim). With `KEYWARD_TRANSCRIPTS=DIR` it saves
 each terminal session there.
 
 `tests/vault.rs` gives every machine a throwaway HOME, serves
@@ -1152,6 +1207,16 @@ each terminal session there.
 `insteadOf` (any other remote URL leads nowhere) and replaces `gh` with a
 stub; it needs a real fnox executable (`KEYWARD_TEST_FNOX` for a shim). Set
 `KEYWARD_TRANSCRIPTS=DIR` to keep every terminal session it drives.
+`tests/hosts_keys.rs` covers `kw host` and `kw key` in a pseudo-terminal and
+with flags, with stub `gh`, `ssh`, `ssh-copy-id` and `pbcopy`.
+
+`tests/e2e.rs` runs the features together on two throwaway machines that
+share one vault: a new passphrase-protected age key, hosts and keys, an
+OpenPGP key and signed git commits on both machines, concurrent changes that
+`kw vault pull` merges while both agents follow without a new unlock, a
+refused push of an older version and a refused rollback. Every command that
+opens the vault runs in a pseudo-terminal; `cargo test --test e2e --
+--nocapture` shows each session (`KEYWARD_TRANSCRIPTS=DIR` saves them).
 
 The acceptance runner uses throwaway keys, repositories, client homes and a
 loopback-only `sshd` on a high port. It uses `-F` with the temporary users'

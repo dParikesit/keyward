@@ -11,7 +11,7 @@
 //!
 //! Needs git, OpenSSH (ssh-agent, ssh-add, ssh-keygen) and a real fnox
 //! binary (KEYWARD_TEST_FNOX when fnox on PATH is a shim). With
-//! KEYWARD_TEST_TRANSCRIPTS=DIR, each terminal session is saved there; run
+//! KEYWARD_TRANSCRIPTS=DIR, each terminal session is saved there; run
 //! with --nocapture to see the steps.
 
 use serde_json::Value;
@@ -255,7 +255,7 @@ impl Machine<'_> {
         let mut cmd = self.command(args);
         cmd.current_dir(dir);
         let (code, shown) = terminal(cmd, answers);
-        if let Some(dir) = std::env::var_os("KEYWARD_TEST_TRANSCRIPTS") {
+        if let Some(dir) = std::env::var_os("KEYWARD_TRANSCRIPTS") {
             let _ = fs::create_dir_all(&dir);
             let file = Path::new(&dir).join(format!("e2e-{}-{name}.txt", self.name));
             let _ = fs::write(file, format!("$ kw {}\n{shown}", args.join(" ")));
