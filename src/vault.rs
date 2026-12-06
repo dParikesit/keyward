@@ -26,10 +26,18 @@ use zeroize::Zeroizing;
 use crate::{Identity, Paths, agent::Refreshed, error::Exit};
 
 const FILE: &str = "vault.toml";
-const SSH_VERSION: u32 = 2;
+// The schema version of the encrypted record:
+//  1  keys that reference legacy provider settings (read-only, inert)
+//  2  SSH configuration and keys, stored with age or as fnox secret names
+//  3  OpenPGP keys (with SSH ones)
+//  4  the save counter and sync keys, SSH key comments and rotations in
+//     progress, the ★ subkey and the revocation certificate of OpenPGP keys
+// This version reads 1 to 4 as they are, without re-encrypting anything,
+// and every save writes 4: keyward 0.2.0 refuses such a vault (its schema
+// rejects the new fields) instead of dropping them. A vault from a newer
+// keyward asks for an upgrade.
+const VERSION: u32 = 4;
 const GPG_VERSION: u32 = 3;
-/// A key with a comment (`key new`) or a pending rotation (`key rotate`).
-const KEY_META_VERSION: u32 = 4;
 const MAX_COMMENT: usize = 256;
 const MAX_RECORD: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_VAULT: usize = 12 * 1024 * 1024;
@@ -645,7 +653,7 @@ impl Fnox {
                     .context("fnox did not return the requested vault records")?
                     .as_str();
                 ensure!(record.len() <= MAX_RECORD, "vault record is too large");
-                serde_json::from_str(record).map_err(|_| anyhow!("invalid encrypted vault schema"))
+                serde_json::from_str(record).map_err(|_| schema_error(record))
             })
             .collect()
     }
@@ -682,6 +690,28 @@ impl Fnox {
             );
             Ok(output)
         })
+    }
+}
+
+/// A vault a newer keyward saved: it may hold fields this version would
+/// drop, so it is neither read nor saved.
+fn newer(version: u32) -> anyhow::Error {
+    anyhow!(
+        "the vault was saved by a newer keyward (vault schema v{version}; this kw reads up to \
+         v{VERSION}): upgrade kw on this machine"
+    )
+}
+
+/// Why a decrypted record is not a vault this version reads: a newer schema,
+/// or not a vault at all. Reads only the version, no other value.
+fn schema_error(record: &str) -> anyhow::Error {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    match serde_json::from_str::<Version>(record) {
+        Ok(Version { version }) if version > VERSION => newer(version),
+        _ => anyhow!("invalid encrypted vault schema"),
     }
 }
 
@@ -793,7 +823,7 @@ pub fn init(p: &Paths, recipient: &str) -> Result<bool> {
     }
     let snapshot = Snapshot {
         vault: Vault {
-            version: SSH_VERSION,
+            version: VERSION,
             revision: 1,
             sync_key: Some(new_sync_key()),
             previous_sync_key: None,
@@ -1019,18 +1049,12 @@ fn acceptable_algorithm(algorithm: Algorithm) -> bool {
 }
 
 impl Vault {
-    /// Whether a key has a comment or a pending rotation (schema v4).
-    fn uses_key_metadata(&self) -> bool {
-        self.keys
-            .values()
-            .any(|key| key.comment.is_some() || key.replaces.is_some())
-    }
-
     fn validate(&self) -> Result<()> {
+        if self.version > VERSION {
+            return Err(newer(self.version));
+        }
         ensure!(
-            (1..=KEY_META_VERSION).contains(&self.version)
-                && (self.gpg.is_empty() || self.version >= GPG_VERSION)
-                && (!self.uses_key_metadata() || self.version >= KEY_META_VERSION),
+            self.version >= 1 && (self.gpg.is_empty() || self.version >= GPG_VERSION),
             "unsupported vault schema version"
         );
         ensure!(
@@ -1134,16 +1158,9 @@ impl Vault {
         Ok(self.keys[&label].info(&label))
     }
 
-    /// The schema version for the contents, a sync key, and no unreferenced
-    /// legacy data.
+    /// This version's schema, a sync key, and no unreferenced legacy data.
     fn schema(&mut self) {
-        self.version = if self.uses_key_metadata() {
-            KEY_META_VERSION
-        } else if self.gpg.is_empty() {
-            SSH_VERSION
-        } else {
-            GPG_VERSION
-        };
+        self.version = VERSION;
         if self.sync_key.is_none() {
             self.sync_key = Some(new_sync_key());
         }
@@ -1320,7 +1337,7 @@ impl Vault {
         )?;
         crate::merge::unresolved(&open)?;
         let mut merged = Vault {
-            version: SSH_VERSION,
+            version: VERSION,
             revision: mine.revision.max(theirs.revision),
             // The remote's vault: its keys, which other machines expect.
             sync_key: theirs.sync_key.clone().or_else(|| mine.sync_key.clone()),
@@ -2406,7 +2423,7 @@ mod tests {
     fn example(recipient: x25519::Recipient) -> Snapshot {
         Snapshot {
             vault: Vault {
-                version: SSH_VERSION,
+                version: VERSION,
                 revision: 7,
                 sync_key: Some(new_sync_key()),
                 previous_sync_key: None,
@@ -2580,6 +2597,134 @@ mod tests {
         assert!(open_snapshot_with_identity(forged.as_bytes(), || Ok(path.path().into())).is_err());
     }
 
+    /// A record as keyward 0.2.0 (or sshp) wrote it, at `version`: no
+    /// field from a later schema.
+    fn old_record(version: u32, recipient: &x25519::Recipient) -> serde_json::Value {
+        use sequoia_openpgp::serialize::Serialize as _;
+        use ssh_key::rand_core::OsRng;
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let (public, fingerprint) = public_metadata(key.public_key()).unwrap();
+        let pem = normalized_pem(key).unwrap();
+        let mut record = serde_json::json!({
+            "version": version,
+            "recipient": recipient.to_string(),
+            "config": "Host box\n    HostName box.example\n",
+            "keys": {"box": {
+                "public": public,
+                "fingerprint": fingerprint,
+                "hosts": ["box"],
+                "source": {"type": "age", "pem": pem.as_str()},
+            }},
+        });
+        if version == 1 {
+            record["providers"] = serde_json::json!({"op": {"type": "1password"}});
+            record["keys"]["box"]["source"] =
+                serde_json::json!({"type": "provider", "provider": "op", "reference": "op://v/i"});
+        }
+        if version >= 3 {
+            let (cert, _) = sequoia_openpgp::cert::CertBuilder::new()
+                .add_userid("Old <old@example.invalid>")
+                .add_signing_subkey()
+                .generate()
+                .unwrap();
+            let mut armored = Vec::new();
+            cert.armored().serialize(&mut armored).unwrap();
+            record["gpg"] = serde_json::json!({"release": {
+                "fingerprint": cert.fingerprint().to_hex(),
+                "public": String::from_utf8(armored).unwrap(),
+                "source": {"type": "public"},
+            }});
+        }
+        record
+    }
+
+    #[test]
+    fn released_schemas_open_as_they_are_a_save_writes_v4_and_newer_ones_ask_to_upgrade() {
+        let recipient = x25519::Identity::generate().to_public();
+        for version in 1..=3 {
+            let text = old_record(version, &recipient).to_string();
+            let mut vault: Vault = serde_json::from_str(&text).unwrap();
+            vault.validate().unwrap();
+            assert_eq!((vault.version, vault.revision), (version, 0));
+            assert!(vault.sync_key.is_none());
+            // A save writes this version's schema and fields.
+            vault.schema();
+            vault.revision = vault.next_revision().unwrap();
+            vault.validate().unwrap();
+            let saved: serde_json::Value = serde_json::to_value(&vault).unwrap();
+            assert_eq!(saved["version"], VERSION);
+            assert_eq!(saved["revision"], 1);
+            assert!(saved["sync_key"].is_string());
+            assert_eq!(saved["keys"]["box"]["hosts"], serde_json::json!(["box"]));
+            assert_eq!(saved["gpg"].is_object(), version >= 3);
+        }
+        // OpenPGP records need schema 3 or later, as before.
+        let mut v2 = old_record(3, &recipient);
+        v2["version"] = 2.into();
+        let v2: Vault = serde_json::from_str(&v2.to_string()).unwrap();
+        assert!(v2.validate().is_err());
+        // A newer keyward's vault: an upgrade, whether or not its fields are
+        // known here; anything else is not a vault.
+        let mut newer = old_record(3, &recipient);
+        newer["version"] = 5.into();
+        let parsed: Vault = serde_json::from_str(&newer.to_string()).unwrap();
+        let err = parsed.validate().unwrap_err().to_string();
+        assert!(err.contains("newer keyward (vault schema v5") && err.contains("upgrade kw"));
+        newer["future_field"] = true.into();
+        assert!(serde_json::from_str::<Vault>(&newer.to_string()).is_err());
+        let err = schema_error(&newer.to_string()).to_string();
+        assert!(err.contains("upgrade kw"), "{err}");
+        let mut unknown = old_record(2, &recipient);
+        unknown["future_field"] = true.into();
+        assert_eq!(
+            schema_error(&unknown.to_string()).to_string(),
+            "invalid encrypted vault schema"
+        );
+    }
+
+    #[test]
+    fn released_vaults_decrypt_without_re_encryption() {
+        if !Command::new(env::var_os("KEYWARD_FNOX_BIN").unwrap_or_else(|| "fnox".into()))
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            eprintln!("skipping: fnox is not installed");
+            return;
+        }
+        let identity = x25519::Identity::generate();
+        let path = NamedTempFile::new().unwrap();
+        fs::write(path.path(), identity.to_string().expose_secret()).unwrap();
+        for version in 1..=3 {
+            let record = old_record(version, &identity.to_public()).to_string();
+            let text = toml::to_string(&fake_envelope(record.as_bytes(), &[identity.to_public()]))
+                .unwrap();
+            // Under keyward's record name, and under sshp's.
+            for text in [
+                text.clone(),
+                text.replace("[secrets.KEYWARD_VAULT]", "[secrets.SSHP_VAULT]"),
+            ] {
+                let opened =
+                    open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into()))
+                        .unwrap();
+                assert_eq!(opened.vault.version, version);
+                assert_eq!(opened.vault.keys["box"].hosts, ["box"]);
+            }
+        }
+        let mut newer = old_record(3, &identity.to_public());
+        newer["version"] = 5.into();
+        newer["future_field"] = true.into();
+        let text = toml::to_string(&fake_envelope(
+            newer.to_string().as_bytes(),
+            &[identity.to_public()],
+        ))
+        .unwrap();
+        let err = open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into()))
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("upgrade kw"), "{err:#}");
+    }
+
     #[test]
     fn a_rotation_retires_only_the_key_it_replaces() {
         use ssh_key::rand_core::OsRng;
@@ -2619,7 +2764,7 @@ mod tests {
         assert!(v.finish_rotation("web").is_err());
         assert!(v.has_label("web") && v.has_label("web.new"));
         // A record naming itself is no vault.
-        v.version = KEY_META_VERSION;
+        v.version = VERSION;
         v.validate().unwrap();
         v.keys.get_mut("web").unwrap().replaces = Some(Replaced {
             label: "web".into(),

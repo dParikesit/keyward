@@ -504,7 +504,8 @@ end }
             migrated = run(CLI, "key", "list", env=restore_cfg).stdout
             assert b"external (fnox)\tlegacy-alias" in migrated and b"encrypted in Git (age)" in migrated
             updated = json.loads(run(*vault_fnox, "get", "KEYWARD_VAULT", env=direct_fnox).stdout)
-            assert updated["version"] == 2 and "providers" not in updated
+            # Any save writes the current schema (v4), dropping the unused v1 data.
+            assert updated["version"] == 4 and "providers" not in updated
             assert updated["keys"]["other"]["source"] == {"type":"fnox","secret":"WORK_SSH"}
             assert run(CLI, "host", "export", env=restore_cfg).stdout == expected
             if not args.agent_only:
