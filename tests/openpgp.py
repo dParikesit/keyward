@@ -244,24 +244,25 @@ def main():
         cli("agent", "unlock")
 
         # A key change made here reaches an unlocked agent at once, without
-        # another unlock; a vault changed behind kw's back (pulled, imported)
-        # reaches the agent and the certificate cache only at the next unlock.
+        # another unlock, and so does a vault kw installs (an import, like a
+        # pull): the agent and the certificate cache follow it.
         intruder = generate("Intruder <intruder@example.invalid>")
         before = d / "before-intruder.toml"
         cli("vault", "export", before)
         cli("gpg", "rm", "release", "--yes")
         cli("gpg", "import", "release", "-", data=gpg("--armor", "--export-secret-subkeys", intruder).stdout)
-        swapped, stale = d / "swapped.sig", d / "stale.sig"
+        swapped = d / "swapped.sig"
         cli("gpg", "sign", "--key", "release", "-o", swapped, payload)
         assert intruder.encode() in gpg("--status-fd=1", "--verify", swapped, payload).stdout
-        cli("vault", "import", before, "--yes")
-        cli("gpg", "sign", "--key", "release", "-o", stale, payload)
-        assert intruder.encode() in gpg("--status-fd=1", "--verify", stale, payload).stdout
-        cli("agent", "unlock")  # the restored key has a passphrase: skipped
+        imported = json.loads(cli("vault", "import", before, "--yes", "--json").stdout)
+        assert imported["agent"] == "updated", imported
+        # The restored key has a passphrase: the agent dropped the intruder's
+        # key and holds none for release until it is asked for.
         refused = cli("gpg", "sign", "--key", "release", "-o", d / "x.sig", payload, code=None)
         assert refused.returncode == 3 and b"has a passphrase" in refused.stderr, refused.stderr
         assert answer_prompts([*sign, "-o", d / "restored-here.asc"], env, [prompt], password.encode(),
                               expect_success=True) == 0
+        assert release.encode() in gpg("--status-fd=1", "--verify", d / "restored-here.asc", payload).stdout
 
         # And the CLI checks each signature against the certificate cached at
         # unlock before writing anything, whatever the agent returns.
@@ -335,7 +336,7 @@ def main():
         print("Passed: protected signing subkey skipped at unlock and loaded in a terminal with "
               "bounded passphrase retries, stock GPG both directions, offline verification, "
               "tamper/expiry/revocation rejection, signature file modes, lock during signing "
-              "(protocol and CLI), local key changes reach the agent and outside ones wait for "
+              "(protocol and CLI), key changes and imported vaults reach the agent without an "
               "unlock, CLI refuses signatures not from the certificate cached at unlock, fnox key "
               "check, fresh Git restore")
 
