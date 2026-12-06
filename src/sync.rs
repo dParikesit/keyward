@@ -1077,6 +1077,8 @@ pub struct Pushed {
     /// False when the remote already held this version.
     pub pushed: bool,
     pub changes: Vec<Change>,
+    /// What an unlocked agent did with the resealed working vault.
+    pub agent: crate::agent::Refreshed,
 }
 
 /// Publishes the working vault as the remote's only commit, after
@@ -1152,6 +1154,7 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
             replaced: Some(revision),
             pushed: false,
             changes: Vec::new(),
+            agent: crate::agent::Refreshed::Unchanged,
         });
     }
 
@@ -1255,12 +1258,21 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
         foreign,
     };
     confirm(&plan)?;
-    let bytes = if reseal {
+    let (bytes, agent) = if reseal {
         let sealed = vault::seal_vault(&mine)?.into_bytes();
         vault::write_working(p, &sealed)?;
-        sealed
+        // A new revision of the same entries: the agent marks nothing stale.
+        let agent = vault::follow(
+            p,
+            Some(&mine.gpg),
+            &mine,
+            vault::digest(&sealed),
+            &[],
+            Vec::new(),
+        );
+        (sealed, agent)
     } else {
-        working
+        (working, crate::agent::Refreshed::Unchanged)
     };
     let (commit, blob) = repo.root_commit(&bytes)?;
     let expect = remote.as_ref().map_or("", |tip| tip.commit.as_str());
@@ -1303,6 +1315,7 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
         replaced: plan.replaces,
         pushed: true,
         changes: plan.changes,
+        agent,
     })
 }
 
@@ -1325,6 +1338,8 @@ pub struct Pulled {
     pub changes: Vec<Change>,
     /// The working vault has changes the remote lacks.
     pub unpushed: bool,
+    /// What an unlocked agent did with the new working vault.
+    pub agent: crate::agent::Refreshed,
 }
 
 /// Brings in the remote's latest version: adopts it when there are no
@@ -1370,6 +1385,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
             remote_revision,
             changes: Vec::new(),
             unpushed,
+            agent: crate::agent::Refreshed::Unchanged,
         });
     }
     let theirs_bytes = repo.blob(&remote.blob)?;
@@ -1404,6 +1420,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
             remote_revision: theirs.revision(),
             changes: Vec::new(),
             unpushed,
+            agent: crate::agent::Refreshed::Unchanged,
         });
     }
 
@@ -1494,6 +1511,16 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
             &synced_state(state.as_ref(), &theirs, &remote, &theirs_bytes)?,
         )?;
         vault::remember(&theirs_bytes, &theirs);
+        // Still under the vault lock: an unlocked agent and the OpenPGP
+        // certificate cache get the pulled vault at once.
+        let agent = vault::follow(
+            p,
+            base.as_ref().map(|base| &base.gpg),
+            &theirs,
+            vault::digest(&theirs_bytes),
+            &[],
+            Vec::new(),
+        );
         let changes = match &base {
             None if rekeyed_remote => vec![Change {
                 change: "~",
@@ -1510,6 +1537,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
             remote_revision: theirs.revision(),
             changes,
             unpushed: false,
+            agent,
         });
     };
     let merged = Vault::merge(base.as_ref(), &mine, &theirs, resolve)?;
@@ -1527,6 +1555,14 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
         &synced_state(state.as_ref(), &theirs, &remote, &theirs_bytes)?,
     )?;
     vault::remember(sealed.as_bytes(), &merged);
+    let agent = vault::follow(
+        p,
+        Some(&mine.gpg),
+        &merged,
+        vault::digest(sealed.as_bytes()),
+        &[],
+        Vec::new(),
+    );
     Ok(Pulled {
         result: "merged",
         commit: remote.commit,
@@ -1534,6 +1570,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
         remote_revision: theirs.revision(),
         changes: merged.changes_since(Some(&theirs)),
         unpushed: true,
+        agent,
     })
 }
 
@@ -1828,6 +1865,8 @@ pub struct Rekeyed {
     pub revision: u64,
     /// The recipient it was encrypted to before.
     pub previous: String,
+    /// What an unlocked agent did with the re-encrypted vault.
+    pub agent: crate::agent::Refreshed,
 }
 
 /// Re-encrypts the working vault (as a new revision) and this machine's
@@ -1889,9 +1928,18 @@ pub fn rekey(
         })?;
     }
     vault::remember(sealed.as_bytes(), &mine);
+    let agent = vault::follow(
+        p,
+        Some(&mine.gpg),
+        &mine,
+        vault::digest(sealed.as_bytes()),
+        &[],
+        Vec::new(),
+    );
     Ok(Rekeyed {
         recipient: recipient.to_string(),
         revision: mine.revision(),
         previous,
+        agent,
     })
 }

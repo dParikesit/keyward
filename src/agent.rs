@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
-pub(crate) use openpgp::{gpg_sign, gpg_update};
+pub(crate) use openpgp::gpg_sign;
 use serde::Serialize;
 use ssh_key::{PrivateKey, PublicKey, private::KeypairData};
 use std::{
@@ -78,11 +78,16 @@ const STATUS: u8 = 1;
 const STOP: u8 = 2;
 const UNLOCK: u8 = 3;
 const LOCK: u8 = 4;
-// 7 was the OpenPGP signing request of agents that loaded keys on first use.
+// Control requests. 5 and 6 are never requests (they are the FAILURE and
+// SUCCESS reply codes). 7 was keyward 0.2.0's OpenPGP signing request, which
+// loaded keys on first use; it is never reused, so a 0.2.0 agent answers the
+// requests below with "unsupported control request" and kw asks to restart
+// it.
 const GPG_SIGN: u8 = 8;
-const GPG_UPDATE: u8 = 9;
-/// An unlock snapshot for an agent that is already unlocked; see `refresh`.
-const REFRESH: u8 = 10;
+/// A snapshot for an agent that is already unlocked; see `refresh`.
+const REFRESH: u8 = 9;
+/// How often `unlock` reads the vault again when it changed meanwhile.
+const UNLOCK_ATTEMPTS: usize = 3;
 
 #[derive(Subcommand)]
 pub enum AgentCommand {
@@ -184,52 +189,60 @@ pub fn unlock(p: &Paths) -> Result<String> {
         connect(&control)?.is_some(),
         Exit::locked("agent is not running; start it first")
     );
-    // Never give passphrases to the daemon. Only the decrypted snapshot
-    // travels over the authenticated local socket. Provider resolution
-    // can prompt indefinitely, so do not hold a connection during it.
-    let (config, keys, gpg, revision) = vault::unlock_material(p)?;
     let ui = crate::ui::Ui::new(false, false);
-    let snapshot = crate::gpg::unlock_snapshot(&gpg, revision, &ui)?;
-    let payload = encode_unlock(&config, &keys, &snapshot)?;
-    drop(keys);
-    drop(snapshot);
-    // Prompts are over. OpenPGP key changes wait until the agent has this
-    // snapshot, so the certificate cache never ends up older than the
-    // vault; a broken settings directory never blocks SSH.
-    let order = crate::gpg::order_lock()
-        .map_err(|e| eprintln!("warning: the OpenPGP certificate cache was not updated ({e:#})"))
-        .ok();
-    if order.is_some() {
-        crate::gpg::cache_unlocked(p, &gpg, &revision);
-    }
-    drop(gpg);
-    let mut socket =
-        connect(&control)?.ok_or_else(|| Exit::locked("agent stopped while unlocking"))?;
-    deadlines(&socket, UNLOCK_TIMEOUT)?;
-    send_frame(&mut socket, &payload)?;
-    drop(payload);
-    // Matches parse_unlock's error text exactly as an older agent
-    // sends it; keep that error free of added context.
-    control_reply(&mut socket).map_err(|e| {
-        if [
-            "trailing data in unlock request",
-            "invalid OpenPGP section in unlock request",
-        ]
-        .contains(&e.to_string().as_str())
-        {
-            e.context(
-                "the running agent is older than this kw; restart it (kw agent stop, then kw \
-                 agent start)",
-            )
-        } else {
-            e
+    for _ in 0..UNLOCK_ATTEMPTS {
+        // Never give passphrases to the daemon. Only the decrypted snapshot
+        // travels over the authenticated local socket. Provider resolution
+        // and passphrases can take indefinitely, so neither a connection nor
+        // the vault lock is held during them.
+        let (config, keys, gpg, digest) = vault::unlock_material(p)?;
+        let snapshot = crate::gpg::unlock_snapshot(&gpg, digest, &ui)?;
+        let payload = encode_unlock(&config, &keys, &snapshot)?;
+        drop(keys);
+        drop(snapshot);
+        // Prompts are over. Vault changes refresh the agent under the vault
+        // lock; so does this unlock, and only with the vault as it is now:
+        // a change saved meanwhile (whose refresh found the agent locked)
+        // is never undone by this older snapshot.
+        let _lock = p.lock_repo()?;
+        if vault::working_digest(p)? != digest {
+            eprintln!("The vault changed while unlocking; reading it again.");
+            continue;
         }
-    })
+        crate::gpg::write_cache(&gpg, &digest);
+        drop(gpg);
+        let mut socket =
+            connect(&control)?.ok_or_else(|| Exit::locked("agent stopped while unlocking"))?;
+        deadlines(&socket, UNLOCK_TIMEOUT)?;
+        send_frame(&mut socket, &payload)?;
+        drop(payload);
+        // Matches parse_unlock's error text exactly as an older agent
+        // sends it; keep that error free of added context.
+        return control_reply(&mut socket).map_err(|e| {
+            if [
+                "trailing data in unlock request",
+                "invalid OpenPGP section in unlock request",
+            ]
+            .contains(&e.to_string().as_str())
+            {
+                e.context(OLDER_AGENT)
+            } else {
+                e
+            }
+        });
+    }
+    bail!("the vault kept changing while unlocking; run kw agent unlock again")
 }
 
-/// What a running agent did with a host or key change.
+/// What kw says about a running agent that predates a request it sends.
+const OLDER_AGENT: &str =
+    "the running agent is older than this kw; restart it (kw agent stop, then kw agent start)";
+
+/// What a running agent did with a vault change.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refreshed {
+    /// Nothing was saved, so the agent was not asked.
+    Unchanged,
     /// It was unlocked and now holds the new snapshot (this many identities).
     Updated(usize),
     /// It is locked: the change applies at the next unlock.
@@ -242,9 +255,10 @@ pub enum Refreshed {
 }
 
 impl Refreshed {
-    /// The state for `--json`: updated, locked, not_running or failed.
+    /// The state for `--json`: unchanged, updated, locked, not_running or failed.
     pub fn name(&self) -> &'static str {
         match self {
+            Self::Unchanged => "unchanged",
             Self::Updated(_) => "updated",
             Self::Locked => "locked",
             Self::NotRunning => "not_running",
@@ -253,13 +267,22 @@ impl Refreshed {
     }
 }
 
+/// In JSON, the state's name (`name`).
+impl Serialize for Refreshed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 /// Brings an unlocked agent up to a vault change this process just saved,
-/// from the decrypted vault it already holds: no passphrase is asked again.
-/// The agent applies it only while unlocked, adds keys it does not hold yet
-/// and drops keys the vault no longer has; keys kept in fnox are not
-/// resolved again (the agent keeps the ones it holds). The idle timer and
-/// machine-lock state carry over: a refresh never extends an unlock. A
-/// locked or stopped agent stays as it is.
+/// from the decrypted vault it already holds: no passphrase is asked again
+/// (see `vault::follow`, which callers use). The agent applies it only while
+/// unlocked: it adds SSH keys it does not hold yet and drops keys the vault
+/// no longer has (keys kept in fnox are not resolved again: it keeps the
+/// ones it holds), replaces the managed configuration, and takes the vault's
+/// OpenPGP keys, keeping the signing keys it holds that can still sign. The
+/// idle timer and machine-lock state carry over: a refresh never extends an
+/// unlock. A locked or stopped agent stays as it is.
 pub fn refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Refreshed {
     match try_refresh(p, snapshot) {
         Ok(refreshed) => refreshed,
@@ -267,24 +290,23 @@ pub fn refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Refreshed {
     }
 }
 
+/// Whether an agent answers on the control socket (it may be locked).
+pub(crate) fn reachable(p: &Paths) -> bool {
+    connect(&p.runtime.join(CONTROL_SOCKET)).is_ok_and(|socket| socket.is_some())
+}
+
 fn try_refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Result<Refreshed> {
     let Some(mut socket) = connect(&p.runtime.join(CONTROL_SOCKET))? else {
         return Ok(Refreshed::NotRunning);
     };
     disable_core_dumps()?;
-    // OpenPGP keys follow key changes through GPG_UPDATE; a refresh keeps
-    // the ones the agent holds.
-    let no_gpg = crate::gpg::Snapshot {
-        revision: [0; 32],
-        entries: Vec::new(),
-    };
-    let payload = encode_snapshot(REFRESH, &snapshot.config, &snapshot.keys, &no_gpg)?;
+    let payload = encode_snapshot(REFRESH, &snapshot.config, &snapshot.keys, &snapshot.gpg)?;
     deadlines(&socket, REFRESH_TIMEOUT)?;
     send_frame(&mut socket, &payload)?;
     drop(payload);
     let reply = control_reply(&mut socket).map_err(|e| {
         if e.to_string() == "unsupported control request" {
-            e.context("the running agent is older than this kw; restart it (kw agent stop, then kw agent start)")
+            e.context(OLDER_AGENT)
         } else {
             e
         }
@@ -1007,8 +1029,8 @@ impl Server {
     }
 
     fn status(&self) -> Result<String> {
-        // Only to mark cached OpenPGP signers of an older vault revision.
-        let revision = vault::revision(&self.paths).ok();
+        // Only to mark OpenPGP signers loaded from an older vault.
+        let digest = vault::working_digest(&self.paths).ok();
         let mut state = self.state.write().unwrap();
         if state
             .unlocked
@@ -1027,7 +1049,7 @@ impl Server {
             state
                 .unlocked
                 .as_ref()
-                .map(|u| u.gpg.describe(revision))
+                .map(|u| u.gpg.describe(digest))
                 .unwrap_or_default()
         ))
     }
@@ -1106,11 +1128,13 @@ impl Server {
         let mut backend = self.backend()?;
         let held = &state.unlocked.as_ref().expect("unlocked").types;
         let mut next = reload_snapshot(&self.paths, &mut backend, request, held)?;
-        let old = state.unlocked.take().expect("unlocked");
+        let mut old = state.unlocked.take().expect("unlocked");
         next.ticket = old.ticket;
         next.activity = old.activity;
-        // OpenPGP keys follow key changes through GPG_UPDATE.
-        next.gpg = old.gpg;
+        // The vault's OpenPGP keys now, with the signing keys the agent
+        // holds that can still sign under them.
+        let vault_keys = std::mem::take(&mut next.gpg);
+        next.gpg = std::mem::take(&mut old.gpg).refresh(vault_keys);
         let gone: Vec<Vec<u8>> = old
             .types
             .into_keys()
@@ -1139,7 +1163,6 @@ fn control_client(mut socket: UnixStream, server: &Server) -> Result<()> {
     }
     let (result, stop) = match (*op, data.is_empty()) {
         (STATUS, true) => (server.status(), false),
-        (GPG_UPDATE, false) => (openpgp::serve_update(server, data), false),
         (UNLOCK, false) => (
             server
                 .unlock(&mut server.state.write().unwrap(), data)
@@ -1739,7 +1762,7 @@ mod tests {
 
     fn no_gpg() -> crate::gpg::Snapshot {
         crate::gpg::Snapshot {
-            revision: [0; 32],
+            digest: [0; 32],
             entries: Vec::new(),
         }
     }
@@ -1797,7 +1820,7 @@ mod tests {
         let pinned = cert.clone().strip_secret_key_material();
         let unlocked = crate::gpg::unlock_signers(cert, &pinned, &mut |_| bail!("unprotected"))?;
         let gpg = crate::gpg::Snapshot {
-            revision: [1; 32],
+            digest: [1; 32],
             entries: vec![crate::gpg::AgentEntry {
                 label: "release".into(),
                 cert: unlocked.cert,

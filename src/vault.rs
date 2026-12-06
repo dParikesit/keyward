@@ -863,19 +863,21 @@ pub fn load(p: &Paths) -> Result<Vault> {
     Ok(snapshot_file(&working(p)?)?.1.vault)
 }
 
-/// Cheap cache key for lazy OpenPGP loads; no decryption or fnox lookup.
-pub(crate) fn revision(p: &Paths) -> Result<[u8; 32]> {
+/// The SHA-256 digest of the working vault's ciphertext: tells whether the
+/// vault changed (since an unlock, say) without decrypting it. Not to be
+/// confused with the revision, the save counter inside the vault.
+pub(crate) fn working_digest(p: &Paths) -> Result<[u8; 32]> {
     let bytes = read_regular(&working(p)?, MAX_VAULT, "encrypted vault", false)?;
     Ok(digest(&bytes))
 }
 
-fn digest(ciphertext: &[u8]) -> [u8; 32] {
+pub(crate) fn digest(ciphertext: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(ciphertext).into()
 }
 
-/// Decrypt the vault, with the revision of exactly the ciphertext decrypted.
-pub(crate) fn load_revision(p: &Paths) -> Result<(Vault, [u8; 32])> {
+/// Decrypts the vault, with the digest of exactly the ciphertext decrypted.
+pub(crate) fn load_with_digest(p: &Paths) -> Result<(Vault, [u8; 32])> {
     let (bytes, snapshot) = snapshot_file(&working(p)?)?;
     Ok((snapshot.vault, digest(&bytes)))
 }
@@ -888,19 +890,21 @@ pub fn edit_config(p: &Paths, f: impl FnOnce(&mut String) -> Result<()>) -> Resu
     mutate(p, |vault| f(&mut vault.config))
 }
 
+/// Applies `f` to the working vault and saves it as the next revision. Like
+/// every save, it brings an unlocked agent and this machine's OpenPGP
+/// certificate cache up to date (see `follow`).
 pub(crate) fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
-    save(p, f, |_| {})
+    save(p, &[], |vault, _| f(vault)).map(drop)
 }
 
-/// Like `mutate`, for SSH host and key changes: returns what `f` returned
-/// and what an unlocked agent did with the saved vault (see
-/// `agent::refresh`), which it gets without the vault being decrypted
-/// again.
+/// Like `mutate`, for commands that report what the agent did: returns what
+/// `f` returned and what an unlocked agent did with the saved vault, which it
+/// gets without the vault being decrypted again.
 pub(crate) fn change<T>(
     p: &Paths,
     f: impl FnOnce(&mut Vault) -> Result<T>,
 ) -> Result<(T, Refreshed)> {
-    change_providing(p, &[], f)
+    save(p, &[], |vault, _| f(vault))
 }
 
 /// Like `change`; the agent also gets the private halves of `keys`, which
@@ -911,48 +915,76 @@ pub(crate) fn change_providing<T>(
     keys: &[&PrivateKey],
     f: impl FnOnce(&mut Vault) -> Result<T>,
 ) -> Result<(T, Refreshed)> {
-    let mut out = None;
-    let mut refreshed = None;
-    save(
-        p,
-        |vault| {
-            out = Some(f(vault)?);
-            Ok(())
-        },
-        |vault| {
-            // Still under the vault lock: agents get changes in the order
-            // they were saved, never an older snapshot after a newer one.
-            let mut snapshot = vault.agent_snapshot();
-            let provided = keys.iter().try_for_each(|key| snapshot.provide(key));
-            refreshed = Some(match provided {
-                Ok(()) => crate::agent::refresh(p, &snapshot),
-                Err(e) => Refreshed::Failed(format!("{e:#}")),
-            });
-        },
-    )?;
-    Ok((
-        out.expect("set by save"),
-        refreshed.expect("set after saving"),
-    ))
+    save(p, keys, |vault, _| f(vault))
 }
 
-/// Applies `f` to the working vault, saves it, and runs `after` with the
-/// saved vault before the vault lock is released.
-fn save(
+/// Like `change`, for OpenPGP key changes: `f` also lists the keys it added
+/// or changed, with their unlocked secret keys when it has them, which the
+/// agent then gets without a passphrase.
+pub(crate) fn change_keys<T>(
     p: &Paths,
-    f: impl FnOnce(&mut Vault) -> Result<()>,
-    after: impl FnOnce(&Vault),
-) -> Result<()> {
+    f: impl FnOnce(&mut Vault, &mut Vec<crate::gpg::Changed>) -> Result<T>,
+) -> Result<(T, Refreshed)> {
+    save(p, &[], f)
+}
+
+/// Applies `f` to the working vault and saves it as the next revision; then,
+/// still under the vault lock, brings an unlocked agent and the certificate
+/// cache up to the saved vault (`follow`).
+fn save<T>(
+    p: &Paths,
+    keys: &[&PrivateKey],
+    f: impl FnOnce(&mut Vault, &mut Vec<crate::gpg::Changed>) -> Result<T>,
+) -> Result<(T, Refreshed)> {
     let _lock = p.lock_repo()?;
     let path = working(p)?;
     let (_, mut snapshot) = snapshot_file(&path)?;
     forget();
-    f(&mut snapshot.vault)?;
+    let before = snapshot.vault.gpg.clone();
+    let mut changed = Vec::new();
+    let out = f(&mut snapshot.vault, &mut changed)?;
     snapshot.vault.schema();
     snapshot.vault.revision = snapshot.vault.next_revision()?;
-    atomic_write(&path, seal(&snapshot)?.as_bytes(), true)?;
-    after(&snapshot.vault);
-    Ok(())
+    let sealed = seal(&snapshot)?;
+    atomic_write(&path, sealed.as_bytes(), true)?;
+    let refreshed = follow(
+        p,
+        Some(&before),
+        &snapshot.vault,
+        digest(sealed.as_bytes()),
+        keys,
+        changed,
+    );
+    Ok((out, refreshed))
+}
+
+/// Brings an unlocked agent and this machine's OpenPGP certificate cache up
+/// to `vault`, just written as the working vault (its ciphertext has
+/// `digest`), from the plaintext this process holds: nothing is decrypted
+/// or asked again. The caller holds the vault lock, so the agent and the
+/// cache follow vault changes in the order they were saved, never an older
+/// one after a newer one. `before`: the OpenPGP records it replaced, if
+/// known (the cache is only rewritten when they differ). `keys` and `gpg`:
+/// private keys this process holds that the agent may lack (see
+/// `AgentSnapshot`). A locked or stopped agent stays as it is.
+pub(crate) fn follow(
+    p: &Paths,
+    before: Option<&BTreeMap<String, crate::gpg::Record>>,
+    vault: &Vault,
+    digest: [u8; 32],
+    keys: &[&PrivateKey],
+    gpg: Vec<crate::gpg::Changed>,
+) -> Refreshed {
+    if crate::gpg::cache_differs(before, &vault.gpg) {
+        crate::gpg::write_cache(&vault.gpg, &digest);
+    }
+    if !crate::agent::reachable(p) {
+        return Refreshed::NotRunning;
+    }
+    match vault.agent_snapshot(digest, keys, gpg) {
+        Ok(snapshot) => crate::agent::refresh(p, &snapshot),
+        Err(e) => Refreshed::Failed(format!("{e:#}")),
+    }
 }
 
 pub(crate) fn valid_label(label: &str) -> bool {
@@ -1573,11 +1605,17 @@ impl Vault {
         Ok((removed, info))
     }
 
-    /// What the agent needs after a change: the configuration and every key
-    /// (private material only for keys stored in the vault; the agent keeps
-    /// what it holds of the others).
-    fn agent_snapshot(&self) -> AgentSnapshot {
-        let keys = self
+    /// What the agent needs after a change: the configuration, every key
+    /// (private material for keys stored in the vault and for `provided`
+    /// keys; the agent keeps what it holds of the others) and every OpenPGP
+    /// key that can sign (see `gpg::refresh_snapshot`).
+    fn agent_snapshot(
+        &self,
+        digest: [u8; 32],
+        provided: &[&PrivateKey],
+        gpg: Vec<crate::gpg::Changed>,
+    ) -> Result<AgentSnapshot> {
+        let mut keys: Vec<Identity> = self
             .keys
             .values()
             .map(|key| Identity {
@@ -1591,10 +1629,19 @@ impl Vault {
                 hosts: key.hosts.clone(),
             })
             .collect();
-        AgentSnapshot {
+        for key in provided {
+            let fingerprint = fingerprint(key)?;
+            for identity in &mut keys {
+                if identity.fingerprint == fingerprint && identity.pem.is_empty() {
+                    identity.pem = normalized_pem((*key).clone())?;
+                }
+            }
+        }
+        Ok(AgentSnapshot {
             config: self.config.clone(),
             keys,
-        }
+            gpg: crate::gpg::refresh_snapshot(&self.gpg, digest, gpg)?,
+        })
     }
 }
 
@@ -1611,25 +1658,14 @@ pub(crate) enum PrivateView<'a> {
     },
 }
 
-/// The vault state an unlocked agent follows after a host or key change.
+/// The vault state an unlocked agent follows after a change: like an unlock
+/// snapshot, except that an empty `pem` means "keep the key the agent
+/// holds", and OpenPGP entries keep the signing keys the agent holds that
+/// can still sign under their certificate.
 pub struct AgentSnapshot {
     pub config: String,
-    /// An empty `pem` means: keep the key the agent already holds.
     pub keys: Vec<Identity>,
-}
-
-impl AgentSnapshot {
-    /// Hands the agent the private half of a key this process holds (one
-    /// just resolved from fnox, say), so it need not hold it already.
-    pub fn provide(&mut self, key: &PrivateKey) -> Result<()> {
-        let fingerprint = fingerprint(key)?;
-        for identity in &mut self.keys {
-            if identity.fingerprint == fingerprint && identity.pem.is_empty() {
-                identity.pem = normalized_pem(key.clone())?;
-            }
-        }
-        Ok(())
-    }
+    pub(crate) gpg: crate::gpg::Snapshot,
 }
 
 /// Fails with exit code 2 unless `comment` fits a public key line.
@@ -2077,7 +2113,7 @@ fn normalized_pem(mut key: PrivateKey) -> Result<Zeroizing<String>> {
 }
 
 /// SSH configuration and keys, the OpenPGP records (resolved by the caller:
-/// a missing GPG secret never blocks SSH), and the revision of the vault
+/// a missing GPG secret never blocks SSH), and the digest of the vault
 /// ciphertext they come from.
 #[allow(clippy::type_complexity)]
 pub(crate) fn unlock_material(
@@ -2092,8 +2128,8 @@ pub(crate) fn unlock_material(
         Vault {
             config, keys, gpg, ..
         },
-        revision,
-    ) = load_revision(p)?;
+        digest,
+    ) = load_with_digest(p)?;
     forget();
     let keys = keys
         .into_iter()
@@ -2102,7 +2138,7 @@ pub(crate) fn unlock_material(
                 .with_context(|| format!("could not unlock key {name}"))
         })
         .collect::<Result<_>>()?;
-    Ok((config, keys, gpg, revision))
+    Ok((config, keys, gpg, digest))
 }
 
 /// Writes an encrypted, validated copy of the working vault; `-` is stdout.
@@ -2138,6 +2174,8 @@ pub struct Imported {
     /// Why the current vault could not be compared, if it exists but cannot
     /// be opened.
     pub unreadable: Option<String>,
+    /// What an unlocked agent did with the installed vault.
+    pub agent: Refreshed,
 }
 
 /// Validates an encrypted vault file (`-` is stdin) with this machine's
@@ -2182,16 +2220,26 @@ pub fn import(
         },
     };
     forget();
-    let imported = Imported {
+    let mut imported = Imported {
         revision: new.revision,
         replaced: old.as_ref().map(|old| old.revision),
         changes: new.changes_since(old.as_ref()),
         unreadable,
+        agent: Refreshed::Unchanged,
     };
     if current.is_some() {
         confirm(&imported)?;
     }
     atomic_write(&path, &bytes, true)?;
+    // Still under the vault lock, like every save.
+    imported.agent = follow(
+        p,
+        old.as_ref().map(|old| &old.gpg),
+        &new,
+        digest(&bytes),
+        &[],
+        Vec::new(),
+    );
     Ok(imported)
 }
 

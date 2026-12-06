@@ -1028,6 +1028,8 @@ fn push(p: &Paths, ui: &Ui, yes: bool, replace_unverified: bool) -> Result<()> {
         }
     })?;
     vault::forget();
+    // A push changes no entry; only a failure to follow it is worth saying.
+    super::pubkey::agent_warning(&pushed.agent);
     let url = sync::origin(p)?.unwrap_or_default();
     let name = sync::remote_name(&url);
     ui.emit(&pushed, |out| {
@@ -1129,11 +1131,13 @@ fn pull(p: &Paths, ui: &Ui, prefer: Option<Prefer>, identity: Option<&Path>) -> 
                 "✓ Merged as v{}. Run `kw vault push` to publish it.",
                 pulled.revision
             )?;
-            write!(out, "{}", change_lines(&pulled.changes, 30))
+            write!(out, "{}", change_lines(&pulled.changes, 30))?;
+            super::pubkey::report_agent(ui, out, &pulled.agent, None)
         }
         "updated" => {
             writeln!(out, "✓ Updated to v{} from {name}", pulled.revision)?;
-            write!(out, "{}", change_lines(&pulled.changes, 30))
+            write!(out, "{}", change_lines(&pulled.changes, 30))?;
+            super::pubkey::report_agent(ui, out, &pulled.agent, None)
         }
         _ if pulled.unpushed => writeln!(
             out,
@@ -1293,6 +1297,7 @@ fn import(p: &Paths, ui: &Ui, file: Option<PathBuf>, yes: bool) -> Result<()> {
         revision: u64,
         replaced: Option<u64>,
         changes: &'a [Change],
+        agent: &'a agent::Refreshed,
     }
     let report = Imported {
         repository: &p.repo,
@@ -1300,6 +1305,7 @@ fn import(p: &Paths, ui: &Ui, file: Option<PathBuf>, yes: bool) -> Result<()> {
         revision: imported.revision,
         replaced: imported.replaced,
         changes: &imported.changes,
+        agent: &imported.agent,
     };
     ui.emit(&report, |out| {
         writeln!(
@@ -1307,7 +1313,8 @@ fn import(p: &Paths, ui: &Ui, file: Option<PathBuf>, yes: bool) -> Result<()> {
             "Installed {} (v{}) as the working vault",
             file.display(),
             imported.revision
-        )
+        )?;
+        super::pubkey::report_agent(ui, out, &imported.agent, None)
     })
 }
 
@@ -1363,13 +1370,17 @@ fn rekey(
         revision: u64,
         age_key_file: &'a Path,
         created_age_key: bool,
+        agent: &'a agent::Refreshed,
     }
+    // A rekey changes no entry; only a failure to follow it is worth saying.
+    super::pubkey::agent_warning(&rekeyed.agent);
     let report = Report {
         recipient: &rekeyed.recipient,
         previous: &rekeyed.previous,
         revision: rekeyed.revision,
         age_key_file: key.path(),
         created_age_key: matches!(key, KeyChoice::New(..)),
+        agent: &rekeyed.agent,
     };
     ui.emit(&report, |out| {
         writeln!(

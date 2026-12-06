@@ -5,20 +5,25 @@
 //! of every vault key into it (the client resolves fnox and passphrases) and
 //! writes their public certificates to a cache on this machine ([`cache`]).
 //! A signature then needs neither the vault nor a prompt, and is checked
-//! against the cached certificate before anything is written. Commands that
-//! add or change keys bring the cache and an unlocked agent up to date.
+//! against the cached certificate before anything is written. Every vault
+//! change (a key change, a pull, an import) brings the cache and an unlocked
+//! agent up to date.
 mod cache;
 mod keys;
 mod load;
 mod select;
 pub mod status;
 
-pub(crate) use cache::{Known, config_dir, lock as order_lock};
+pub(crate) use cache::{Known, config_dir};
 pub use keys::{
     Algo, Expiry, NewKey, NewSubkey, Revoked, generate, revoke, subkey_new, subkey_revoke,
     subkey_use, user_id,
 };
-pub(crate) use load::{AgentEntry, Snapshot, Update, cache_unlocked, unlock_snapshot};
+#[cfg(test)]
+pub(crate) use load::AgentEntry;
+pub(crate) use load::{
+    Changed, Snapshot, cache_differs, refresh_snapshot, unlock_snapshot, write_cache,
+};
 pub use select::Chosen;
 
 use crate::{
@@ -391,29 +396,28 @@ fn register(
     Ok(info)
 }
 
-/// Changes the vault's OpenPGP records with `f`, then brings this machine's
-/// certificate cache and an unlocked agent up to date with the keys `f`
-/// reports as changed (removed when no longer in the vault).
+/// Changes the vault's OpenPGP records with `f`. Like every vault change,
+/// the save brings this machine's certificate cache and an unlocked agent up
+/// to date, still under the vault lock; the keys `f` reports as changed
+/// reach the agent with the secret keys `f` has (a new key or subkey).
 fn edit<T>(
     p: &Paths,
     f: impl FnOnce(&mut BTreeMap<String, Record>) -> Result<(T, Vec<load::Changed>)>,
 ) -> Result<T> {
-    // Decrypt before taking the order lock: a protected identity's prompt
+    // Decrypt before taking the vault lock: a protected identity's prompt
     // must not hold up other commands (the edit reuses this decryption).
     vault::load(p)?;
-    let order = cache::lock()
-        .map_err(|e| eprintln!("warning: OpenPGP changes are not ordered or cached ({e:#})"))
-        .ok();
-    let before = vault::revision(p).ok();
-    let mut done = None;
-    vault::mutate(p, |v| {
+    let (value, refreshed) = vault::change_keys(p, |v, provided| {
         let (value, changed) = f(&mut v.gpg)?;
-        done = Some((value, changed, v.gpg.clone()));
-        Ok(())
+        provided.extend(changed);
+        Ok(value)
     })?;
-    let (value, changed, records) = done.expect("set by mutate");
-    load::after_change(p, &records, changed, before);
-    drop(order);
+    if let agent::Refreshed::Failed(reason) = &refreshed {
+        eprintln!(
+            "warning: the vault changed, but the agent was not updated ({reason}); run kw agent \
+             unlock"
+        );
+    }
     Ok(value)
 }
 
@@ -845,13 +849,13 @@ pub fn agent_holds(p: &Paths, chosen: &Chosen) -> Result<Option<String>> {
 
 /// Loads `chosen`'s signing keys into the agent from the vault, asking
 /// `passphrase` for a protected key: for a key that was skipped at unlock.
+/// The agent gets the whole vault as it is now, like after a vault change.
 pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Result<()> {
-    let (mut vault, revision) = vault::load_revision(p)?;
+    let (vault, digest) = vault::load_with_digest(p)?;
     vault::forget();
-    let records = vault.gpg.clone();
     let record = vault
         .gpg
-        .remove(&chosen.label)
+        .get(&chosen.label)
         .ok_or_else(|| unknown(&chosen.label))?;
     ensure!(
         record.fingerprint == chosen.cert.fingerprint().to_hex(),
@@ -872,22 +876,22 @@ pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Re
                 .unwrap_or("its signing key is not available")
         )));
     }
-    // Prompts are over: order with key changes and unlocks.
-    let _order = cache::lock()?;
+    let unlocked = parse(&unlocked.cert)?;
+    // Prompts are over. Under the vault lock, like every refresh: the agent
+    // gets this vault only while it is still the working vault.
+    let _lock = p.lock_repo()?;
     ensure!(
-        vault::revision(p)? == revision,
+        vault::working_digest(p)? == digest,
         "the vault changed while loading OpenPGP key {}; try again",
         chosen.label
     );
-    cache::write(&records, &revision)?;
-    let entry = AgentEntry {
-        label: chosen.label.clone(),
-        cert: unlocked.cert,
-        note: unlocked.note.unwrap_or_default(),
-    };
-    match agent::gpg_update(p, &revision, &revision, &[Update::Merge(entry)])? {
-        Some(_) => Ok(()),
-        None => bail!(Exit::locked("keyward agent is locked; run kw agent unlock")),
+    let changed = vec![load::Changed::new(&chosen.label, Some(unlocked))];
+    match vault::follow(p, Some(&vault.gpg), &vault, digest, &[], changed) {
+        agent::Refreshed::Updated(_) => Ok(()),
+        agent::Refreshed::Locked | agent::Refreshed::NotRunning | agent::Refreshed::Unchanged => {
+            bail!(Exit::locked("keyward agent is locked; run kw agent unlock"))
+        }
+        agent::Refreshed::Failed(reason) => bail!("{reason}"),
     }
 }
 

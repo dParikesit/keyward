@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -84,8 +84,24 @@ impl Paths {
 
     /// A lock beside the repository works even before a clone exists. Closing it
     /// releases flock; never unlink a live lock (that would split the lock domain).
+    ///
+    /// It is the one lock that orders vault changes: every write of the
+    /// working vault (an edit, a pull, an import, a rekey), and the agent
+    /// refresh and certificate cache update that follow it, happen while it
+    /// is held, as does handing an unlock's snapshot to the agent. Nothing
+    /// holding it waits for another lock. A busy lock is waited for with a
+    /// notice.
     pub fn lock_repo(&self) -> Result<File> {
-        lock_file(&self.repo_lock()?)
+        let file = open_lock(&self.repo_lock()?)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                eprintln!("Waiting for another kw command that is using the vault…");
+                file.lock().context("acquire exclusive lock")?;
+            }
+            Err(TryLockError::Error(e)) => return Err(e).context("acquire exclusive lock"),
+        }
+        Ok(file)
     }
 
     fn repo_lock(&self) -> Result<PathBuf> {

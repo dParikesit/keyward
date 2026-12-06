@@ -251,7 +251,7 @@ pub(crate) fn agent_line(refreshed: &Refreshed, subject: Option<&str>) -> Option
         Refreshed::NotRunning => subject.map(|_| {
             "Agent is not running: `kw agent start`, then `kw agent unlock` to use it".into()
         }),
-        Refreshed::Failed(_) => None,
+        Refreshed::Failed(_) | Refreshed::Unchanged => None,
     }
 }
 

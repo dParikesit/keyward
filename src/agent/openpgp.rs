@@ -3,10 +3,13 @@
 //! `kw agent unlock` sends, after the SSH part of its snapshot, one entry per
 //! vault key that can sign: the label, the pinned certificate carrying the
 //! signing keys the client unlocked, and why any are missing (a passphrase
-//! that was not given, an unreachable fnox secret). Commands that add or
-//! change keys send entries for those keys (GPG_UPDATE), so an unlocked agent
-//! follows them without another unlock. The agent never reads the vault and
-//! never sees a passphrase or fnox.
+//! that was not given, an unreachable fnox secret). After every vault change
+//! (a key change, a pull, an import) the client sends the same full list in
+//! a REFRESH, without prompts: each entry keeps the signing keys the agent
+//! holds that can still sign under its certificate, and keys the vault no
+//! longer has go. The agent never reads the vault (it only hashes the
+//! ciphertext to mark keys loaded from an older vault) and never sees a
+//! passphrase or fnox.
 //!
 //! A signature request is GPG_SIGN || label || signing key fingerprint. The
 //! agent answers READY if it holds exactly that key for the label, then reads
@@ -16,10 +19,7 @@
 //! No private key or state guard is held by a streaming worker. Only the final
 //! cryptographic operation borrows the current generation's signer.
 use super::*;
-use crate::{
-    error::Exit,
-    gpg::{self, Update},
-};
+use crate::{error::Exit, gpg};
 use pgp::{
     Cert, Fingerprint,
     crypto::{KeyPair, Signer, mpi},
@@ -33,11 +33,10 @@ const CHUNK: usize = 64 * 1024;
 const READY: u8 = 0;
 const DATA: u8 = 1;
 const END: u8 = 0;
-// Marks the OpenPGP section of an unlock request; agents from before
-// GPG_UPDATE reject it as an invalid section.
+// Marks the OpenPGP section of an unlock or refresh request; keyward
+// 0.2.0's agent, which took label-to-fingerprint pins there, rejects it as
+// an invalid section.
 const SECTION: u32 = 0x4B57_4732;
-const REMOVE: u8 = 0;
-const MERGE: u8 = 1;
 const MAX_NOTE: usize = 1024;
 // Leave control worker slots available for lock/stop, even if several signers
 // are waiting on a slow input pipe.
@@ -72,8 +71,9 @@ struct Entry {
     signers: Vec<Loaded>,
     /// Why signing keys are missing, from the client.
     note: String,
-    /// The vault revision it comes from (an unlock, or a key change).
-    revision: [u8; 32],
+    /// The digest of the vault ciphertext it comes from (an unlock or a
+    /// refresh).
+    digest: [u8; 32],
 }
 
 struct Loaded {
@@ -84,7 +84,7 @@ struct Loaded {
 impl Entry {
     /// A certificate whose secret keys, if any, are all unlocked signing
     /// keys that can sign now.
-    fn parse(cert: &[u8], note: &str, revision: [u8; 32]) -> Result<Self> {
+    fn parse(cert: &[u8], note: &str, digest: [u8; 32]) -> Result<Self> {
         let cert = gpg::parse(cert)?;
         let mut keys = Vec::new();
         for ka in cert.keys().secret() {
@@ -111,7 +111,7 @@ impl Entry {
             public,
             signers,
             note: crate::cli::visible(note),
-            revision,
+            digest,
         })
     }
 
@@ -141,12 +141,12 @@ pub(super) struct Keys {
     entries: BTreeMap<String, Entry>,
 }
 
-fn take_revision(data: &mut &[u8]) -> Result<[u8; 32]> {
-    let (revision, rest) = data
+fn take_digest(data: &mut &[u8]) -> Result<[u8; 32]> {
+    let (digest, rest) = data
         .split_at_checked(32)
         .context("truncated OpenPGP request")?;
     *data = rest;
-    Ok(revision.try_into()?)
+    Ok(digest.try_into()?)
 }
 
 fn take_label<'a>(data: &mut &'a [u8]) -> Result<&'a str> {
@@ -156,7 +156,8 @@ fn take_label<'a>(data: &mut &'a [u8]) -> Result<&'a str> {
 }
 
 impl Keys {
-    /// The OpenPGP section of an unlock request, if `data` has one.
+    /// The OpenPGP section of an unlock or refresh request, if `data` has
+    /// one (none: the vault has no key that can sign).
     pub(super) fn parse_section(data: &mut &[u8]) -> Result<Self> {
         let mut keys = Self::default();
         if data.is_empty() {
@@ -166,7 +167,7 @@ impl Keys {
             take_u32(data)? == SECTION as usize,
             "invalid OpenPGP section in unlock request"
         );
-        let revision = take_revision(data)?;
+        let digest = take_digest(data)?;
         let count = take_u32(data)?;
         ensure!(
             count <= MAX_IDENTITIES,
@@ -174,7 +175,7 @@ impl Keys {
         );
         for _ in 0..count {
             let label = take_label(data)?;
-            let entry = Entry::parse(take_string(data)?, take_str(data)?, revision)
+            let entry = Entry::parse(take_string(data)?, take_str(data)?, digest)
                 .with_context(|| format!("OpenPGP key {label}"))?;
             ensure!(
                 keys.entries.insert(label.to_owned(), entry).is_none(),
@@ -184,12 +185,31 @@ impl Keys {
         Ok(keys)
     }
 
+    /// The keys after a refresh: the vault's keys `new`, each keeping the
+    /// signing keys loaded here that can still sign under its certificate
+    /// (`Entry::merge`). Keys the vault no longer has, or that can no longer
+    /// sign, are not in `new`, and go.
+    pub(super) fn refresh(mut self, new: Keys) -> Keys {
+        let entries = new
+            .entries
+            .into_iter()
+            .map(|(label, entry)| {
+                let merged = match self.entries.remove(&label) {
+                    Some(old) => old.merge(entry),
+                    None => entry,
+                };
+                (label, merged)
+            })
+            .collect();
+        Keys { entries }
+    }
+
     /// Public description of the keys, for `agent status`. A key is marked
     /// when the vault changed since the agent got it.
-    pub(super) fn describe(&self, revision: Option<[u8; 32]>) -> String {
+    pub(super) fn describe(&self, digest: Option<[u8; 32]>) -> String {
         let mut text = String::new();
         for (label, entry) in &self.entries {
-            let stale = if revision.is_some_and(|r| r != entry.revision) {
+            let stale = if digest.is_some_and(|d| d != entry.digest) {
                 "; vault changed since unlock"
             } else {
                 ""
@@ -226,10 +246,10 @@ pub(super) fn section_size(snapshot: &gpg::Snapshot) -> usize {
     })
 }
 
-/// Writes the OpenPGP section of an unlock request.
+/// Writes the OpenPGP section of an unlock or refresh request.
 pub(super) fn put_section(out: &mut Vec<u8>, snapshot: &gpg::Snapshot) {
     out.extend(SECTION.to_be_bytes());
-    out.extend(snapshot.revision);
+    out.extend(snapshot.digest);
     out.extend((snapshot.entries.len() as u32).to_be_bytes());
     for entry in &snapshot.entries {
         put_string(out, entry.label.as_bytes());
@@ -315,112 +335,6 @@ pub(crate) fn gpg_sign(
     response(&mut s)
 }
 
-/// Gives a running, unlocked agent `updates` that took the vault from
-/// revision `before` to `after`. `None` when the agent is not running or
-/// locked: it gets all keys at the next unlock anyway.
-pub(crate) fn gpg_update(
-    p: &Paths,
-    before: &[u8; 32],
-    after: &[u8; 32],
-    updates: &[Update],
-) -> Result<Option<String>> {
-    if updates.is_empty() {
-        return Ok(None);
-    }
-    disable_core_dumps()?;
-    let Some(mut s) = connect(&p.runtime.join(CONTROL_SOCKET))? else {
-        return Ok(None);
-    };
-    let mut request = Zeroizing::new(vec![GPG_UPDATE]);
-    request.extend(before);
-    request.extend(after);
-    request.extend((updates.len() as u32).to_be_bytes());
-    for update in updates {
-        match update {
-            Update::Remove(label) => {
-                request.push(REMOVE);
-                put_string(&mut request, label.as_bytes());
-            }
-            Update::Merge(entry) => {
-                request.push(MERGE);
-                put_string(&mut request, entry.label.as_bytes());
-                put_string(&mut request, &entry.cert);
-                put_string(&mut request, entry.note.as_bytes());
-            }
-        }
-    }
-    ensure!(request.len() <= MAX_CONTROL, "OpenPGP update is too large");
-    deadlines(&s, UNLOCK_TIMEOUT)?;
-    send_frame(&mut s, &request)?;
-    match response(&mut s) {
-        Ok(reply) => Ok(Some(String::from_utf8_lossy(&reply).into_owned())),
-        Err(e) if crate::error::code(&e) == crate::error::Code::Locked => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Applies a GPG_UPDATE request to an unlocked agent. Keys that were current
-/// before the change stay current after it; changed keys get the new
-/// revision.
-pub(super) fn serve_update(server: &Server, mut data: &[u8]) -> Result<String> {
-    let before = take_revision(&mut data)?;
-    let revision = take_revision(&mut data)?;
-    let count = take_u32(&mut data)?;
-    ensure!(count <= MAX_IDENTITIES, "too many OpenPGP updates");
-    // Parse (and check every key) before taking the state lock.
-    let mut updates = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (&kind, rest) = data.split_first().context("truncated OpenPGP update")?;
-        data = rest;
-        let label = take_label(&mut data)?.to_owned();
-        let entry = match kind {
-            REMOVE => None,
-            MERGE => Some(
-                Entry::parse(take_string(&mut data)?, take_str(&mut data)?, revision)
-                    .with_context(|| format!("OpenPGP key {label}"))?,
-            ),
-            _ => bail!("invalid OpenPGP update"),
-        };
-        updates.push((label, entry));
-    }
-    ensure!(data.is_empty(), "trailing data in OpenPGP update");
-    let mut state = server.state.write().unwrap();
-    ensure!(
-        !server.closing.load(Ordering::Acquire) && !server.stopping.load(Ordering::Acquire),
-        "agent is stopping"
-    );
-    let unlocked = state
-        .unlocked
-        .as_mut()
-        .filter(|u| !server.policy.expired(u))
-        .context("keyward agent is locked; run kw agent unlock")?;
-    let keys = &mut unlocked.gpg;
-    for (label, entry) in updates {
-        match entry {
-            None => {
-                keys.entries.remove(&label);
-            }
-            Some(entry) => {
-                let merged = match keys.entries.remove(&label) {
-                    Some(old) => old.merge(entry),
-                    None => entry,
-                };
-                keys.entries.insert(label, merged);
-            }
-        }
-    }
-    ensure!(
-        keys.entries.len() <= MAX_IDENTITIES,
-        "too many OpenPGP keys"
-    );
-    for entry in keys.entries.values_mut() {
-        if entry.revision == before {
-            entry.revision = revision;
-        }
-    }
-    Ok("OpenPGP keys updated".into())
-}
-
 struct Operation<'a> {
     server: &'a Server,
     label: &'a str,
@@ -482,8 +396,8 @@ impl Signer for Guarded<'_> {
     }
     fn sign(&mut self, hash: HashAlgorithm, digest: &[u8]) -> pgp::Result<mpi::Signature> {
         // The key must still be loaded, in the same unlock generation, and
-        // able to sign under the certificate the agent holds now: a key
-        // change (GPG_UPDATE) or lock takes the state lock exclusively.
+        // able to sign under the certificate the agent holds now: a refresh
+        // or lock takes the state lock exclusively.
         let state = self.op.server.state.read().unwrap();
         let u = self.op.unlocked(&state)?;
         let (entry, loaded) = self.op.key(u)?;
@@ -674,7 +588,7 @@ mod tests {
 
     fn section(entries: Vec<AgentEntry>) -> Vec<u8> {
         let snapshot = Snapshot {
-            revision: [7; 32],
+            digest: [7; 32],
             entries,
         };
         let mut out = Vec::new();
@@ -883,16 +797,42 @@ mod tests {
         Ok(Zeroizing::new(bytes))
     }
 
-    fn merge(label: &str, cert: Zeroizing<Vec<u8>>) -> Update {
-        Update::Merge(AgentEntry {
+    /// What a client sends for a key whose secret it does not have (a fnox
+    /// key, a protected key, or one that did not change).
+    fn public_entry(label: &str, cert: Zeroizing<Vec<u8>>) -> AgentEntry {
+        AgentEntry {
             label: label.into(),
             cert,
             note: String::new(),
-        })
+        }
+    }
+
+    impl Fixture {
+        /// The refresh a vault change sends (here without SSH keys), for a
+        /// vault whose ciphertext has `digest`.
+        fn refresh(&self, entries: Vec<AgentEntry>, digest: [u8; 32]) -> Refreshed {
+            refresh(
+                &self.paths,
+                &vault::AgentSnapshot {
+                    config: String::new(),
+                    keys: Vec::new(),
+                    gpg: Snapshot { digest, entries },
+                },
+            )
+        }
+
+        fn labels(&self) -> Vec<String> {
+            let state = self.server.state.read().unwrap();
+            state
+                .unlocked
+                .iter()
+                .flat_map(|u| u.gpg.entries.keys().cloned())
+                .collect()
+        }
     }
 
     #[test]
-    fn updates_add_remove_and_drop_keys_that_can_no_longer_sign() -> Result<()> {
+    fn refreshes_add_remove_and_drop_keys_that_can_no_longer_sign() -> Result<()> {
         let f = fixture(IO_TIMEOUT)?;
         let release = cert()?;
         f.unlock(&[(LABEL, &release)])?;
@@ -907,24 +847,15 @@ mod tests {
             .map(|k| k.key().fingerprint())
             .find(|fp| *fp != first)
             .unwrap();
-        // A public update (a ★ move, a fnox key) keeps the loaded key.
-        assert!(
-            gpg_update(
-                &f.paths,
-                &[1; 32],
-                &[1; 32],
-                &[merge(LABEL, public(&grown)?)]
-            )?
-            .is_some()
+        // A public certificate (a ★ move, a fnox key, an unchanged key)
+        // keeps the loaded key.
+        assert_eq!(
+            f.refresh(vec![public_entry(LABEL, public(&grown)?)], [1; 32]),
+            Refreshed::Updated(0)
         );
         assert_eq!(f.loaded(), [format!("{LABEL} {first}")]);
-        // An update with secrets adds them.
-        gpg_update(
-            &f.paths,
-            &[1; 32],
-            &[1; 32],
-            &[Update::Merge(entry(LABEL, &grown)?)],
-        )?;
+        // Secrets the client has (a new subkey) are added.
+        f.refresh(vec![entry(LABEL, &grown)?], [1; 32]);
         let mut both = vec![format!("{LABEL} {first}"), format!("{LABEL} {second}")];
         both.sort();
         assert_eq!(f.loaded(), both);
@@ -947,57 +878,36 @@ mod tests {
             .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"")?
             .build(&mut signer, &grown, &first_key, None)?;
         let revoked = grown.clone().insert_packets(revocation)?.0;
-        gpg_update(
-            &f.paths,
-            &[2; 32],
-            &[2; 32],
-            &[merge(LABEL, public(&revoked)?)],
-        )?;
+        f.refresh(vec![public_entry(LABEL, public(&revoked)?)], [2; 32]);
         assert_eq!(f.loaded(), [format!("{LABEL} {second}")]);
         assert!(f.sign(LABEL, &first, b"x").is_err());
         // A different key under the label replaces it.
         let other = cert()?;
-        gpg_update(
-            &f.paths,
-            &[3; 32],
-            &[3; 32],
-            &[merge(LABEL, public(&other)?)],
-        )?;
+        f.refresh(vec![public_entry(LABEL, public(&other)?)], [3; 32]);
         assert!(f.loaded().is_empty());
-        // Removal, and an update on a locked agent changes nothing.
-        gpg_update(
-            &f.paths,
-            &[3; 32],
-            &[3; 32],
-            &[Update::Merge(entry(LABEL, &release)?)],
-        )?;
+        // A key the vault no longer has goes, with its signing keys.
+        f.refresh(vec![entry(LABEL, &release)?], [3; 32]);
         assert_eq!(f.loaded(), [format!("{LABEL} {first}")]);
-        gpg_update(
-            &f.paths,
-            &[3; 32],
-            &[3; 32],
-            &[Update::Remove(LABEL.into())],
-        )?;
-        assert!(f.loaded().is_empty());
+        f.refresh(Vec::new(), [3; 32]);
+        assert!(f.loaded().is_empty() && f.labels().is_empty());
+        // A locked agent changes nothing.
         f.lock()?;
-        let update = Update::Merge(entry(LABEL, &release)?);
-        assert!(gpg_update(&f.paths, &[4; 32], &[4; 32], &[update])?.is_none());
+        assert_eq!(
+            f.refresh(vec![entry(LABEL, &release)?], [4; 32]),
+            Refreshed::Locked
+        );
+        assert!(f.server.state.read().unwrap().unlocked.is_none());
         Ok(())
     }
 
     #[test]
-    fn a_key_change_keeps_unchanged_keys_current_unless_the_vault_moved_on() -> Result<()> {
+    fn a_refresh_makes_every_key_current() -> Result<()> {
         let f = fixture(IO_TIMEOUT)?;
         let (a, b) = (cert()?, cert()?);
-        f.unlock(&[("a", &a), ("b", &b)])?; // revision [7; 32]
-        let stale = |revision: [u8; 32]| -> Vec<String> {
+        f.unlock(&[("a", &a), ("b", &b)])?; // from a vault with digest [7; 32]
+        let stale = |digest: [u8; 32]| -> Vec<String> {
             let state = f.server.state.read().unwrap();
-            let text = state
-                .unlocked
-                .as_ref()
-                .unwrap()
-                .gpg
-                .describe(Some(revision));
+            let text = state.unlocked.as_ref().unwrap().gpg.describe(Some(digest));
             let mut labels: Vec<_> = text
                 .lines()
                 .filter(|l| l.ends_with("vault changed since unlock"))
@@ -1007,22 +917,19 @@ mod tests {
             labels.sort();
             labels
         };
-        // A change from the revision the agent has: every key stays current.
-        gpg_update(
-            &f.paths,
-            &[7; 32],
-            &[9; 32],
-            &[Update::Merge(entry("a", &a)?)],
-        )?;
+        assert!(stale([7; 32]).is_empty());
+        // The vault moved on (changed without a refresh): every key is stale.
+        assert_eq!(stale([9; 32]), ["a", "b"]);
+        // A refresh carries the whole vault: every key is current again, and
+        // b keeps its loaded signing key under its public certificate.
+        f.refresh(
+            vec![entry("a", &a)?, public_entry("b", public(&b)?)],
+            [9; 32],
+        );
         assert!(stale([9; 32]).is_empty());
-        // The vault moved on meanwhile (a pull): unchanged keys are stale.
-        gpg_update(
-            &f.paths,
-            &[8; 32],
-            &[10; 32],
-            &[Update::Merge(entry("a", &a)?)],
-        )?;
-        assert_eq!(stale([10; 32]), ["b"]);
+        let mut loaded = vec![format!("a {}", signing(&a)), format!("b {}", signing(&b))];
+        loaded.sort();
+        assert_eq!(f.loaded(), loaded);
         Ok(())
     }
 

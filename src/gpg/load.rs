@@ -1,8 +1,11 @@
-//! What the agent holds for OpenPGP: at unlock, the current signing keys of
-//! every vault key, unlocked by this client (fnox and passphrases never reach
-//! the agent); after a command changes keys, the changed ones.
+//! What the agent holds for OpenPGP: one entry per vault key that can sign,
+//! with the signing keys this client unlocked (fnox and passphrases never
+//! reach the agent). `kw agent unlock` sends every key, asking for
+//! passphrases in a terminal; after any vault change the agent gets the same
+//! full list again in a refresh, without prompts, and keeps the signing keys
+//! it already holds that can still sign.
 use super::{Record, Source, cache, tsk_bytes, unlock_signers};
-use crate::{Paths, agent, ui::Ui};
+use crate::ui::Ui;
 use anyhow::Result;
 use sequoia_openpgp::Cert;
 use std::collections::BTreeMap;
@@ -16,27 +19,21 @@ pub(crate) struct AgentEntry {
     pub(crate) note: String,
 }
 
-/// The OpenPGP part of an unlock: the vault revision it came from, and one
-/// entry per key that can sign (public certificates stay out of the agent).
+/// The OpenPGP part of an unlock or refresh: the digest of the vault
+/// ciphertext it came from (the agent marks keys stale once the vault file
+/// differs), and one entry per key that can sign (public certificates stay
+/// out of the agent).
+#[derive(Default)]
 pub(crate) struct Snapshot {
-    pub(crate) revision: [u8; 32],
+    pub(crate) digest: [u8; 32],
     pub(crate) entries: Vec<AgentEntry>,
 }
 
-/// A change for an unlocked agent.
-pub(crate) enum Update {
-    /// The key left the vault, or can no longer sign.
-    Remove(String),
-    /// A new certificate for the key: the signing keys it carries are added,
-    /// and loaded ones that can still sign under it stay.
-    Merge(AgentEntry),
-}
-
 /// A key a command added or changed, with its secret key, unlocked, if the
-/// command has it.
+/// command has it (a new key or subkey, or one just asked a passphrase for).
 pub(crate) struct Changed {
-    label: String,
-    unlocked: Option<Cert>,
+    pub(crate) label: String,
+    pub(crate) unlocked: Option<Cert>,
 }
 
 impl Changed {
@@ -95,7 +92,7 @@ fn entry(
 /// notice. Takes no lock: prompts never hold up other commands.
 pub(crate) fn unlock_snapshot(
     records: &BTreeMap<String, Record>,
-    revision: [u8; 32],
+    digest: [u8; 32],
     ui: &Ui,
 ) -> Result<Snapshot> {
     let mut entries = Vec::new();
@@ -106,84 +103,66 @@ pub(crate) fn unlock_snapshot(
         }
         entries.push(entry);
     }
-    Ok(Snapshot { revision, entries })
+    Ok(Snapshot { digest, entries })
 }
 
-/// Caches the certificates of an unlock, holding the order lock: only if the
-/// vault is still the `revision` they were decrypted from (a key change in
-/// the meantime cached newer ones). Problems are warnings: SSH unlocks
-/// regardless.
-pub(crate) fn cache_unlocked(p: &Paths, records: &BTreeMap<String, Record>, revision: &[u8; 32]) {
-    let result = (|| -> Result<()> {
-        if crate::vault::revision(p)? != *revision {
-            eprintln!(
-                "The vault changed while unlocking: the agent may lack those OpenPGP changes \
-                 (kw agent unlock again loads them)."
-            );
-            return Ok(());
-        }
-        cache::write(records, revision)
-    })();
-    if let Err(e) = result {
-        eprintln!("warning: the OpenPGP certificate cache was not updated ({e:#})");
-    }
-}
-
-/// After a command changed the vault's OpenPGP keys: caches the public
-/// certificates of `records` and gives an unlocked agent the `changed` keys,
-/// without asking for anything. Problems are warnings: the vault changed.
-pub(crate) fn after_change(
-    p: &Paths,
+/// Every key's entry for a refresh after the vault changed, without asking
+/// anything: the secret keys `provided` carries (keys a command just made or
+/// unlocked), those the vault holds without a passphrase, else the public
+/// certificate, under which the agent keeps the signing keys it holds.
+pub(crate) fn refresh_snapshot(
     records: &BTreeMap<String, Record>,
-    changed: Vec<Changed>,
-    before: Option<[u8; 32]>,
-) {
-    let revision = match crate::vault::revision(p) {
-        Ok(revision) => revision,
-        Err(e) => {
-            eprintln!(
-                "warning: the vault changed, but could not be read again ({e:#}); run kw agent \
-                 unlock"
-            );
-            return;
+    digest: [u8; 32],
+    provided: Vec<Changed>,
+) -> Result<Snapshot> {
+    let mut provided: BTreeMap<String, Cert> = provided
+        .into_iter()
+        .filter_map(|c| Some((c.label, c.unlocked?)))
+        .collect();
+    let mut entries = Vec::new();
+    for (label, record) in records.iter().filter(|(_, r)| r.can_sign()) {
+        let mut entry = match (provided.remove(label), &record.source) {
+            (Some(source), _) => entry(label, record, Some(source), None)?,
+            (None, Source::Vault { .. }) => entry(label, record, None, None)?,
+            _ => AgentEntry {
+                label: label.clone(),
+                cert: tsk_bytes(&record.public()?)?,
+                note: "its secret key is read from fnox at kw agent unlock".into(),
+            },
+        };
+        if entry.note.starts_with("could not read") {
+            entry.note = "run kw agent unlock to load it".into();
         }
-    };
-    if let Err(e) = cache::write(records, &revision) {
+        entries.push(entry);
+    }
+    Ok(Snapshot { digest, entries })
+}
+
+/// Replaces this machine's certificate cache with the public certificates of
+/// `records`, from the vault ciphertext with `digest`. The caller holds the
+/// vault lock, so caches land in the order the vault changed. Problems are
+/// warnings: SSH works regardless, and the next unlock writes it again.
+pub(crate) fn write_cache(records: &BTreeMap<String, Record>, digest: &[u8; 32]) {
+    if let Err(e) = cache::write(records, digest) {
         eprintln!(
-            "warning: the vault changed, but the OpenPGP certificate cache was not updated \
-             ({e:#}); run kw agent unlock"
+            "warning: the OpenPGP certificate cache was not updated ({e:#}); kw agent unlock \
+             writes it again"
         );
     }
-    let result = (|| -> Result<()> {
-        let mut updates = Vec::new();
-        for Changed { label, unlocked } in changed {
-            let Some(record) = records.get(&label).filter(|r| r.can_sign()) else {
-                updates.push(Update::Remove(label));
-                continue;
-            };
-            // Resolve only what needs no prompt: a secret the command
-            // already has, or one the vault itself holds.
-            let mut entry = match (unlocked, &record.source) {
-                (Some(source), _) => entry(&label, record, Some(source), None)?,
-                (None, Source::Vault { .. }) => entry(&label, record, None, None)?,
-                _ => AgentEntry {
-                    label: label.clone(),
-                    cert: tsk_bytes(&record.public()?)?,
-                    note: "its secret key is read from fnox at kw agent unlock".into(),
-                },
-            };
-            if entry.note.starts_with("could not read") {
-                entry.note = "run kw agent unlock to load it".into();
-            }
-            updates.push(Update::Merge(entry));
-        }
-        agent::gpg_update(p, &before.unwrap_or(revision), &revision, &updates)?;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        eprintln!(
-            "warning: the vault changed, but the agent was not updated ({e:#}); run kw agent \
-             unlock"
-        );
-    }
+}
+
+/// Whether the cache needs writing after a change from `before` to `after`:
+/// the OpenPGP records differ (or the cache does not exist yet).
+pub(crate) fn cache_differs(
+    before: Option<&BTreeMap<String, Record>>,
+    after: &BTreeMap<String, Record>,
+) -> bool {
+    let unchanged = before.is_some_and(|before| {
+        before.len() == after.len()
+            && before
+                .iter()
+                .zip(after)
+                .all(|((la, a), (lb, b))| la == lb && a.same(b))
+    });
+    !unchanged || (!after.is_empty() && cache::path().is_ok_and(|path| !path.exists()))
 }

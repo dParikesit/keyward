@@ -1,5 +1,5 @@
 //! The public certificates of the vault's OpenPGP keys as of the last
-//! unlock or key change on this machine, in
+//! unlock or vault change on this machine, in
 //! `$XDG_CONFIG_HOME/keyward/openpgp-certs.json`. `kw` acting as gpg reads
 //! them to choose a signing key, to check the agent's signatures and to
 //! verify signatures, without decrypting the vault. It holds labels and
@@ -11,7 +11,7 @@ use sequoia_openpgp::Cert;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
@@ -24,7 +24,7 @@ const MAX_FILE: usize = vault::MAX_VAULT;
 #[serde(deny_unknown_fields)]
 struct Stored {
     /// SHA-256 of the vault ciphertext the certificates came from.
-    revision: String,
+    digest: String,
     keys: Vec<Entry>,
 }
 
@@ -70,42 +70,9 @@ pub(crate) fn path() -> Result<PathBuf> {
     Ok(crate::settings::config_home()?.join("keyward").join(FILE))
 }
 
-/// Serializes what brings the cache and the agent up to date with the vault
-/// (an unlock, a key change, loading a key), so an older state never lands
-/// last. Taken before the vault's own lock, never while prompting; a busy
-/// lock is waited for with a notice.
-pub(crate) fn lock() -> Result<File> {
-    let path = config_dir()?.join(".openpgp-certs.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
-        "unsafe lock file {}",
-        path.display()
-    );
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            eprintln!("Waiting for another kw command that is changing OpenPGP keys or unlocking…");
-            file.lock().context("lock the OpenPGP certificate cache")?;
-        }
-        Err(TryLockError::Error(e)) => {
-            return Err(e).context("lock the OpenPGP certificate cache");
-        }
-    }
-    Ok(file)
-}
-
-/// Replaces the cache with the public certificates of `records`.
-pub(crate) fn write(records: &BTreeMap<String, Record>, revision: &[u8; 32]) -> Result<()> {
+/// Replaces the cache with the public certificates of `records`. Callers
+/// hold the vault lock, which orders cache writes with vault changes.
+pub(crate) fn write(records: &BTreeMap<String, Record>, digest: &[u8; 32]) -> Result<()> {
     let keys = records
         .iter()
         .map(|(label, record)| {
@@ -119,7 +86,7 @@ pub(crate) fn write(records: &BTreeMap<String, Record>, revision: &[u8; 32]) -> 
         })
         .collect::<Result<_>>()?;
     let stored = Stored {
-        revision: revision.iter().map(|b| format!("{b:02x}")).collect(),
+        digest: digest.iter().map(|b| format!("{b:02x}")).collect(),
         keys,
     };
     let dir = config_dir()?;
