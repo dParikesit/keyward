@@ -401,7 +401,8 @@ kw key rotate laptop --finish                 # laptop goes; laptop.new becomes 
   Aliases the edit takes out lose their links. An alias named only together
   with others (`Host a b`) needs `--raw` or the editor.
 * **Removing:** `host rm ALIAS` removes the host's own Host blocks and its
-  links, after asking (or with `--yes`). A key that no other host uses stays
+  links, after asking (or with `--yes`); comment lines right above the next
+  entry stay. A key that no other host uses stays
   in the vault, unless you pass `--delete-unused-key`; a terminal asks
   (`Keep it in the vault` or `Delete it too`), unless you passed `--yes`.
 * **Links stay valid:** `host link` (and `--for`, `--key`) only links to
@@ -417,11 +418,13 @@ kw key rotate laptop --finish                 # laptop goes; laptop.new becomes 
   the vault already sets: OpenSSH uses its first value). New entries keep
   the order of the file and their place next to the entries around them
   there: after the vault's own hosts in that place and before its wildcard
-  and Match entries; the comment lines just above a new entry go with it. A
+  and Match entries; the comment lines just above a new entry (not a
+  comment at the top of the file) and at its end go with it. A
   warning names an entry the vault has in another order. When nothing
   differs, the vault is not rewritten. Include lines of the preamble stay in
   `~/.ssh/config` and out of the vault (they name files on this machine),
-  and keyward's own Include is never imported. In a terminal, or with
+  and keyward's own Include is never imported (an Include line that names
+  other files too keeps those). In a terminal, or with
   `--with-keys`, each Ed25519 or RSA key that an IdentityFile line of a Host
   entry names becomes a vault key named after its file (or is matched to the
   vault key it already is), linked to that entry's aliases, and its
@@ -437,8 +440,9 @@ kw key rotate laptop --finish                 # laptop goes; laptop.new becomes 
   offers (`--delete-key-files`, default no) to delete the imported private
   key files in `~/.ssh`, with matching `.pub` files, that nothing names any
   more: no IdentityFile line in `~/.ssh/config` as it now is, in the files it
-  includes or in the vault (a line with tokens such as `%r` names every file
-  it could). A file ssh uses by default (`id_ed25519`, `id_rsa`, …) always
+  includes or in the vault (a line with tokens such as `%r`, a relative
+  path or `~user` names every file it could). A file ssh uses by default
+  (`id_ed25519`, `id_rsa`, …) always
   stays, and so does one that changed since. kw cannot know about other
   programs that use a key file (such as Git signing): answer no if one does.
 * **New keys:** `key new NAME [--type ed25519|rsa] [--bits N] [--for HOST…]

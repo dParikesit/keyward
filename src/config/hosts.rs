@@ -319,6 +319,17 @@ fn attached_comments(text: &str) -> usize {
     start
 }
 
+/// The end of a text without its trailing blank lines.
+fn content_end(text: &str) -> usize {
+    text.len()
+        - text
+            .split_inclusive('\n')
+            .rev()
+            .take_while(|line| blank_line(line))
+            .map(str::len)
+            .sum::<usize>()
+}
+
 /// The end of a block's last line that is neither blank nor a comment.
 fn core_end(text: &str) -> usize {
     let mut end = 0;
@@ -551,8 +562,16 @@ pub fn remove_host(config: &mut String, alias: &str) -> Result<usize> {
         return Err(not_found(config, alias));
     }
     for (_, block) in own.iter().rev() {
+        // Comment lines directly above the next block may describe it,
+        // indented or not: they stay.
         let text = block.text(config);
-        let end = block.range.start + attached_comments(text);
+        let mut end = block.range.end;
+        for line in text.split_inclusive('\n').rev() {
+            if !line.trim_start_matches(separator).starts_with('#') {
+                break;
+            }
+            end -= line.len();
+        }
         config.replace_range(block.range.start..end, "");
     }
     // Removing the last block can leave blank lines at the end.
@@ -741,13 +760,10 @@ impl Incoming {
         files
     }
 
-    /// Removes the lines `drop` accepts from the entry's text.
-    pub fn remove_lines_where(&mut self, drop: impl Fn(&str) -> bool) {
-        self.text = self
-            .text
-            .split_inclusive('\n')
-            .filter(|line| !drop(line))
-            .collect();
+    /// Rewrites the entry's lines: `f` returns a line's new text, or None
+    /// to drop it.
+    pub fn rewrite_lines(&mut self, f: impl Fn(&str) -> Option<String>) {
+        self.text = self.text.split_inclusive('\n').filter_map(f).collect();
     }
 
     /// Removes lines (ranges from `identity_files`) from the entry's text.
@@ -806,12 +822,13 @@ pub fn incoming(file: &str) -> Vec<Incoming> {
         .map(|(i, (block, key))| {
             let text = block.text(file);
             let own = attached_comments(text);
-            let lead = match i.checked_sub(1) {
-                Some(previous) => {
-                    let previous = &keyed[previous].0;
+            // Comments at the end of the preamble may be the file's own
+            // header: only comments after an entry describe the next one.
+            let lead = match i.checked_sub(1).map(|previous| &keyed[previous].0) {
+                Some(previous) if previous.kind != Kind::Global => {
                     previous.range.start + attached_comments(previous.text(file))
                 }
-                None => block.range.start,
+                _ => block.range.start,
             };
             Incoming {
                 label: visible(&block.label(file)),
@@ -1023,7 +1040,7 @@ pub fn merge(config: &mut String, file: &str, entries: &[Incoming]) -> Vec<Strin
         };
         for entry in run.drain(..) {
             let mut text = file[entry.lead.clone()].to_owned();
-            text.push_str(&entry.text[..core_end(&entry.text)]);
+            text.push_str(&entry.text[..content_end(&entry.text)]);
             let mut text = with_eol(&text, eol);
             if !text.ends_with('\n') {
                 text.push_str(eol);
@@ -1056,8 +1073,8 @@ pub fn merge(config: &mut String, file: &str, entries: &[Incoming]) -> Vec<Strin
         let block = &blocks[target];
         let text = block.text(&original);
         let own = &text[..attached_comments(text)];
-        let core = core_end(own);
-        let mut replacement = with_eol(&entry.text[..core_end(&entry.text)], eol);
+        let core = content_end(own);
+        let mut replacement = with_eol(&entry.text[..content_end(&entry.text)], eol);
         if !replacement.ends_with('\n') && core < text.len() {
             replacement.push_str(eol);
         }
@@ -1089,7 +1106,7 @@ pub fn merge(config: &mut String, file: &str, entries: &[Incoming]) -> Vec<Strin
 pub fn without_imported(
     file: &str,
     entries: &[Incoming],
-    own: impl Fn(&str) -> bool,
+    own: impl Fn(&str) -> Option<String>,
     include: &str,
 ) -> String {
     let mut text = String::with_capacity(file.len() + include.len());
@@ -1115,7 +1132,7 @@ pub fn without_imported(
         pos = entry.range.end;
     }
     text.push_str(&file[pos..]);
-    let mut rest: String = text.split_inclusive('\n').filter(|l| !own(l)).collect();
+    let mut rest: String = text.split_inclusive('\n').filter_map(own).collect();
     // Drop the blank lines the removed entries leave at the start and end.
     while rest.starts_with('\n') || rest.starts_with("\r\n") {
         rest.drain(..if rest.starts_with('\n') { 1 } else { 2 });
@@ -1143,36 +1160,43 @@ pub fn values(config: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-/// The words of an option value: whitespace separates them, except inside
-/// double or single quotes, which go.
-fn words(value: &str) -> Vec<String> {
+/// The words of an option value with their spans in it: whitespace
+/// separates them, except inside double or single quotes, which go.
+fn word_spans(value: &str) -> Vec<(Range<usize>, String)> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
-    let mut started = false;
-    for c in value.chars() {
+    let mut start = None;
+    for (i, c) in value.char_indices() {
         match (quote, c) {
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                started = true;
-            }
-            (Some(q), c) if c == q => quote = None,
             (None, ' ' | '\t') => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
+                if let Some(start) = start.take() {
+                    words.push((start..i, std::mem::take(&mut word)));
                 }
             }
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                start.get_or_insert(i);
+            }
+            (Some(q), c) if c == q => quote = None,
             (_, c) => {
                 word.push(c);
-                started = true;
+                start.get_or_insert(i);
             }
         }
     }
-    if started {
-        words.push(word);
+    if let Some(start) = start {
+        words.push((start..value.len(), word));
     }
     words
+}
+
+/// The words of an option value (see `word_spans`).
+fn words(value: &str) -> Vec<String> {
+    word_spans(value)
+        .into_iter()
+        .map(|(_, word)| word)
+        .collect()
 }
 
 /// A path OpenSSH reads from the user configuration: ~ is the home
@@ -1224,9 +1248,35 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
         || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Whether a line is an Include of `target`.
-pub fn includes(line: &str, home: &Path, target: &Path) -> bool {
-    include_paths(line, home).is_some_and(|paths| paths.iter().any(|p| same_path(p, target)))
+/// A line without the Include paths `drop` accepts: unchanged when it
+/// names none of them (or is no Include), None when it names only them.
+pub fn without_include_paths(
+    line: &str,
+    home: &Path,
+    drop: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let Some(d) = directive(line).filter(|d| d.name.eq_ignore_ascii_case("Include")) else {
+        return Some(line.to_owned());
+    };
+    let value = &line[d.value.clone()];
+    let spans = word_spans(value);
+    let kept: Vec<&str> = spans
+        .iter()
+        .filter(|(_, word)| !drop(&user_path(word, home)))
+        .map(|(span, _)| &value[span.clone()])
+        .collect();
+    if kept.len() == spans.len() {
+        Some(line.to_owned())
+    } else if kept.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}{}{}",
+            &line[..d.value.start],
+            kept.join(" "),
+            &line[d.value.end..]
+        ))
+    }
 }
 
 /// A local path for an IdentityFile value: quotes removed, a leading ~ or
@@ -1280,7 +1330,19 @@ pub fn named_identity_files(config: &str, home: &Path) -> Option<Vec<String>> {
             let Some(d) = directive(line) else { continue };
             if d.name.eq_ignore_ascii_case("IdentityFile") {
                 let value = words(&line[d.value]).into_iter().next().unwrap_or_default();
-                let mut pattern = user_path(&value, home).to_string_lossy().into_owned();
+                // ssh reads a relative path from its working directory, and
+                // ~user from another home: either may be any directory.
+                let mut pattern = if value.starts_with("~/")
+                    || value == "~"
+                    || value.starts_with("%d/")
+                    || Path::new(&value).is_absolute()
+                {
+                    user_path(&value, home).to_string_lossy().into_owned()
+                } else if let Some(other) = value.strip_prefix('~') {
+                    format!("*/{}", other.split_once('/').map_or("", |(_, rest)| rest))
+                } else {
+                    format!("*/{value}")
+                };
                 for token in [
                     "%%", "%C", "%d", "%h", "%i", "%j", "%k", "%L", "%l", "%n", "%p", "%r", "%u",
                 ] {
@@ -1532,7 +1594,7 @@ mod tests {
         assert_eq!(
             merged(
                 "Host a\n  X y\n",
-                "# about new\r\nHost new\r\n  HostName n\r\n"
+                "Host a\r\n  X y\r\n# about new\r\nHost new\r\n  HostName n\r\n"
             )
             .0,
             "Host a\n  X y\n\n# about new\nHost new\n  HostName n\n"
@@ -1586,27 +1648,28 @@ mod tests {
                 Status::New
             };
         }
-        let out = without_imported(&file, &entries, |l| includes(l, home, managed), include);
+        let own = |line: &str| without_include_paths(line, home, |p| same_path(p, managed));
+        let out = without_imported(&file, &entries, own, include);
         assert_eq!(
             out,
             format!("{include}# mine\nInclude ~/.orbstack/ssh/config\n\n# about b\n")
         );
-        assert!(includes(
-            "Include /run/keyward/./managed.conf",
-            home,
-            managed
-        ));
-        assert!(includes(
-            "Include x.conf \"/run/keyward/managed.conf\"",
-            home,
-            managed
-        ));
-        assert!(includes(
-            "Include keyward.conf",
-            home,
-            Path::new("/home/me/.ssh/keyward.conf")
-        ));
-        assert!(!includes("Include other.conf", home, managed));
+        // keyward's path goes from an Include line; the others stay.
+        assert_eq!(own("Include /run/keyward/./managed.conf\n"), None);
+        assert_eq!(
+            own("Include x.conf \"/run/keyward/managed.conf\" 'y z.conf' # mine\n").as_deref(),
+            Some("Include x.conf 'y z.conf' # mine\n")
+        );
+        assert_eq!(
+            own("Include other.conf\n").as_deref(),
+            Some("Include other.conf\n")
+        );
+        let in_ssh = |line: &str| {
+            without_include_paths(line, home, |p| {
+                same_path(p, Path::new("/home/me/.ssh/keyward.conf"))
+            })
+        };
+        assert_eq!(in_ssh("Include keyward.conf\n"), None);
         assert_eq!(
             identity_path("\"~/.ssh/my key\"", home).unwrap(),
             Path::new("/home/me/.ssh/my key")
@@ -1641,5 +1704,44 @@ mod tests {
         assert!(!named("not_this") && !named("id_other"));
         // An Include that cannot be followed: anything may be named.
         assert!(named_identity_files("Include ~/dir*/x\n", home.path()).is_none());
+        // ssh reads a relative path from where it runs, ~user from another
+        // home: such a line may name the file wherever it is.
+        let named = named_identity_files(
+            "Host c\n  IdentityFile .ssh/vps\n  IdentityFile ~other/.ssh/work\n",
+            home.path(),
+        )
+        .unwrap();
+        assert!(named.iter().any(|p| names(p, &ssh.join("vps"))));
+        assert!(named.iter().any(|p| names(p, &ssh.join("work"))));
+        assert!(!named.iter().any(|p| names(p, &ssh.join("other"))));
+    }
+
+    #[test]
+    fn comments_stay_with_the_entries_they_describe() {
+        // A trailing comment of an imported entry goes with it into the vault.
+        let (config, _) = merged(
+            "Host a\n  X y\n",
+            "Host n\n  HostName n1\n  # Port 2222\n\nHost a\n  X y\n",
+        );
+        assert!(
+            config.contains("Host n\n  HostName n1\n  # Port 2222\n"),
+            "{config}"
+        );
+        // A file's header comment stays in the file, not with its first host.
+        let file = "# my laptop's config\nHost n\n  HostName n1\n";
+        let (config, _) = merged("Host a\n  X y\n", file);
+        assert!(!config.contains("laptop"), "{config}");
+        let mut entries = incoming(file);
+        for entry in &mut entries {
+            entry.status = Status::New;
+        }
+        assert_eq!(
+            without_imported(file, &entries, |l| Some(l.to_owned()), "Include \"/k\"\n"),
+            "Include \"/k\"\n# my laptop's config\n"
+        );
+        // Removing a host keeps a comment right above the next one.
+        let mut config = "Host a\n  HostName x\n  # my NAS\nHost nas\n".to_owned();
+        remove_host(&mut config, "a").unwrap();
+        assert_eq!(config, "  # my NAS\nHost nas\n");
     }
 }

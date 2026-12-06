@@ -1060,6 +1060,7 @@ fn edit(p: &Paths, ui: &Ui, args: EditArgs) -> Result<()> {
 fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
     let vault = vault::load(p)?;
     let original = vault.config.clone();
+    let keys = vault.keys();
     let (index, text) = hosts::raw_block(&original, alias).ok_or_else(|| {
         Exit::not_found(format!("no Host line names {alias}; see `kw host list`"))
     })?;
@@ -1101,7 +1102,7 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
                 agent: &'static str,
             }
             let unchanged = Unchanged {
-                host: hosts::host(&original, alias, &[]),
+                host: hosts::host(&original, alias, &keys),
                 agent: "unchanged",
             };
             return ui.emit(&unchanged, |out| writeln!(out, "No changes."));

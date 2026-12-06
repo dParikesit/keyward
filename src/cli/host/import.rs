@@ -194,16 +194,19 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
     let managed = p.managed_config();
     let selected = home.join(".ssh").join(config::SELECTED_FILE);
     let include = integration::include_line(&managed)?;
-    let own = |line: &str| {
-        hosts::includes(line, &home, &managed) || hosts::includes(line, &home, &selected)
-    };
     // keyward's own Includes never enter the vault (managed.conf would
-    // include itself), and the preamble's Includes stay on this machine.
+    // include itself); an Include that also names other files keeps those.
+    // The preamble's Includes stay on this machine.
+    let own = |path: &Path| hosts::same_path(path, &managed) || hosts::same_path(path, &selected);
     let mut entries = hosts::incoming(&text);
     for entry in &mut entries {
         let global = entry.kind == "global";
-        entry.remove_lines_where(|line| {
-            own(line) || (global && config::keyword(line).eq_ignore_ascii_case("Include"))
+        entry.rewrite_lines(|line| {
+            if global && config::keyword(line).eq_ignore_ascii_case("Include") {
+                None
+            } else {
+                hosts::without_include_paths(line, &home, own)
+            }
         });
     }
     let mut skipped = Vec::new();
@@ -357,7 +360,15 @@ pub(super) fn run(p: &Paths, ui: &Ui, args: ImportArgs) -> Result<()> {
                     }
                 }));
     let backup = if remove {
-        let updated = hosts::without_imported(&text, &planned, own, &include);
+        // keyward's runtime Include moves to the top; the rest stays.
+        let updated = hosts::without_imported(
+            &text,
+            &planned,
+            |line| {
+                hosts::without_include_paths(line, &home, |path| hosts::same_path(path, &managed))
+            },
+            &include,
+        );
         Some(
             remove_imported(&user_config, &bytes, &updated)
                 .context("the vault has the imported entries, but ~/.ssh/config was not changed")?,

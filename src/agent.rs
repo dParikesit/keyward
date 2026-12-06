@@ -54,6 +54,8 @@ const STARTUP: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
 const UNLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// A refresh runs while kw holds the vault lock: keep it short.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(25);
 const MAX_AGENT: usize = 256 * 1024;
 const MAX_CONTROL: usize = 16 * 1024 * 1024;
@@ -248,7 +250,7 @@ fn try_refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Result<Refreshed> 
     };
     disable_core_dumps()?;
     let payload = encode_snapshot(REFRESH, &snapshot.config, &snapshot.keys, &snapshot.pins)?;
-    deadlines(&socket, UNLOCK_TIMEOUT)?;
+    deadlines(&socket, REFRESH_TIMEOUT)?;
     send_frame(&mut socket, &payload)?;
     drop(payload);
     let reply = control_reply(&mut socket).map_err(|e| {
