@@ -864,6 +864,8 @@ pub fn agent_holds(p: &Paths, chosen: &Chosen) -> Result<Option<String>> {
 /// (the key is not asked for again if it did not change).
 pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Result<()> {
     let mut unlocked: Option<(Record, Cert)> = None;
+    // Why the last attempt did not end with the key in the agent.
+    let mut last = None;
     for _ in 0..3 {
         let (vault, digest) = vault::load_with_digest(p)?;
         vault::forget();
@@ -903,6 +905,7 @@ pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Re
         let _lock = p.lock_repo_within(std::time::Duration::from_secs(10))?;
         if vault::working_digest(p)? != digest {
             eprintln!("The vault changed meanwhile; reading it again.");
+            last = None;
             continue;
         }
         let changed = vec![load::Changed::new(&chosen.label, Some(cert))];
@@ -917,15 +920,24 @@ pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Re
         }
         drop(_lock);
         // An unlock running at the same time (it takes no lock) may have
-        // replaced the agent's keys just after: then load it again.
-        if agent_holds(p, chosen)?.is_none() {
-            return Ok(());
+        // replaced the agent's keys just after, or locked it while it reads
+        // the vault again: then load it again.
+        match agent_holds(p, chosen) {
+            Ok(None) => return Ok(()),
+            Ok(Some(reason)) => last = Some(reason),
+            Err(e) if crate::error::code(&e) == crate::error::Code::Locked => {
+                last = Some(format!("{e:#}"));
+            }
+            Err(e) => return Err(e),
         }
     }
-    bail!(
-        "the vault kept changing while loading OpenPGP key {}; try again",
-        chosen.label
-    )
+    match last {
+        Some(reason) => bail!(Exit::locked(reason)),
+        None => bail!(
+            "the vault kept changing while loading OpenPGP key {}; try again",
+            chosen.label
+        ),
+    }
 }
 
 /// A detached signature by the agent's key `chosen`, checked against the

@@ -1013,4 +1013,18 @@ fn an_unlock_that_raced_a_save_locks_the_agent_and_reads_the_vault_again() {
         .collect();
     assert!(!unlocks[0].contains("Host two") && unlocks[1].contains("Host two"));
     println!("The agent got: unlock (without host two), lock, unlock (with host two)");
+    // The OpenPGP certificate cache is the final vault's, never the first
+    // attempt's.
+    let cache: Value = serde_json::from_slice(
+        &fs::read(a.home.join(".config/keyward/openpgp-certs.json")).unwrap(),
+    )
+    .unwrap();
+    let digest: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(a.vault_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    assert_eq!(cache["digest"], digest.as_str());
 }
