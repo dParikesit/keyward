@@ -9,12 +9,15 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub mod age_key;
 pub mod agent;
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod export;
 pub mod gpg;
 pub mod integration;
+pub mod merge;
 mod migrate;
 pub mod settings;
 mod source;

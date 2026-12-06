@@ -282,7 +282,7 @@ def main():
         ext.write_bytes(sub)
         store()
         assert b"pinned" in sign_external(code=None).stderr
-        cli("vault", "push")
+        cli("vault", "push", "--yes")
         assert b"PGP PRIVATE" not in vf.read_bytes() and release.encode() not in vf.read_bytes()
         second = client_env(d / "second", tools, d / "r2")
         run(CLI, "vault", "clone", remote, "--age-key-file", identity, env=second)

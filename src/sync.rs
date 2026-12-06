@@ -1,23 +1,45 @@
-//! Explicit synchronization of a single encrypted file on `origin`.
+//! Synchronization of the encrypted vault with `origin`, which keeps only
+//! the latest version: each push replaces the remote branch with a single
+//! commit by a neutral author, forced only with a lease on the remote tip
+//! this machine last saw.
 //!
-//! Incoming objects are inspected before any checkout or branch update. Git's
-//! index is constructed without checkout or clean/smudge filters, so the bytes
-//! validated by the vault parser are the bytes installed or committed.
+//! Every version carries a revision counter inside its encryption. This
+//! machine remembers the highest revision it has seen and the version it
+//! last synced, in a state file beside the repository that is never pushed.
+//! A pull refuses an older revision (a rollback), a push refuses a remote
+//! version this machine has not merged, and a pull merges unpushed local
+//! changes into a newer remote version entry by entry, with the last synced
+//! version as the base.
+//!
+//! Incoming objects are inspected before any checkout or branch update. Only
+//! the latest version is read and validated; older history is ignored and
+//! never published again. Git's index is constructed without checkout or
+//! clean/smudge filters, so the bytes validated by the vault parser are the
+//! bytes installed or committed.
 
-use crate::{Paths, error::Exit, vault};
-use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use crate::{
+    Paths,
+    error::Exit,
+    merge::{Change, Resolver},
+    vault::{self, Vault},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::{NamedTempFile, tempdir_in};
 
 const VAULT: &str = "vault.toml";
+/// The neutral identity of every published commit.
+const AUTHOR: &str = "keyward";
+const EMAIL: &str = "keyward@users.noreply.invalid";
+const MESSAGE: &str = "Update encrypted vault";
 
 fn git(dir: Option<&Path>) -> Command {
     let mut cmd = Command::new("git");
@@ -41,6 +63,10 @@ fn git(dir: Option<&Path>) -> Command {
         "GIT_WORK_TREE",
     ] {
         cmd.env_remove(var);
+    }
+    // A script must fail rather than wait for credentials it cannot type.
+    if crate::ui::no_input() || !io::stdin().is_terminal() {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
     }
     cmd.env("GIT_GRAFT_FILE", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
@@ -128,6 +154,14 @@ struct Repo {
 struct Head {
     branch: String,
     commit: Option<String>,
+}
+
+/// A validated commit: its tree holds exactly one regular vault.toml.
+struct Tip {
+    commit: String,
+    blob: String,
+    /// Commits before it; a latest-only remote has none.
+    parents: usize,
 }
 
 impl Repo {
@@ -227,7 +261,8 @@ impl Repo {
         Ok(())
     }
 
-    fn require_origin(&self, for_push: bool) -> Result<()> {
+    /// The single URL of `origin`.
+    fn require_origin(&self, for_push: bool) -> Result<String> {
         let fetch = self
             .text(&["remote", "get-url", "--all", "origin"])
             .context("configure the 'origin' remote before syncing")?;
@@ -242,14 +277,26 @@ impl Repo {
                 "origin must use the same single URL for fetching and pushing to verify the push target"
             );
         }
-        Ok(())
+        Ok(fetch)
     }
 
+    /// The URL of `origin`, if one is configured.
+    fn origin(&self) -> Result<Option<String>> {
+        let out = self.output(&["config", "--local", "--get", "remote.origin.url"])?;
+        if out.status.code() == Some(1) {
+            return Ok(None);
+        }
+        Ok(Some(line(checked(out, "config")?)?))
+    }
+
+    /// Fetches only the tip of the remote branch: older history is neither
+    /// needed nor validated.
     fn fetch(&self, branch: &str) -> Result<String> {
         // A rejected fetch may leave unreachable objects and FETCH_HEAD in
         // .git, but must not change any branch, index, or working vault.
         self.checked(&[
             "fetch",
+            "--depth=1",
             "--no-tags",
             "--no-prune",
             "--no-prune-tags",
@@ -304,99 +351,87 @@ impl Repo {
         ensure!(size <= vault::MAX_VAULT, "Git vault snapshot is too large");
         self.checked(&["cat-file", "blob", id])
     }
-}
 
-/// Ordered from tip to root. Every commit must be linear and contain exactly
-/// one regular non-executable file, even if an unwanted file was later removed.
-#[derive(Default)]
-struct History(Vec<(String, String)>);
-
-impl History {
-    fn read(repo: &Repo, tip: Option<&str>) -> Result<Self> {
+    /// Validates a commit whose tree must hold only a regular vault.toml.
+    fn tip(&self, commit: &str) -> Result<Tip> {
         ensure!(
-            repo.text(&["rev-parse", "--is-shallow-repository"])? == "false",
-            "refusing to sync a shallow Git history"
-        );
-        let Some(tip) = tip else {
-            return Ok(Self::default());
-        };
-        ensure!(
-            oid(tip) && repo.text(&["cat-file", "-t", tip])? == "commit",
+            oid(commit) && self.text(&["cat-file", "-t", commit])? == "commit",
             "invalid Git branch tip"
         );
-        let commits = repo.text(&[
-            "log",
-            "--format=%H %T %P",
-            "--no-notes",
-            "--no-show-signature",
-            "--no-decorate",
-            "--no-color",
-            tip,
-            "--",
-        ])?;
-        let mut entries = Vec::new();
-        let mut trees = HashMap::<&str, String>::new();
-        let mut next = Some(tip);
-        for entry in commits.lines() {
-            let ids: Vec<_> = entry.split_ascii_whitespace().collect();
-            ensure!(
-                matches!(ids.len(), 2 | 3) && ids.iter().all(|id| oid(id)),
-                "refusing a merge commit or malformed vault history"
-            );
-            ensure!(
-                next == Some(ids[0]),
-                "vault history is not linear and complete"
-            );
-            next = ids.get(2).copied();
-            let tree = ids[1];
-            if let Entry::Vacant(entry) = trees.entry(tree) {
-                let contents = repo.checked(&["ls-tree", "-z", tree])?;
-                let blob = contents
-                    .strip_prefix(b"100644 blob ")
-                    .and_then(|rest| rest.strip_suffix(b"\tvault.toml\0"))
-                    .and_then(|id| std::str::from_utf8(id).ok())
-                    .filter(|id| oid(id))
-                    .with_context(|| {
-                        format!(
-                            "unsafe Git tree in {}: expected only a regular {VAULT}",
-                            ids[0]
-                        )
-                    })?;
-                entry.insert(blob.to_owned());
-            }
-            entries.push((ids[0].to_owned(), trees[tree].clone()));
-        }
-        ensure!(
-            !entries.is_empty() && next.is_none(),
-            "incomplete vault history"
-        );
-        Ok(Self(entries))
-    }
-
-    fn contains(&self, commit: &str) -> bool {
-        self.0.iter().any(|(id, _)| id == commit)
-    }
-
-    fn tip_blob(&self) -> Option<&str> {
-        self.0.first().map(|(_, blob)| blob.as_str())
-    }
-
-    // Don't validate already shared ancestors on every sync, but never import
-    // or publish a new historical snapshot that would fail as a working vault.
-    fn validate_new(&self, repo: &Repo, stop: Option<&str>) -> Result<()> {
-        let mut seen = HashSet::new();
-        for (commit, blob) in &self.0 {
-            if stop == Some(commit.as_str()) {
-                break;
-            }
-            if seen.insert(blob) {
-                let bytes = repo.blob(blob)?;
-                let candidate = temp_vault(&repo.dir.join(".git"), &bytes)?;
-                vault::validate_file(candidate.path())
-                    .with_context(|| format!("invalid vault snapshot in Git commit {commit}"))?;
+        // The raw object names its parents even in a shallow repository.
+        let raw = self.checked(&["cat-file", "commit", commit])?;
+        let mut tree = None;
+        let mut parents = 0;
+        for header in raw.split(|b| *b == b'\n').take_while(|l| !l.is_empty()) {
+            if let Some(id) = header.strip_prefix(b"tree ") {
+                tree = std::str::from_utf8(id).ok().filter(|id| oid(id));
+            } else if header.starts_with(b"parent ") {
+                parents += 1;
             }
         }
-        Ok(())
+        let tree = tree.context("malformed Git commit")?;
+        let contents = self.checked(&["ls-tree", "-z", tree])?;
+        let blob = contents
+            .strip_prefix(b"100644 blob ")
+            .and_then(|rest| rest.strip_suffix(b"\tvault.toml\0"))
+            .and_then(|id| std::str::from_utf8(id).ok())
+            .filter(|id| oid(id))
+            .with_context(|| {
+                format!("unsafe Git tree in {commit}: expected only a regular {VAULT}")
+            })?;
+        Ok(Tip {
+            commit: commit.to_owned(),
+            blob: blob.to_owned(),
+            parents,
+        })
+    }
+
+    /// Whether `ancestor` is `commit` or in its history.
+    fn is_ancestor(&self, ancestor: &str, commit: &str) -> Result<bool> {
+        let out = self.output(&["merge-base", "--is-ancestor", ancestor, commit])?;
+        Ok(out.status.success())
+    }
+
+    /// A parentless commit of `bytes` as the only vault.toml, by the
+    /// neutral author, dated now in UTC. Returns the commit and blob IDs.
+    fn root_commit(&self, bytes: &[u8]) -> Result<(String, String)> {
+        let blob = self.input(&["hash-object", "-w", "--no-filters", "--stdin"], bytes)?;
+        let tree = self.input(
+            &["mktree"],
+            format!("100644 blob {blob}\t{VAULT}\n").as_bytes(),
+        )?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before 1970")?
+            .as_secs();
+        let date = format!("{now} +0000");
+        let mut cmd = git(Some(&self.dir));
+        cmd.args([
+            "-c",
+            &format!("user.name={AUTHOR}"),
+            "-c",
+            &format!("user.email={EMAIL}"),
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            &tree,
+            "--no-gpg-sign",
+            "-m",
+            MESSAGE,
+        ]);
+        for (name, value) in [
+            ("GIT_AUTHOR_NAME", AUTHOR),
+            ("GIT_AUTHOR_EMAIL", EMAIL),
+            ("GIT_AUTHOR_DATE", &date),
+            ("GIT_COMMITTER_NAME", AUTHOR),
+            ("GIT_COMMITTER_EMAIL", EMAIL),
+            ("GIT_COMMITTER_DATE", &date),
+        ] {
+            cmd.env(name, value);
+        }
+        let commit = line(checked(run(&mut cmd, None)?, "commit-tree")?)?;
+        ensure!(oid(&commit), "invalid new Git commit ID");
+        Ok((commit, blob))
     }
 }
 
@@ -542,6 +577,168 @@ fn advance(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// This machine's sync state
+
+/// What this machine knows about the remote, kept beside the repository
+/// (never in Git): the highest revision it has seen, and the version it
+/// last synced, as the base of a merge and the lease of the next push.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    /// The vault's age recipient; a vault encrypted to another one is
+    /// another vault.
+    recipient: String,
+    /// The highest revision this machine has seen on the remote or pushed.
+    seen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    synced: Option<Synced>,
+}
+
+/// The version this machine last pushed or pulled.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Synced {
+    revision: u64,
+    /// The remote commit that held it.
+    commit: String,
+    /// Its vault.toml blob on the remote.
+    blob: String,
+    /// The age recipient it is encrypted to on the remote.
+    #[serde(default)]
+    recipient: Option<String>,
+    /// Its ciphertext (re-encrypted after a rekey on this machine).
+    vault: String,
+}
+
+impl Synced {
+    /// `changes`, plus the move to another age key when the remote's
+    /// version uses another one than `mine` (after a rekey here: this
+    /// machine's copy of it was re-encrypted, so the entries cannot tell).
+    fn with_rekey(&self, mut changes: Vec<Change>, mine: &Vault) -> Vec<Change> {
+        if self
+            .recipient
+            .as_deref()
+            .is_some_and(|remote| remote != mine.recipient())
+            && !changes.iter().any(|c| c.kind == "recipient")
+        {
+            changes.insert(
+                0,
+                Change {
+                    change: "~",
+                    kind: "recipient",
+                    name: mine.recipient().to_owned(),
+                    fields: Vec::new(),
+                },
+            );
+        }
+        changes
+    }
+}
+
+/// The state file of the vault at `p.repo`.
+pub fn state_path(p: &Paths) -> Result<PathBuf> {
+    let parent = p
+        .repo
+        .parent()
+        .context("repository has no parent directory")?;
+    let mut name = p.repo.file_name().context("invalid vault path")?.to_owned();
+    name.push(".keyward-sync.toml");
+    Ok(parent.join(name))
+}
+
+fn load_state(p: &Paths) -> Result<Option<State>> {
+    let path = state_path(p)?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("open {}", path.display())),
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    let mut text = String::new();
+    file.take(2 * vault::MAX_VAULT as u64)
+        .read_to_string(&mut text)
+        .with_context(|| format!("read {}", path.display()))?;
+    let state: State = toml::from_str(&text).with_context(|| {
+        format!(
+            "invalid sync state in {}; delete it to sync from scratch",
+            path.display()
+        )
+    })?;
+    ensure!(
+        vault::parse_recipient(&state.recipient).is_ok()
+            && state
+                .synced
+                .as_ref()
+                .is_none_or(|s| oid(&s.commit) && oid(&s.blob) && s.revision <= state.seen),
+        "invalid sync state in {}; delete it to sync from scratch",
+        path.display()
+    );
+    Ok(Some(state))
+}
+
+fn save_state(p: &Paths, state: &State) -> Result<()> {
+    let path = state_path(p)?;
+    let dir = path.parent().context("invalid state path")?;
+    let mut file = NamedTempFile::new_in(dir).context("stage the sync state")?;
+    file.write_all(toml::to_string(state)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("save {}", path.display()))?;
+    Ok(())
+}
+
+/// Forgets what this machine knew about the remote of a vault that no
+/// longer exists (a new vault starts from scratch).
+pub fn forget_state(p: &Paths) -> Result<()> {
+    let _lock = p.lock_repo()?;
+    match fs::remove_file(state_path(p)?) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
+fn synced_state(
+    recipient: &str,
+    seen: u64,
+    tip: &Tip,
+    revision: u64,
+    bytes: &[u8],
+) -> Result<State> {
+    Ok(State {
+        recipient: recipient.to_owned(),
+        seen: seen.max(revision),
+        synced: Some(Synced {
+            revision,
+            commit: tip.commit.clone(),
+            blob: tip.blob.clone(),
+            recipient: Some(vault::declared_recipient(bytes)?),
+            vault: String::from_utf8(bytes.to_vec()).context("vault is not UTF-8")?,
+        }),
+    })
+}
+
+/// "GitHub" for a github.com URL, else "the remote".
+pub fn remote_name(url: &str) -> &'static str {
+    if url.contains("github.com") {
+        "GitHub"
+    } else {
+        "the remote"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Init and clone
+
 /// Initialize Git around an existing vault; the first push creates its first commit.
 pub fn init(p: &Paths, remote: Option<&str>) -> Result<()> {
     let _lock = p.lock_repo()?;
@@ -564,22 +761,30 @@ pub fn init(p: &Paths, remote: Option<&str>) -> Result<()> {
     }
     let repo = Repo::open(&p.repo)?;
     if let Some(url) = remote {
-        let existing = repo.output(&["config", "--local", "--get", "remote.origin.url"])?;
-        if existing.status.code() == Some(1) {
-            repo.checked(&["remote", "add", "--", "origin", url])?;
-        } else {
-            ensure!(
-                line(checked(existing, "config")?)? == url,
+        match repo.origin()? {
+            None => {
+                repo.checked(&["remote", "add", "--", "origin", url])?;
+            }
+            Some(existing) => ensure!(
+                existing == url,
                 Exit::input("origin already has a different URL; refusing to replace it")
-            );
+            ),
         }
     }
     Ok(())
 }
 
-fn check_url(url: &str) -> Result<()> {
+/// The URL of `origin` of the vault's repository, if there is one.
+pub fn origin(p: &Paths) -> Result<Option<String>> {
+    if !fs::symlink_metadata(p.repo.join(".git")).is_ok_and(|m| m.is_dir()) {
+        return Ok(None);
+    }
+    Repo::open(&p.repo)?.origin()
+}
+
+pub(crate) fn check_url(url: &str) -> Result<()> {
     ensure!(
-        !url.trim().is_empty() && !url.contains(['\n', '\r']),
+        !url.trim().is_empty() && !url.contains(['\n', '\r']) && !url.starts_with('-'),
         Exit::input("invalid Git remote URL")
     );
     Ok(())
@@ -607,6 +812,7 @@ fn clone_into(url: &str, checkout: &Path, branch: Option<&str>) -> Result<Repo> 
         "--quiet",
         "--no-local",
         "--no-checkout",
+        "--depth=1",
         "--no-tags",
         "--single-branch",
         "--template=",
@@ -622,8 +828,16 @@ fn clone_into(url: &str, checkout: &Path, branch: Option<&str>) -> Result<Repo> 
     Repo::open(checkout)
 }
 
-/// Validate a clone privately and publish it only after the entire checkout is ready.
-pub fn clone_repo(p: &Paths, url: &str) -> Result<()> {
+/// What `vault clone` installed.
+#[derive(Debug, Serialize)]
+pub struct Cloned {
+    pub revision: u64,
+    pub commit: String,
+}
+
+/// Validate the latest version privately and publish the checkout only
+/// after it is ready. Records it as this machine's synced version.
+pub fn clone_repo(p: &Paths, url: &str) -> Result<Cloned> {
     let _lock = p.lock_repo()?;
     check_url(url)?;
     require_empty_destination(&p.repo)?;
@@ -650,33 +864,473 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<()> {
         repo = clone_into(url, &temp.path().join("fallback"), Some(branch))?;
         head = repo.head()?;
     }
-    let tip = head
+    let commit = head
         .commit
         .as_deref()
         .context("remote has no checked-out vault branch")?;
-    let history = History::read(&repo, Some(tip))?;
-    history.validate_new(&repo, None)?;
-    let bytes = repo.blob(history.tip_blob().context("remote is missing its vault")?)?;
+    let tip = repo.tip(commit)?;
+    let bytes = repo.blob(&tip.blob)?;
+    let opened = vault::open_all(&[&bytes])
+        .context("invalid vault snapshot in the remote's latest version")?
+        .remove(0);
+    let state = load_state(p)?;
+    if let Some(state) = &state
+        && state.recipient == opened.recipient()
+        && opened.revision() < state.seen
+    {
+        bail!(Exit::conflict(format!(
+            "this machine has already seen v{} of this vault, but the remote holds the older \
+             v{}; refusing to roll back. If you restored an older version on purpose, delete {} \
+             and clone again",
+            state.seen,
+            opened.revision(),
+            state_path(p)?.display()
+        )));
+    }
     persist(temp_vault(&repo.dir, &bytes)?, &repo.dir.join(VAULT))?;
-    repo.checked(&["read-tree", tip])?;
+    repo.checked(&["read-tree", &tip.commit])?;
     require_empty_destination(&p.repo)?;
-    fs::rename(repo.dir, &p.repo).context("install the validated vault repository")?;
-    Ok(())
+    fs::rename(&repo.dir, &p.repo).context("install the validated vault repository")?;
+    let seen = state
+        .filter(|s| s.recipient == opened.recipient())
+        .map_or(0, |s| s.seen);
+    save_state(
+        p,
+        &synced_state(opened.recipient(), seen, &tip, opened.revision(), &bytes)?,
+    )?;
+    // An unlock in the same command reads this ciphertext again.
+    vault::remember(&bytes, &opened);
+    Ok(Cloned {
+        revision: opened.revision(),
+        commit: tip.commit,
+    })
 }
 
-/// The branch and working/index status in Git's short format, without
-/// contacting the remote.
-pub fn status(p: &Paths) -> Result<Vec<u8>> {
-    Repo::open(&p.repo)?.checked(&[
-        "status",
-        "--porcelain=v1",
-        "--branch",
-        "--ignore-submodules=all",
-    ])
+// ---------------------------------------------------------------------------
+// Push
+
+/// What `vault push` is about to publish.
+pub struct PushPlan {
+    pub url: String,
+    /// The revision on the remote it replaces; none for an empty remote.
+    pub replaces: Option<u64>,
+    /// The revision it publishes.
+    pub revision: u64,
+    /// From the remote's version (or nothing) to the published one.
+    pub changes: Vec<Change>,
+    /// The remote has older commits, from before keyward kept only the
+    /// latest version: this push removes them from the branch.
+    pub history: bool,
+    /// The remote was rolled back below this revision, which this machine
+    /// has seen; the push restores a newer version.
+    pub rollback: Option<u64>,
 }
 
-/// What `vault status --json` reports. Local only: ahead/behind compare
-/// with the last fetched state of the upstream.
+/// What `vault push` did.
+#[derive(Debug, Serialize)]
+pub struct Pushed {
+    /// The commit the remote branch holds now.
+    pub commit: String,
+    pub revision: u64,
+    /// The revision it replaced; null when the remote was empty.
+    pub replaced: Option<u64>,
+    /// False when the remote already held this version.
+    pub pushed: bool,
+    pub changes: Vec<Change>,
+}
+
+/// Publishes the working vault as the remote's only commit, after
+/// `confirm` accepts the plan. Refuses (exit code 4) when the remote holds
+/// a version this machine has not merged, unless its revision is older than
+/// one this machine has seen: then the push undoes that rollback.
+pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<Pushed> {
+    let _lock = p.lock_repo()?;
+    let repo = Repo::open(&p.repo)?;
+    let head = repo.head()?;
+    repo.require_idle()?;
+    let expanded = repo.require_origin(true)?;
+    // As configured, before any insteadOf rewriting: for the person.
+    let url = repo.origin()?.unwrap_or(expanded);
+    let local = head.commit.as_deref().map(|c| repo.tip(c)).transpose()?;
+    let mut index = IndexLock::acquire(&repo)?;
+    repo.check_index(local.as_ref().map(|tip| tip.blob.as_str()))?;
+    let working = read_vault(&repo.dir)?.context("missing working vault")?;
+    let state = load_state(p)?;
+    let synced = state.as_ref().and_then(|s| s.synced.as_ref());
+    let remote = if repo.remote_has_branch(&head.branch)? {
+        let fetched = repo.fetch(&head.branch)?;
+        Some(repo.tip(&fetched)?)
+    } else {
+        None
+    };
+    // The remote must hold the version this machine last synced (or, before
+    // keyward kept sync state, a commit in this branch's history), or else
+    // a revision older than one this machine has seen: a rollback to undo.
+    let unmerged = match &remote {
+        None => false,
+        Some(tip) => !match synced {
+            Some(s) => s.commit == tip.commit || s.blob == tip.blob,
+            None => match &head.commit {
+                Some(local) => repo.is_ancestor(&tip.commit, local)?,
+                None => false,
+            },
+        },
+    };
+    const NOT_MERGED: &str = "the remote holds a version of the vault this machine has not merged; run `kw vault pull` first";
+    let history = remote.as_ref().is_some_and(|tip| tip.parents > 0);
+    let remote_bytes = remote
+        .as_ref()
+        .map(|tip| repo.blob(&tip.blob))
+        .transpose()?;
+    let seen = state.as_ref().map_or(0, |s| s.seen);
+
+    // Nothing to publish: the remote already holds exactly this version.
+    if let Some(tip) = &remote
+        && !history
+        && remote_bytes.as_deref() == Some(working.as_slice())
+    {
+        let known = synced.filter(|s| s.blob == tip.blob);
+        let (revision, recipient) = match (known, &state) {
+            (Some(s), Some(state)) => (s.revision, state.recipient.clone()),
+            _ => {
+                let opened = vault::open_all(&[&working])?.remove(0);
+                (opened.revision(), opened.recipient().to_owned())
+            }
+        };
+        if synced.is_none_or(|s| s.commit != tip.commit || s.blob != tip.blob) {
+            save_state(p, &synced_state(&recipient, seen, tip, revision, &working)?)?;
+        }
+        repo.track(&head.branch, &tip.commit)?;
+        return Ok(Pushed {
+            commit: tip.commit.clone(),
+            revision,
+            replaced: Some(revision),
+            pushed: false,
+            changes: Vec::new(),
+        });
+    }
+
+    // Without a revision seen before, an unmerged remote cannot be older.
+    ensure!(!unmerged || seen > 0, Exit::conflict(NOT_MERGED));
+
+    // The version the remote holds as this machine can decrypt it (the last
+    // synced one, or before sync state the remote's tip), and an unmerged
+    // remote version, which must be a rollback.
+    let base_bytes = match (&remote, synced) {
+        (None, _) => None,
+        (Some(_), Some(s)) => Some(s.vault.as_bytes().to_vec()),
+        (Some(_), None) => remote_bytes.clone(),
+    };
+    let mut files: Vec<&[u8]> = vec![&working];
+    files.extend(base_bytes.as_deref());
+    if unmerged {
+        files.extend(remote_bytes.as_deref());
+    }
+    let mut opened = match vault::open_all(&files) {
+        Ok(opened) => opened,
+        Err(err) if unmerged => {
+            // An unreadable remote version, or an invalid working vault?
+            vault::open_all(&files[..files.len() - 1])
+                .context("invalid working vault; refusing to push")?;
+            bail!(Exit::conflict(format!(
+                "{NOT_MERGED} (its version could not be opened: {err:#})"
+            )));
+        }
+        Err(err) => return Err(err.context("invalid working vault; refusing to push")),
+    };
+    let theirs = unmerged.then(|| opened.pop().expect("the remote vault"));
+    let base = (opened.len() > 1).then(|| opened.pop().expect("two vaults"));
+    let mut mine = opened.pop().expect("the working vault");
+    if let Some(theirs) = &theirs {
+        ensure!(theirs.revision() < seen, Exit::conflict(NOT_MERGED));
+    }
+    let replaced = theirs.as_ref().or(base.as_ref());
+    // Every published revision is above every revision seen before, also
+    // after importing an older backup.
+    let floor = seen.max(replaced.map_or(0, Vault::revision));
+    let bump = remote_bytes.as_deref() != Some(working.as_slice()) && mine.revision() <= floor;
+    if bump {
+        mine.set_revision(floor + 1);
+    }
+    let mut changes = mine.changes_since(replaced);
+    if let (None, Some(s)) = (&theirs, synced) {
+        changes = s.with_rekey(changes, &mine);
+    }
+    let plan = PushPlan {
+        url,
+        replaces: replaced.map(Vault::revision),
+        revision: mine.revision(),
+        changes,
+        history,
+        rollback: theirs.is_some().then_some(seen),
+    };
+    confirm(&plan)?;
+    let bytes = if bump {
+        let sealed = vault::seal_vault(&mine)?.into_bytes();
+        vault::write_working(p, &sealed)?;
+        sealed
+    } else {
+        working
+    };
+    let (commit, blob) = repo.root_commit(&bytes)?;
+    let expect = remote.as_ref().map_or("", |tip| tip.commit.as_str());
+    let pushed = repo.output(&[
+        "push",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+        &format!("--force-with-lease={}:{expect}", head.branch),
+        "--",
+        "origin",
+        &format!("{commit}:{}", head.branch),
+    ])?;
+    let stderr = String::from_utf8_lossy(&pushed.stderr).trim().to_owned();
+    if !pushed.status.success() && stderr.contains("[rejected]") {
+        return Err(anyhow::Error::new(Exit::conflict(
+            "the remote changed during the push; run `kw vault pull`, then push again",
+        ))
+        .context(format!("git push failed: {stderr}")));
+    }
+    if !pushed.status.success() && stderr.contains("protected branch") {
+        bail!(
+            "git push failed: {stderr}\nkeyward replaces the branch on every push; allow force \
+             pushes to it on the remote"
+        );
+    }
+    checked(pushed, "push")?;
+    let tip = Tip {
+        commit,
+        blob,
+        parents: 0,
+    };
+    save_state(
+        p,
+        &synced_state(mine.recipient(), seen, &tip, plan.revision, &bytes)?,
+    )?;
+    advance(&repo, &head, &tip.commit, &mut index, None)?;
+    repo.track(&head.branch, &tip.commit)?;
+    Ok(Pushed {
+        commit: tip.commit,
+        revision: plan.revision,
+        replaced: plan.replaces,
+        pushed: true,
+        changes: plan.changes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pull
+
+/// What `vault pull` did.
+#[derive(Debug, Serialize)]
+pub struct Pulled {
+    /// up-to-date, updated or merged.
+    pub result: &'static str,
+    /// The remote commit this machine is synced with now.
+    pub commit: String,
+    /// The working vault's revision now.
+    pub revision: u64,
+    /// The remote's revision.
+    pub remote_revision: u64,
+    /// up-to-date: none; updated: what the remote changed; merged: what the
+    /// merged vault adds to the remote's version (what a push publishes).
+    pub changes: Vec<Change>,
+    /// The working vault has changes the remote lacks.
+    pub unpushed: bool,
+}
+
+/// Brings in the remote's latest version: adopts it when there are no
+/// local changes, else merges them with `resolve` settling conflicts.
+/// Refuses a revision older than this machine has seen (exit code 4).
+pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
+    let _lock = p.lock_repo()?;
+    let repo = Repo::open(&p.repo)?;
+    let head = repo.head()?;
+    repo.require_idle()?;
+    repo.require_origin(false)?;
+    let local = head.commit.as_deref().map(|c| repo.tip(c)).transpose()?;
+    let mut index = IndexLock::acquire(&repo)?;
+    repo.check_index(local.as_ref().map(|tip| tip.blob.as_str()))?;
+    let state = load_state(p)?;
+    let synced = state.as_ref().and_then(|s| s.synced.as_ref());
+    let seen = state.as_ref().map_or(0, |s| s.seen);
+    ensure!(
+        repo.remote_has_branch(&head.branch)?,
+        Exit::not_found("the remote has no vault yet; run `kw vault push` first")
+    );
+    let fetched = repo.fetch(&head.branch)?;
+    let remote = repo.tip(&fetched)?;
+    let working = read_vault(&repo.dir)?;
+
+    // The remote still holds the version this machine last synced.
+    if let Some(s) = synced
+        && (s.commit == remote.commit || s.blob == remote.blob)
+    {
+        let revision = working_revision(working.as_deref(), s)?;
+        let remote_revision = s.revision;
+        let unpushed = working.as_deref() != Some(s.vault.as_bytes());
+        if s.commit != remote.commit {
+            let mut state = state.expect("synced state");
+            state.synced.as_mut().expect("synced").commit = remote.commit.clone();
+            save_state(p, &state)?;
+        }
+        repo.track(&head.branch, &remote.commit)?;
+        return Ok(Pulled {
+            result: "up-to-date",
+            commit: remote.commit,
+            revision,
+            remote_revision,
+            changes: Vec::new(),
+            unpushed,
+        });
+    }
+    let theirs_bytes = repo.blob(&remote.blob)?;
+    // Before keyward kept sync state: a remote tip in this branch's history
+    // is not newer.
+    if synced.is_none()
+        && let Some(local) = &head.commit
+        && repo.is_ancestor(&remote.commit, local)?
+    {
+        let theirs = vault::open_all(&[&theirs_bytes])
+            .context("invalid vault snapshot in the remote's latest version")?
+            .remove(0);
+        save_state(
+            p,
+            &synced_state(
+                theirs.recipient(),
+                seen,
+                &remote,
+                theirs.revision(),
+                &theirs_bytes,
+            )?,
+        )?;
+        repo.track(&head.branch, &remote.commit)?;
+        let unpushed = working.as_deref() != Some(theirs_bytes.as_slice());
+        let revision = if unpushed {
+            working
+                .as_deref()
+                .map(|w| Ok::<_, anyhow::Error>(vault::open_all(&[w])?.remove(0).revision()))
+                .transpose()?
+                .unwrap_or(theirs.revision())
+        } else {
+            theirs.revision()
+        };
+        return Ok(Pulled {
+            result: "up-to-date",
+            commit: remote.commit,
+            revision,
+            remote_revision: theirs.revision(),
+            changes: Vec::new(),
+            unpushed,
+        });
+    }
+
+    // The remote changed. The base is the last synced version (before sync
+    // state existed: this branch's tip, the last version it pushed or pulled).
+    let base_bytes = match synced {
+        Some(s) => Some(s.vault.as_bytes().to_vec()),
+        None => local.as_ref().map(|tip| repo.blob(&tip.blob)).transpose()?,
+    };
+    let unpushed = match (&working, &base_bytes) {
+        (None, _) => false,
+        (Some(working), _) if *working == theirs_bytes => false,
+        (Some(working), Some(base)) => working != base,
+        (Some(_), None) => true,
+    };
+    let mut files: Vec<&[u8]> = vec![&theirs_bytes];
+    files.extend(base_bytes.as_deref());
+    if unpushed {
+        files.extend(working.as_deref());
+    }
+    let mut opened = vault::open_all(&files)
+        .context("invalid vault snapshot in the remote's latest version, or in yours")?;
+    let mine = unpushed.then(|| opened.pop().expect("the working vault"));
+    let base = (opened.len() > 1).then(|| opened.pop().expect("the base vault"));
+    let theirs = opened.pop().expect("the remote vault");
+    ensure!(
+        theirs.revision() >= seen,
+        Exit::conflict(format!(
+            "the remote holds v{}, older than v{seen}, which this machine has already seen; \
+             refusing to roll back. Run `kw vault push` to restore the newest version, or \
+             delete {} if you restored an older version on purpose",
+            theirs.revision(),
+            state_path(p)?.display()
+        ))
+    );
+    let Some(mine) = mine else {
+        // No local changes: adopt the remote's version.
+        advance(
+            &repo,
+            &head,
+            &remote.commit,
+            &mut index,
+            Some((&theirs_bytes, working.as_deref())),
+        )?;
+        repo.track(&head.branch, &remote.commit)?;
+        save_state(
+            p,
+            &synced_state(
+                theirs.recipient(),
+                seen,
+                &remote,
+                theirs.revision(),
+                &theirs_bytes,
+            )?,
+        )?;
+        vault::remember(&theirs_bytes, &theirs);
+        return Ok(Pulled {
+            result: "updated",
+            commit: remote.commit,
+            revision: theirs.revision(),
+            remote_revision: theirs.revision(),
+            changes: theirs.changes_since(base.as_ref()),
+            unpushed: false,
+        });
+    };
+    let merged = Vault::merge(base.as_ref(), &mine, &theirs, resolve)?;
+    let sealed = vault::seal_vault(&merged)?;
+    advance(
+        &repo,
+        &head,
+        &remote.commit,
+        &mut index,
+        Some((sealed.as_bytes(), working.as_deref())),
+    )?;
+    repo.track(&head.branch, &remote.commit)?;
+    save_state(
+        p,
+        &synced_state(
+            theirs.recipient(),
+            seen,
+            &remote,
+            theirs.revision(),
+            &theirs_bytes,
+        )?,
+    )?;
+    vault::remember(sealed.as_bytes(), &merged);
+    Ok(Pulled {
+        result: "merged",
+        commit: remote.commit,
+        revision: merged.revision(),
+        remote_revision: theirs.revision(),
+        changes: merged.changes_since(Some(&theirs)),
+        unpushed: true,
+    })
+}
+
+/// The working vault's revision: the synced one when it is unchanged.
+fn working_revision(working: Option<&[u8]>, synced: &Synced) -> Result<u64> {
+    match working {
+        Some(bytes) if bytes != synced.vault.as_bytes() => {
+            Ok(vault::open_all(&[bytes])?.remove(0).revision())
+        }
+        _ => Ok(synced.revision),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status
+
+/// What `vault status --json` reports.
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub repository: PathBuf,
@@ -686,22 +1340,49 @@ pub struct Status {
     pub commit: Option<String>,
     /// The tracked upstream, e.g. origin/main; null before the first push.
     pub upstream: Option<String>,
+    /// Git's view: commits ahead of and behind the last fetched upstream.
     pub ahead: Option<u64>,
     pub behind: Option<u64>,
     /// No changed, staged or untracked files.
     pub clean: bool,
-    pub changes: Vec<Change>,
+    pub changes: Vec<GitChange>,
+    /// The working vault's revision.
+    pub revision: u64,
+    /// The revision this machine last pushed or pulled; null before.
+    pub synced_revision: Option<u64>,
+    /// The highest revision this machine has seen on the remote.
+    pub seen_revision: Option<u64>,
+    /// What the working vault changes compared with the last synced
+    /// version (everything, before the first sync).
+    pub unpushed: Vec<Change>,
+    /// Null without a configured remote.
+    pub remote: Option<RemoteStatus>,
+    pub agent: crate::agent::Status,
 }
 
 #[derive(Debug, Serialize)]
-pub struct Change {
+pub struct GitChange {
     pub path: String,
     /// Git's two-letter short status, e.g. " M" or "??".
     pub status: String,
 }
 
-pub fn status_info(p: &Paths) -> Result<Status> {
-    let repo = Repo::open(&p.repo)?;
+#[derive(Debug, Serialize)]
+pub struct RemoteStatus {
+    pub url: String,
+    /// synced: it holds the version this machine last synced; newer: a
+    /// version to pull; older: a revision below one this machine has seen
+    /// (a rollback); empty: no vault yet; unknown: not contacted (--offline)
+    /// or unreachable.
+    pub state: &'static str,
+    /// Its revision; with --offline, the last synced one.
+    pub revision: Option<u64>,
+    pub commit: Option<String>,
+    /// Why it could not be checked.
+    pub error: Option<String>,
+}
+
+fn git_status(repo: &Repo, status: &mut Status) -> Result<()> {
     let out = repo.checked(&[
         "status",
         "--porcelain=v2",
@@ -709,16 +1390,6 @@ pub fn status_info(p: &Paths) -> Result<Status> {
         "--ignore-submodules=all",
         "-z",
     ])?;
-    let mut status = Status {
-        repository: p.repo.clone(),
-        branch: None,
-        commit: None,
-        upstream: None,
-        ahead: None,
-        behind: None,
-        clean: true,
-        changes: Vec::new(),
-    };
     let mut records = out
         .split(|b| *b == 0)
         .filter(|r| !r.is_empty())
@@ -728,7 +1399,7 @@ pub fn status_info(p: &Paths) -> Result<Status> {
         // Changed entries: <XY> and further fields, then the path.
         let changed = |fields: usize| {
             let parts: Vec<_> = rest.splitn(fields, ' ').collect();
-            Change {
+            GitChange {
                 status: parts[0].replace('.', " "),
                 path: parts.last().copied().unwrap_or_default().to_owned(),
             }
@@ -751,7 +1422,7 @@ pub fn status_info(p: &Paths) -> Result<Status> {
                 records.next(); // the path it was renamed or copied from
             }
             "u" => status.changes.push(changed(10)),
-            "?" | "!" => status.changes.push(Change {
+            "?" | "!" => status.changes.push(GitChange {
                 status: format!("{kind}{kind}"),
                 path: rest.to_owned(),
             }),
@@ -759,127 +1430,220 @@ pub fn status_info(p: &Paths) -> Result<Status> {
         }
     }
     status.clean = status.changes.is_empty();
+    Ok(())
+}
+
+/// The vault's revision, its unpushed changes, the remote's revision
+/// (contacting it unless `offline`) and the agent.
+pub fn status(p: &Paths, offline: bool) -> Result<Status> {
+    let _lock = p.lock_repo()?;
+    let repo = Repo::open(&p.repo)?;
+    let working = read_vault(&repo.dir)?.ok_or_else(|| {
+        Exit::not_found(format!(
+            "no vault at {}; run `kw vault init` or `kw vault clone`",
+            p.repo.display()
+        ))
+    })?;
+    let mut state = load_state(p)?;
+    let synced = state.as_ref().and_then(|s| s.synced.as_ref());
+    let head = repo.head().ok();
+    // A local tip that push would refuse is reported by push, not here.
+    let local = head
+        .as_ref()
+        .and_then(|h| h.commit.as_deref())
+        .and_then(|commit| repo.tip(commit).ok());
+    let base_bytes = match synced {
+        Some(s) => Some(s.vault.as_bytes().to_vec()),
+        None => local.as_ref().map(|tip| repo.blob(&tip.blob)).transpose()?,
+    };
+
+    // The remote, as far as it can be known without decrypting.
+    let url = repo.origin()?;
+    let mut remote = url.as_ref().map(|url| RemoteStatus {
+        url: url.clone(),
+        state: "unknown",
+        revision: synced.map(|s| s.revision),
+        commit: synced.map(|s| s.commit.clone()),
+        error: None,
+    });
+    let mut remote_bytes = None;
+    if let (Some(report), false, Some(head)) = (&mut remote, offline, &head) {
+        let fetched = repo.remote_has_branch(&head.branch).and_then(|found| {
+            found
+                .then(|| repo.fetch(&head.branch).and_then(|c| repo.tip(&c)))
+                .transpose()
+        });
+        match fetched {
+            Err(err) => report.error = Some(format!("{err:#}")),
+            Ok(None) => {
+                report.state = "empty";
+                report.revision = None;
+                report.commit = None;
+            }
+            Ok(Some(tip)) => {
+                report.commit = Some(tip.commit.clone());
+                let known = match synced {
+                    Some(s) => s.commit == tip.commit || s.blob == tip.blob,
+                    None => match &head.commit {
+                        Some(local) => repo.is_ancestor(&tip.commit, local)?,
+                        None => false,
+                    },
+                };
+                if known && synced.is_some() {
+                    report.state = "synced";
+                } else {
+                    remote_bytes = Some((repo.blob(&tip.blob)?, known));
+                }
+            }
+        }
+    }
+
+    let mut files: Vec<&[u8]> = vec![&working];
+    files.extend(base_bytes.as_deref());
+    files.extend(remote_bytes.as_ref().map(|(bytes, _)| bytes.as_slice()));
+    let mut opened = match vault::open_all(&files) {
+        Ok(opened) => opened,
+        // A remote version that cannot be opened is part of the report.
+        Err(err) if remote_bytes.is_some() => {
+            let opened = vault::open_all(&files[..files.len() - 1])?;
+            if let Some(report) = &mut remote {
+                report.error = Some(format!("its latest version could not be opened: {err:#}"));
+                report.revision = None;
+            }
+            remote_bytes = None;
+            opened
+        }
+        Err(err) => return Err(err),
+    };
+    let theirs = remote_bytes
+        .is_some()
+        .then(|| opened.pop().expect("remote"));
+    let base = (opened.len() > 1).then(|| opened.pop().expect("base"));
+    let mine = opened.pop().expect("working vault");
+    let seen = state.as_ref().map(|s| s.seen);
+    if let (Some(report), Some(theirs), Some((_, known))) = (&mut remote, &theirs, &remote_bytes) {
+        report.revision = Some(theirs.revision());
+        report.state = if *known {
+            "synced"
+        } else if seen.is_some_and(|seen| theirs.revision() < seen) {
+            "older"
+        } else {
+            "newer"
+        };
+        // Remember the newest revision seen, so a later rollback is refused.
+        if report.state == "newer" {
+            match &mut state {
+                Some(state) if state.recipient == theirs.recipient() => {
+                    state.seen = state.seen.max(theirs.revision());
+                }
+                Some(_) => {}
+                None => {
+                    state = Some(State {
+                        recipient: theirs.recipient().to_owned(),
+                        seen: theirs.revision(),
+                        synced: None,
+                    });
+                }
+            }
+            if let Some(state) = &state {
+                save_state(p, state)?;
+            }
+        }
+    }
+    let mut status = Status {
+        repository: p.repo.clone(),
+        branch: None,
+        commit: None,
+        upstream: None,
+        ahead: None,
+        behind: None,
+        clean: true,
+        changes: Vec::new(),
+        revision: mine.revision(),
+        synced_revision: state
+            .as_ref()
+            .and_then(|s| s.synced.as_ref())
+            .map(|s| s.revision),
+        seen_revision: state.as_ref().map(|s| s.seen),
+        unpushed: match state.as_ref().and_then(|s| s.synced.as_ref()) {
+            _ if base_bytes.as_deref() == Some(working.as_slice()) => Vec::new(),
+            Some(s) => s.with_rekey(mine.changes_since(base.as_ref()), &mine),
+            None => mine.changes_since(base.as_ref()),
+        },
+        remote,
+        agent: crate::agent::status(p)?,
+    };
+    git_status(&repo, &mut status)?;
+    vault::remember(&working, &mine);
     Ok(status)
 }
 
-/// Accept only a validated fast-forward, preserving unpublished local changes.
-/// Returns the commit the branch is at.
-pub fn pull(p: &Paths) -> Result<String> {
-    let _lock = p.lock_repo()?;
-    let repo = Repo::open(&p.repo)?;
-    let head = repo.head()?;
-    repo.require_idle()?;
-    repo.require_origin(false)?;
-    let local = History::read(&repo, head.commit.as_deref())?;
-    let mut index = IndexLock::acquire(&repo)?;
-    repo.check_index(local.tip_blob())?;
-    let fetched = repo.fetch(&head.branch)?;
+// ---------------------------------------------------------------------------
+// Rekey
 
-    if local.contains(&fetched) {
-        repo.track(&head.branch, &fetched)?;
-        return Ok(head.commit.clone().unwrap_or(fetched));
-    }
-    let remote = History::read(&repo, Some(&fetched))?;
-    if let Some(current) = &head.commit {
-        ensure!(
-            remote.contains(current),
-            Exit::conflict("local and remote vault histories have diverged; refusing to merge")
-        );
-    }
-    let working = read_vault(&repo.dir)?;
-    let candidate = repo.blob(remote.tip_blob().context("remote is missing its vault")?)?;
-    let previous = local.tip_blob().map(|id| repo.blob(id)).transpose()?;
-    // An unborn branch can adopt the remote only if there is no local vault
-    // yet or if the vault already has exactly the incoming bytes.
-    ensure!(
-        working == previous
-            || (head.commit.is_none() && working.as_deref() == Some(candidate.as_slice())),
-        Exit::conflict("working vault has unpublished changes; refusing to overwrite it")
-    );
-    remote.validate_new(&repo, head.commit.as_deref())?;
-    advance(
-        &repo,
-        &head,
-        &fetched,
-        &mut index,
-        Some((&candidate, working.as_deref())),
-    )?;
-    repo.track(&head.branch, &fetched)?;
-    Ok(fetched)
+/// What `vault rekey` did.
+#[derive(Debug, Serialize)]
+pub struct Rekeyed {
+    pub recipient: String,
+    pub revision: u64,
+    /// The recipient it was encrypted to before.
+    pub previous: String,
 }
 
-/// Snapshot just the vault into Git and publish the branch without force.
-/// Returns the pushed commit.
-pub fn push(p: &Paths) -> Result<String> {
+/// Re-encrypts the working vault (as a new revision) and this machine's
+/// copy of the last synced version to `recipient`, after `confirm` sees
+/// the vault. Uses the current identity to decrypt both.
+pub fn rekey(
+    p: &Paths,
+    recipient: &age::x25519::Recipient,
+    confirm: impl FnOnce(&Vault) -> Result<()>,
+) -> Result<Rekeyed> {
     let _lock = p.lock_repo()?;
-    let repo = Repo::open(&p.repo)?;
-    let head = repo.head()?;
-    repo.require_idle()?;
-    repo.require_origin(true)?;
-    let local = History::read(&repo, head.commit.as_deref())?;
-    let mut index = IndexLock::acquire(&repo)?;
-    repo.check_index(local.tip_blob())?;
-    let remote = if repo.remote_has_branch(&head.branch)? {
-        let tip = repo.fetch(&head.branch)?;
-        ensure!(
-            local.contains(&tip),
-            Exit::conflict("remote is ahead or has diverged; pull before pushing (no force push)")
-        );
-        Some(tip)
-    } else {
-        None
-    };
-    local.validate_new(&repo, remote.as_deref())?;
-
-    let bytes = read_vault(&repo.dir)?.context("missing working vault")?;
-    let candidate = temp_vault(&repo.dir.join(".git"), &bytes)?;
-    vault::validate_file(candidate.path()).context("invalid working vault; refusing to commit")?;
-    let previous = local.tip_blob().map(|id| repo.blob(id)).transpose()?;
-    let commit = if previous.as_deref() == Some(&bytes) {
-        head.commit.clone().context("missing local vault commit")?
-    } else {
-        let blob = repo.input(&["hash-object", "-w", "--no-filters", "--stdin"], &bytes)?;
-        let tree = repo.input(
-            &["mktree"],
-            format!("100644 blob {blob}\t{VAULT}\n").as_bytes(),
-        )?;
-        let mut args = vec![
-            "commit-tree",
-            &tree,
-            "--no-gpg-sign",
-            "-m",
-            "Update encrypted vault",
-        ];
-        if let Some(parent) = &head.commit {
-            args.extend(["-p", parent]);
+    vault::require(p)?;
+    let working = read_vault(&p.repo)?.context("missing working vault")?;
+    let mut state = load_state(p)?;
+    let base_bytes = state
+        .as_ref()
+        .and_then(|s| s.synced.as_ref())
+        .map(|s| s.vault.as_bytes().to_vec());
+    let mut files: Vec<&[u8]> = vec![&working];
+    files.extend(base_bytes.as_deref());
+    let mut opened = vault::open_all(&files)?;
+    let base = (opened.len() > 1).then(|| opened.pop().expect("base"));
+    let mut mine = opened.pop().expect("working vault");
+    let previous = mine.recipient().to_owned();
+    ensure!(
+        previous != recipient.to_string(),
+        Exit::input("the vault is already encrypted to this age key")
+    );
+    confirm(&mine)?;
+    mine.set_recipient(recipient);
+    let floor = state.as_ref().map_or(0, |s| s.seen).max(mine.revision());
+    mine.set_revision(floor + 1);
+    let sealed = vault::seal_vault(&mine)?;
+    // This machine's copy of the last synced version must stay readable
+    // with the new key: it is the base of the next merge.
+    if let Some(state) = &mut state {
+        state.recipient = recipient.to_string();
+        if let (Some(synced), Some(mut base)) = (&mut state.synced, base) {
+            base.set_recipient(recipient);
+            synced.vault = vault::seal_vault(&base)?;
         }
-        let commit = repo
-            .text(&args)
-            .context("create vault commit; check your Git author identity")?;
-        ensure!(oid(&commit), "invalid new Git commit ID");
-        advance(&repo, &head, &commit, &mut index, None)?;
-        commit
-    };
-    // Normal Git upload still enforces the fast-forward check if the remote
-    // advances after our fetch. A failed transfer leaves the valid local
-    // commit available for a later retry.
-    let pushed = repo.output(&[
-        "push",
-        "--no-follow-tags",
-        "--recurse-submodules=no",
-        "--",
-        "origin",
-        &format!("{commit}:{}", head.branch),
-    ])?;
-    // Rejected as a non-fast-forward: the remote moved since our fetch.
-    let stderr = String::from_utf8_lossy(&pushed.stderr).trim().to_owned();
-    if !pushed.status.success() && stderr.contains("[rejected]") {
-        return Err(anyhow::Error::new(Exit::conflict(
-            "the remote changed during the push; pull, then push again",
-        ))
-        .context(format!("git push failed: {stderr}")));
     }
-    checked(pushed, "push")?;
-    repo.track(&head.branch, &commit)?;
-    Ok(commit)
+    vault::write_working(p, sealed.as_bytes())?;
+    if let Some(state) = &state {
+        save_state(p, state).with_context(|| {
+            format!(
+                "the vault was re-encrypted, but its sync state was not updated; delete {} \
+                 before the next sync",
+                state_path(p).map_or_else(|_| "it".into(), |path| path.display().to_string())
+            )
+        })?;
+    }
+    vault::remember(sealed.as_bytes(), &mine);
+    Ok(Rekeyed {
+        recipient: recipient.to_string(),
+        revision: mine.revision(),
+        previous,
+    })
 }

@@ -283,7 +283,7 @@ def transports(d, env, file, alias, native_login):
 
 def inspect_history(remote, needles, env):
     commits = run("git", "-C", remote, "rev-list", "--all", env=env).stdout.decode().splitlines()
-    assert commits
+    assert len(commits) == 1, "the remote keeps only the latest version"
     for rev in commits:
         paths = run("git", "-C", remote, "ls-tree", "-r", "--name-only", rev, env=env).stdout
         assert paths.splitlines() == [b"vault.toml"], paths
@@ -397,7 +397,7 @@ Match originalhost another.invalid
             run("ssh-add", "-T", d / "assigned.pub", env=client)
             if not args.agent_only:
                 transports(d, env, d / "first/.ssh/config", alias, args.native_login)
-            run(CLI, "vault", "push", env=env)
+            run(CLI, "vault", "push", "--yes", env=env)
             inspect_history(remote, [alias.encode(), b"HostName 127.0.0.1", b"fixture-assigned",
                                      b"OPENSSH PRIVATE KEY", (d/"assigned").read_bytes().splitlines()[2]], env)
             env2 = client_env(d / "second", tools, d / "r2")
@@ -440,7 +440,7 @@ end }
             run(CLI, "host", "link", "external-host", "--key", "ext", env=available)
             sources = run(CLI, "key", "list", env=available).stdout
             assert b"encrypted in Git (age)" in sources and b"external (fnox)" in sources
-            run(CLI, "vault", "push", env=available)
+            run(CLI, "vault", "push", "--yes", env=available)
             inspect_history(remote, [b"WORK_SSH", b"fixture-item", b"external-host", b"OPENSSH PRIVATE KEY",
                                      (d / "external").read_bytes().splitlines()[2]], env)
             run(CLI, "vault", "pull", env=env2)

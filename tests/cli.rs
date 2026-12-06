@@ -548,7 +548,13 @@ fn json_output_follows_the_documented_schema() {
             "ahead",
             "behind",
             "clean",
-            "changes"
+            "changes",
+            "revision",
+            "synced_revision",
+            "seen_revision",
+            "unpushed",
+            "remote",
+            "agent"
         ])
     );
     assert_eq!(status["repository"], text(&env.repo));
@@ -558,6 +564,21 @@ fn json_output_follows_the_documented_schema() {
     assert_eq!(
         status["changes"],
         serde_json::json!([{ "path": "vault.toml", "status": "??" }])
+    );
+    // Never synced: everything is unpushed; no remote is configured. Every
+    // save so far counted: init, nine edits.
+    assert_eq!(status["revision"], 10);
+    assert_eq!(status["synced_revision"], Value::Null);
+    assert_eq!(status["remote"], Value::Null);
+    let unpushed = status["unpushed"].as_array().unwrap();
+    assert_eq!(
+        unpushed[0],
+        serde_json::json!({"change": "+", "kind": "global", "name": "preamble", "fields": []})
+    );
+    assert_eq!(fields(&unpushed[0]), ["change", "fields", "kind", "name"]);
+    assert_eq!(
+        fields(&status["agent"]),
+        fields(&env.json(&["agent", "status"]))
     );
 
     let agent = env.json(&["agent", "status"]);
