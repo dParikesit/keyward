@@ -661,9 +661,15 @@ fn record_fields<T: Serialize>(record: &T) -> Vec<Field> {
                                 .join(","),
                         )
                     }),
-                    ("fingerprint", Value::String(fp)) => Some(short(&visible(fp))),
+                    ("fingerprint" | "star", Value::String(fp)) => Some(short(&visible(fp))),
                     ("source", Value::Object(source)) => {
                         source.get("type").and_then(Value::as_str).map(visible)
+                    }
+                    // An SSH key's comment, and the label of the key a
+                    // rotation in progress replaces (never a secret).
+                    ("comment", Value::String(comment)) => Some(short(&visible(comment))),
+                    ("replaces", Value::Object(replaced)) => {
+                        replaced.get("label").and_then(Value::as_str).map(visible)
                     }
                     _ => None,
                 },
@@ -693,15 +699,21 @@ fn record_hints(kind: &str, old: &[Field], new: &[Field]) -> Vec<String> {
     if kind != "provider" && changed.contains(&"fingerprint") {
         return vec!["replaced by another key".into()];
     }
+    let shown = |list: &[Field], name: &str| find(list, name).and_then(|i| list[i].shown.clone());
     changed
         .into_iter()
         .map(|name| match (kind, name) {
             ("key", "public") => "public key".into(),
             ("gpg", "public") => "certificate".into(),
+            ("gpg", "star") => "★ subkey".into(),
+            ("gpg", "revocation") => "revocation certificate".into(),
+            ("key", "replaces") => match (shown(old, name), shown(new, name)) {
+                (_, Some(label)) => format!("rotation of {label}"),
+                (Some(_), None) => "rotation ended".into(),
+                (None, None) => "rotation".into(),
+            },
             (_, "source") => {
-                let shown =
-                    |list: &[Field]| find(list, "source").and_then(|i| list[i].shown.clone());
-                if shown(old) == shown(new) {
+                if shown(old, "source") == shown(new, "source") {
                     "secret".into()
                 } else {
                     "storage".into()
@@ -710,6 +722,20 @@ fn record_hints(kind: &str, old: &[Field], new: &[Field]) -> Vec<String> {
             (_, name) => name.to_owned(),
         })
         .collect()
+}
+
+/// What an added record is, when that is worth saying: the new key of a
+/// rotation in progress.
+fn added_hints(kind: &str, new: &[Field]) -> Vec<String> {
+    match kind {
+        "key" => new
+            .iter()
+            .find(|f| f.name == "replaces")
+            .and_then(|f| f.shown.clone())
+            .map(|label| vec![format!("rotation of {label}")])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// Every record added, removed or changed from `old` to `new`.
@@ -725,7 +751,7 @@ pub(crate) fn record_changes<T: Serialize>(
                 change: "+",
                 kind,
                 name: visible(label),
-                fields: Vec::new(),
+                fields: added_hints(kind, &record_fields(record)),
             }),
             Some(previous) if digest(previous) != digest(record) => changes.push(Change {
                 change: "~",
@@ -783,7 +809,10 @@ fn record_detail<T: Serialize>(
         let name = match (kind, field.name.as_str()) {
             (_, "source") => "storage",
             ("gpg", "public") => "certificate",
+            ("gpg", "star") => "★ subkey",
+            ("gpg", "revocation") => "revocation certificate",
             ("key", "public") => "public key",
+            ("key", "replaces") => "rotation of",
             (_, name) => name,
         };
         match (&field.shown, other.and_then(|o| o.shown.as_ref())) {
@@ -1045,6 +1074,109 @@ mod tests {
             "conflict: key work  hosts c (yours) vs a,b (theirs), secret differs"
         );
         assert!(!shown.contains("s9") && !shown.contains("s1"));
+    }
+
+    #[test]
+    fn changes_name_comments_rotations_the_star_and_revocations() {
+        // The shapes of vault::Key and gpg::Record, with the fields that
+        // hosts-keys and gpg-git added.
+        #[derive(Clone, Serialize)]
+        struct Replaced {
+            label: &'static str,
+            fingerprint: &'static str,
+        }
+        #[derive(Clone, Serialize)]
+        struct Key {
+            fingerprint: &'static str,
+            hosts: Vec<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            comment: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            replaces: Option<Replaced>,
+        }
+        #[derive(Clone, Serialize)]
+        struct Gpg {
+            fingerprint: &'static str,
+            public: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            star: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            revocation: Option<&'static str>,
+        }
+        let web = Key {
+            fingerprint: "SHA256:old",
+            hosts: vec!["web"],
+            comment: None,
+            replaces: None,
+        };
+        let base = BTreeMap::from([("web".to_owned(), web.clone())]);
+        let mut after = base.clone();
+        after.get_mut("web").unwrap().comment = Some("me@laptop");
+        after.insert(
+            "web.new".into(),
+            Key {
+                fingerprint: "SHA256:new",
+                hosts: vec!["web"],
+                comment: None,
+                replaces: Some(Replaced {
+                    label: "web",
+                    fingerprint: "SHA256:old",
+                }),
+            },
+        );
+        let shown: Vec<String> = record_changes("key", &base, &after)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            shown,
+            ["~ key web (comment)", "+ key web.new (rotation of web)"]
+        );
+        let mut finished = after.clone();
+        finished.get_mut("web.new").unwrap().replaces = None;
+        assert_eq!(
+            record_changes("key", &after, &finished)[0].to_string(),
+            "~ key web.new (rotation ended)"
+        );
+
+        let release = Gpg {
+            fingerprint: "AAAA",
+            public: "cert 1",
+            star: None,
+            revocation: Some("REVOCATION SECRET"),
+        };
+        let base = BTreeMap::from([("release".to_owned(), release.clone())]);
+        let grown = |star| {
+            BTreeMap::from([(
+                "release".to_owned(),
+                Gpg {
+                    public: "cert 2",
+                    star: Some(star),
+                    ..release.clone()
+                },
+            )])
+        };
+        assert_eq!(
+            record_changes("gpg", &base, &grown("1111"))[0].to_string(),
+            "~ gpg release (certificate, ★ subkey)"
+        );
+        let mut open = Vec::new();
+        let mut leave = |_: &Conflict| Ok(None);
+        merge_records(
+            "gpg",
+            &base,
+            &grown("1111"),
+            &grown("2222"),
+            &mut leave,
+            &mut open,
+        )
+        .unwrap();
+        let conflict = open[0].to_string();
+        assert_eq!(
+            conflict,
+            "conflict: gpg release  ★ subkey 1111 (yours) vs 2222 (theirs)"
+        );
+        assert!(!conflict.contains("REVOCATION"));
     }
 
     #[test]

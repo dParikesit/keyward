@@ -66,6 +66,9 @@ impl Drop for RestoreTerminal {
 struct App {
     original: String,
     draft: String,
+    /// Hosts renamed in the draft (old alias, new alias): their key links
+    /// follow when it is saved.
+    renamed: Vec<(String, String)>,
     cursor: usize,
     selected: BTreeSet<usize>,
     notice: String,
@@ -93,6 +96,7 @@ impl App {
         Self {
             draft: original.clone(),
             original,
+            renamed: Vec::new(),
             cursor: 0,
             selected: BTreeSet::new(),
             notice: String::new(),
@@ -124,9 +128,13 @@ impl App {
     fn save(&mut self, p: &Paths) -> Result<()> {
         if self.dirty() {
             let ((), refreshed) = vault::change(p, |vault| {
-                replace_if_current(&mut vault.config, &self.original, &self.draft)
+                replace_if_current(&mut vault.config, &self.original, &self.draft)?;
+                // Key links follow renamed hosts, and go with removed ones.
+                vault.follow_config(&self.original, &self.renamed);
+                Ok(())
             })?;
             self.original.clone_from(&self.draft);
+            self.renamed.clear();
             self.notice = match refreshed {
                 crate::agent::Refreshed::Updated(_) => {
                     "Saved to the encrypted vault; the unlocked agent has it.".into()
@@ -152,15 +160,22 @@ impl App {
                     self.screen = Screen::Browse;
                     self.notice.clear();
                 } else if apply {
-                    let draft = match *target {
+                    let (draft, renamed) = match *target {
                         Some(index) => {
                             let mut doc = self.draft.clone();
+                            let old = blocks(&doc)
+                                .get(index)
+                                .map(|b| b.text(&doc).to_owned())
+                                .unwrap_or_default();
+                            let renamed = renamed(&old, &buffer.text, &self.draft);
                             replace_block(&mut doc, index, buffer.text.clone())?;
-                            doc
+                            (doc, renamed)
                         }
-                        None => buffer.text.clone(),
+                        None => (buffer.text.clone(), None),
                     };
+                    let changed = draft != self.draft;
                     self.stage(draft, self.cursor);
+                    self.renamed.extend(renamed.filter(|_| changed));
                 } else {
                     buffer.key(key, true);
                 }
@@ -181,18 +196,21 @@ impl App {
                         form.fields.each_ref().map(|f| f.text.as_str()),
                         fallback,
                     )?;
-                    let index = match form.target {
+                    let (index, renamed) = match form.target {
                         Some(i) => {
+                            let renamed = renamed(&form.source, &edited, &self.draft);
                             replace_block(&mut draft, i, edited)?;
-                            i
+                            (i, renamed)
                         }
                         None => {
                             let i = blocks(&draft).len();
                             append_block(&mut draft, &edited, fallback);
-                            i
+                            (i, None)
                         }
                     };
+                    let changed = draft != self.draft;
                     self.stage(draft, index);
+                    self.renamed.extend(renamed.filter(|_| changed));
                 } else {
                     match key.code {
                         KeyCode::Tab | KeyCode::Down => {
@@ -330,6 +348,7 @@ impl App {
                 self.notice.clear();
             }
             KeyCode::Char('l') if !self.dirty() => {
+                // A fresh App: no renames carry over.
                 *self = Self::new(vault::load(p)?.config);
                 self.notice = "Reloaded the encrypted vault.".into();
             }
@@ -418,6 +437,41 @@ impl App {
                 .wrap(Wrap { trim: true }),
             notice,
         );
+    }
+}
+
+/// The host a block edit renames: the Host line lost exactly one literal
+/// alias and gained exactly one that `draft` (before the edit) does not
+/// define elsewhere. Anything else renames nothing (removed aliases lose
+/// their links when saved).
+fn renamed(old: &str, new: &str, draft: &str) -> Option<(String, String)> {
+    let patterns = |text: &str| -> Vec<String> {
+        super::entries(text, &[])
+            .into_iter()
+            .find(|e| e.kind == "host")
+            .map(|e| e.patterns)
+            .unwrap_or_default()
+    };
+    let (old, new) = (patterns(old), patterns(new));
+    let missing = |list: &[String], from: &[String]| -> Vec<String> {
+        list.iter()
+            .filter(|a| !from.iter().any(|b| b.eq_ignore_ascii_case(a)))
+            .cloned()
+            .collect()
+    };
+    match (
+        missing(&old, &new).as_slice(),
+        missing(&new, &old).as_slice(),
+    ) {
+        ([gone], [added])
+            if vault::check_hosts(&[gone.clone(), added.clone()]).is_ok()
+                && !super::aliases(draft)
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(added)) =>
+        {
+            Some((gone.clone(), added.clone()))
+        }
+        _ => None,
     }
 }
 
@@ -777,6 +831,26 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_block_edit_that_swaps_one_alias_is_a_rename() {
+        let draft = "Host web\n  HostName w\nHost db\n";
+        let rename = |old: &str, new: &str| renamed(old, new, draft);
+        assert_eq!(
+            rename("Host web\n  HostName w\n", "Host www\n  HostName w\n"),
+            Some(("web".into(), "www".into()))
+        );
+        assert_eq!(
+            rename("Host web other\n", "Host www other\n"),
+            Some(("web".into(), "www".into()))
+        );
+        // No alias swapped, two swapped, a pattern, or a name taken.
+        assert_eq!(rename("Host web\n", "Host web\n  Port 2\n"), None);
+        assert_eq!(rename("Host web\n", "Host web www\n"), None);
+        assert_eq!(rename("Host web x\n", "Host a b\n"), None);
+        assert_eq!(rename("Host web\n", "Host *.example\n"), None);
+        assert_eq!(rename("Host web\n", "Host db\n"), None);
     }
 
     #[test]

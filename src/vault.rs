@@ -1176,6 +1176,15 @@ impl Vault {
         next_revision(self.revision)
     }
 
+    /// The sync key and the one before the last rekey, for `vault export
+    /// --plaintext` (secrets: they prove a version belongs to this vault).
+    pub(crate) fn sync_keys(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.sync_key.as_ref().map(Secret::as_str),
+            self.previous_sync_key.as_ref().map(Secret::as_str),
+        )
+    }
+
     /// A digest of the sync key, to recognize this vault's versions without
     /// keeping the key itself; none for a vault saved before sync keys.
     pub(crate) fn sync_check(&self) -> Option<String> {
@@ -1504,6 +1513,22 @@ impl Vault {
             });
         }
         dropped
+    }
+
+    /// After the configuration was replaced by an editor (it was `before`):
+    /// links follow the hosts `renamed` (old alias, new alias, in the order
+    /// they were made), and links to aliases the configuration no longer
+    /// defines go, so every link still names a Host line. Links an older
+    /// vault left dangling stay.
+    pub(crate) fn follow_config(&mut self, before: &str, renamed: &[(String, String)]) {
+        for (old, new) in renamed {
+            self.rename_links(old, new);
+        }
+        // A rename target the draft dropped again (renamed then removed).
+        for (_, new) in renamed {
+            self.drop_links(new);
+        }
+        self.drop_removed_links(before);
     }
 
     /// Drops links to an alias the configuration no longer defines. Returns
@@ -2723,6 +2748,34 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("upgrade kw"), "{err:#}");
+    }
+
+    #[test]
+    fn editor_renames_and_removals_keep_links_valid() {
+        use ssh_key::rand_core::OsRng;
+        let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let mut snapshot = example(x25519::Identity::generate().to_public());
+        let v = &mut snapshot.vault;
+        v.config = "Host web\nHost db\nHost gone\n".into();
+        let before = v.config.clone();
+        v.insert_key(
+            "a",
+            &random(),
+            Storage::Age,
+            None,
+            &["web".into(), "gone".into()],
+        )
+        .unwrap();
+        v.insert_key("b", &random(), Storage::Age, None, &["db".into()])
+            .unwrap();
+        // web became www, db became tmp and then went, gone went.
+        v.config = "Host www\n".into();
+        v.follow_config(
+            &before,
+            &[("web".into(), "www".into()), ("db".into(), "tmp".into())],
+        );
+        assert_eq!(v.keys["a"].hosts, ["www"]);
+        assert!(v.keys["b"].hosts.is_empty());
     }
 
     #[test]

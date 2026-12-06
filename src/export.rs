@@ -1,6 +1,6 @@
 //! `vault export --plaintext`: the decrypted vault as readable TOML, with
-//! private keys hidden unless asked for. Read only: there is no plaintext
-//! import.
+//! secrets (private keys, the sync keys, OpenPGP revocation certificates)
+//! hidden unless asked for. Read only: there is no plaintext import.
 use crate::{
     Paths, gpg,
     vault::{self, PrivateView, Secret},
@@ -21,6 +21,12 @@ const HEADER: &str = "\
 struct Plain {
     revision: u64,
     recipient: String,
+    /// Proves a version belongs to this vault (see sync): a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_key: Option<Secret>,
+    /// The sync key before the last rekey: a secret too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_sync_key: Option<Secret>,
     ssh_config: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     keys: Vec<Key>,
@@ -37,6 +43,11 @@ struct Key {
     hosts: Vec<String>,
     storage: &'static str,
     public: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
+    /// While `key rotate` is in progress: the label of the key it replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     private: Option<Secret>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,10 +69,16 @@ struct Gpg {
     problem: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires: Option<String>,
+    /// The subkey that signs when none is named: ★, else the newest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signing_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     secret: Option<Secret>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fnox_secret: Option<String>,
+    /// The stored revocation certificate: a secret (it revokes the key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revocation_certificate: Option<Secret>,
     subkeys: Vec<Subkey>,
 }
 
@@ -74,6 +91,8 @@ struct Subkey {
     created: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires: Option<String>,
+    /// ★: signs for its key unless a program names another subkey.
+    star: bool,
 }
 
 fn secret(text: &str) -> Secret {
@@ -131,6 +150,8 @@ pub fn plaintext(p: &Paths, reveal: bool) -> Result<Zeroizing<String>> {
                 hosts: info.hosts,
                 storage: info.storage,
                 public: info.public_key,
+                comment: info.comment,
+                replaces: info.replaces,
                 private: None,
                 fnox_secret: None,
                 legacy_provider: None,
@@ -157,7 +178,7 @@ pub fn plaintext(p: &Paths, reveal: bool) -> Result<Zeroizing<String>> {
     for (label, record) in &vault.gpg {
         // From the same ciphertext: no second decryption.
         let info = gpg::show(p, label)?;
-        let (secret, fnox_secret) = gpg_source(record, reveal)?;
+        let (stored, fnox_secret) = gpg_source(record, reveal)?;
         records.push(Gpg {
             label: info.label,
             fingerprint: info.fingerprint,
@@ -166,8 +187,12 @@ pub fn plaintext(p: &Paths, reveal: bool) -> Result<Zeroizing<String>> {
             signing_capable: info.signing_capable,
             problem: info.problem,
             expires: info.expires,
-            secret,
+            signing_key: info.signing_key,
+            secret: stored,
             fnox_secret,
+            revocation_certificate: record
+                .revocation()
+                .map(|text| secret(if reveal { text } else { HIDDEN })),
             subkeys: info
                 .subkeys
                 .unwrap_or_default()
@@ -179,14 +204,19 @@ pub fn plaintext(p: &Paths, reveal: bool) -> Result<Zeroizing<String>> {
                     revoked: s.revoked,
                     created: s.created,
                     expires: s.expires,
+                    star: s.star,
                 })
                 .collect(),
         });
     }
     vault::forget();
+    let (sync_key, previous_sync_key) = vault.sync_keys();
+    let hidden = |key: &str| secret(if reveal { key } else { HIDDEN });
     let plain = Plain {
         revision: vault.revision(),
         recipient: vault.recipient().to_owned(),
+        sync_key: sync_key.map(hidden),
+        previous_sync_key: previous_sync_key.map(hidden),
         ssh_config: String::from_utf8_lossy(&crate::source::to_bytes(&vault.config)).into_owned(),
         keys,
         gpg: records,

@@ -1433,6 +1433,11 @@ fn plaintext_export_hides_private_keys_and_needs_yes() {
     let shown = a.ok(&["vault", "export", "--plaintext", "--yes"]);
     let parsed: toml::Value = toml::from_str(&shown).unwrap();
     assert_eq!(parsed["revision"].as_integer(), Some(4));
+    // The sync keys prove a version is this vault's: secrets too.
+    assert_eq!(
+        parsed["sync_key"].as_str(),
+        Some("(hidden; add --reveal-secrets)")
+    );
     assert_eq!(parsed["ssh_config"].as_str(), Some(BASE));
     let key = &parsed["keys"][0];
     assert_eq!(key["label"].as_str(), Some("work"));
@@ -1453,6 +1458,78 @@ fn plaintext_export_hides_private_keys_and_needs_yes() {
         "--yes",
     ]);
     assert!(revealed.contains("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    let revealed: toml::Value = toml::from_str(&revealed).unwrap();
+    assert_eq!(revealed["sync_key"].as_str().unwrap().len(), 44);
+    // A key comment and a rotation in progress show; an OpenPGP key's
+    // revocation certificate is a secret, its ★ subkey is not.
+    a.ok(&["key", "new", "laptop", "--comment", "me@laptop"]);
+    a.ok(&["key", "rotate", "work"]);
+    a.ok(&[
+        "gpg",
+        "new",
+        "release",
+        "--name",
+        "Ada",
+        "--email",
+        "ada@example.invalid",
+    ]);
+    let shown = a.ok(&["vault", "export", "--plaintext", "--yes"]);
+    let parsed: toml::Value = toml::from_str(&shown).unwrap();
+    let key = |label: &str| {
+        parsed["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["label"].as_str() == Some(label))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(key("laptop")["comment"].as_str(), Some("me@laptop"));
+    let rotating = parsed["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k.get("replaces").is_some())
+        .unwrap();
+    assert_eq!(rotating["replaces"].as_str(), Some("work"));
+    let gpg = &parsed["gpg"][0];
+    assert_eq!(
+        gpg["revocation_certificate"].as_str(),
+        Some("(hidden; add --reveal-secrets)")
+    );
+    assert_eq!(
+        gpg["secret"].as_str(),
+        Some("(hidden; add --reveal-secrets)")
+    );
+    let star = gpg["subkeys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["star"].as_bool() == Some(true))
+        .unwrap();
+    assert_eq!(star["fingerprint"].as_str(), gpg["signing_key"].as_str());
+    assert!(!shown.contains("BEGIN PGP"), "{shown}");
+    let revealed = a.ok(&[
+        "vault",
+        "export",
+        "--plaintext",
+        "--reveal-secrets",
+        "--yes",
+    ]);
+    let revealed: toml::Value = toml::from_str(&revealed).unwrap();
+    let gpg = &revealed["gpg"][0];
+    assert!(
+        gpg["secret"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN PGP PRIVATE KEY BLOCK-----")
+    );
+    assert!(
+        gpg["revocation_certificate"]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN PGP ")
+    );
     a.fails(
         &["vault", "export", "--reveal-secrets", "x"],
         2,

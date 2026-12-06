@@ -268,6 +268,12 @@ impl Record {
         self.star.as_deref()
     }
 
+    /// The stored revocation certificate (armored), a secret: whoever has
+    /// it can revoke the key.
+    pub(crate) fn revocation(&self) -> Option<&str> {
+        self.revocation.as_deref()
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         let public = self.public()?;
         match &self.source {
