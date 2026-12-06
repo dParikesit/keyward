@@ -371,12 +371,14 @@ pub fn subkey_use(p: &Paths, label: &str, subkey: &str) -> Result<Info> {
     })
 }
 
-/// Revokes one subkey (it is retired: its earlier signatures stay valid).
+/// Revokes one subkey: retired (its earlier signatures stay good for git),
+/// or `compromised` (a hard revocation: none of its signatures are good).
 /// `confirm` sees the subkey's fingerprint first.
 pub fn subkey_revoke(
     p: &Paths,
     label: &str,
     subkey: &str,
+    compromised: bool,
     passphrase: Passphrase,
     confirm: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Info> {
@@ -393,8 +395,13 @@ pub fn subkey_revoke(
         .context("subkey vanished")?
         .key()
         .clone();
+    let (reason, text): (_, &[u8]) = if compromised {
+        (ReasonForRevocation::KeyCompromised, b"compromised")
+    } else {
+        (ReasonForRevocation::KeyRetired, b"retired by kw")
+    };
     let revocation = SubkeyRevocationBuilder::new()
-        .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"retired by kw")?
+        .set_reason_for_revocation(reason, text)?
         .build(&mut signer, &tsk, &key, None)?;
     let tsk = tsk.insert_packets(revocation)?.0;
     let mut updated = read.clone();

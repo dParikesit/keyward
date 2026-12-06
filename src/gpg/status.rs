@@ -215,10 +215,12 @@ impl VerificationHelper for Helper<'_> {
             // A policy rejection (such as SHA-1) is not a forgery: GnuPG's
             // "cannot check" rather than "bad".
             Err(VerificationError::BadSignature { sig, error, .. })
-                if matches!(
-                    error.downcast_ref::<pgp::Error>(),
-                    Some(pgp::Error::PolicyViolation(..))
-                ) =>
+                if error.chain().any(|e| {
+                    matches!(
+                        e.downcast_ref::<pgp::Error>(),
+                        Some(pgp::Error::PolicyViolation(..))
+                    )
+                }) =>
             {
                 Outcome::Error(issuer(sig).0, Some(Made::of(sig)), format!("{error:#}"))
             }
@@ -438,6 +440,45 @@ mod tests {
         let keys = vec![known("old", &cert, false)];
         match verify(&keys, &sig, &b"data"[..])? {
             Outcome::ExpiredKey(who, _) => assert!(!who.own),
+            other => panic!("{other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_signature_the_policy_rejects_cannot_be_checked_and_is_not_bad() -> Result<()> {
+        use sequoia_openpgp::{
+            packet::signature::SignatureBuilder,
+            serialize::Serialize as _,
+            types::{HashAlgorithm, SignatureType},
+        };
+        let (cert, _) = CertBuilder::new()
+            .set_creation_time(SystemTime::now() - Duration::from_secs(7200))
+            .add_userid("Old <old@example.invalid>")
+            .add_signing_subkey()
+            .generate()?;
+        let policy = StandardPolicy::new();
+        let mut key = cert
+            .keys()
+            .with_policy(&policy, None)
+            .for_signing()
+            .secret()
+            .next()
+            .unwrap()
+            .key()
+            .clone()
+            .into_keypair()?;
+        let sig = SignatureBuilder::new(SignatureType::Binary)
+            .set_hash_algo(HashAlgorithm::SHA1)
+            .sign_message(&mut key, b"data")?;
+        let mut bytes = Vec::new();
+        pgp::Packet::from(sig).serialize(&mut bytes)?;
+        let keys = vec![known("old", &cert, true)];
+        match verify(&keys, &bytes, &b"data"[..])? {
+            Outcome::Error(Some(_), Some(made), reason) => {
+                assert_eq!(made.hash_algo, u8::from(HashAlgorithm::SHA1));
+                assert!(reason.to_lowercase().contains("sha1"), "{reason}");
+            }
             other => panic!("{other:?}"),
         }
         Ok(())

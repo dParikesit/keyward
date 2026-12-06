@@ -92,15 +92,12 @@ fn entry(
 
 /// Every key's signing keys for `kw agent unlock`. In a terminal, a key with
 /// a passphrase asks for it (Enter skips it); otherwise it is skipped with a
-/// notice. Also caches the public certificates for this unlock.
+/// notice. Takes no lock: prompts never hold up other commands.
 pub(crate) fn unlock_snapshot(
     records: &BTreeMap<String, Record>,
     revision: [u8; 32],
     ui: &Ui,
 ) -> Result<Snapshot> {
-    if let Err(e) = cache::write(records, &revision) {
-        eprintln!("warning: could not save the OpenPGP certificate cache: {e:#}");
-    }
     let mut entries = Vec::new();
     for (label, record) in records.iter().filter(|(_, r)| r.can_sign()) {
         let entry = entry(label, record, None, Some(ui))?;
@@ -112,10 +109,35 @@ pub(crate) fn unlock_snapshot(
     Ok(Snapshot { revision, entries })
 }
 
+/// Caches the certificates of an unlock, holding the order lock: only if the
+/// vault is still the `revision` they were decrypted from (a key change in
+/// the meantime cached newer ones). Problems are warnings: SSH unlocks
+/// regardless.
+pub(crate) fn cache_unlocked(p: &Paths, records: &BTreeMap<String, Record>, revision: &[u8; 32]) {
+    let result = (|| -> Result<()> {
+        if crate::vault::revision(p)? != *revision {
+            eprintln!(
+                "The vault changed while unlocking: the agent may lack those OpenPGP changes \
+                 (kw agent unlock again loads them)."
+            );
+            return Ok(());
+        }
+        cache::write(records, revision)
+    })();
+    if let Err(e) = result {
+        eprintln!("warning: the OpenPGP certificate cache was not updated ({e:#})");
+    }
+}
+
 /// After a command changed the vault's OpenPGP keys: caches the public
 /// certificates of `records` and gives an unlocked agent the `changed` keys,
 /// without asking for anything. Problems are warnings: the vault changed.
-pub(crate) fn after_change(p: &Paths, records: &BTreeMap<String, Record>, changed: Vec<Changed>) {
+pub(crate) fn after_change(
+    p: &Paths,
+    records: &BTreeMap<String, Record>,
+    changed: Vec<Changed>,
+    before: Option<[u8; 32]>,
+) {
     let revision = match crate::vault::revision(p) {
         Ok(revision) => revision,
         Err(e) => {
@@ -155,7 +177,7 @@ pub(crate) fn after_change(p: &Paths, records: &BTreeMap<String, Record>, change
             }
             updates.push(Update::Merge(entry));
         }
-        agent::gpg_update(p, &revision, &updates)?;
+        agent::gpg_update(p, &before.unwrap_or(revision), &revision, &updates)?;
         Ok(())
     })();
     if let Err(e) = result {

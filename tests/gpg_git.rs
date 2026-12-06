@@ -1607,11 +1607,25 @@ fn git_reports_bad_unknown_revoked_and_retired_signatures() {
     // Rotating: a new ★ subkey, then the first one retired. What the first
     // one signed before stays good; new commits use the new subkey.
     std::thread::sleep(Duration::from_millis(1500));
-    env.json(&["gpg", "subkey", "new", "work"]);
+    let second = star(&env.json(&["gpg", "subkey", "new", "work"]));
     env.json(&["gpg", "subkey", "revoke", "work", &first, "--yes"]);
     assert_eq!(verdict(&old), "G", "retired after it signed");
     let new = commit("signed by the new subkey");
     assert_eq!(verdict(&new), "G");
+    // A subkey revoked as compromised: none of its signatures are good.
+    env.json(&["gpg", "subkey", "new", "work"]);
+    env.json(&[
+        "gpg",
+        "subkey",
+        "revoke",
+        "work",
+        &second,
+        "--compromised",
+        "--yes",
+    ]);
+    assert_eq!(verdict(&new), "R");
+    assert_eq!(verdict(&old), "G");
+    assert_eq!(verdict(&commit("signed by the third subkey")), "G");
     // Revoking the whole key (its stored certificate, a hard revocation)
     // spoils every signature.
     env.ok(&["gpg", "revoke", "work", "--yes"]);
@@ -1719,4 +1733,33 @@ fn an_unusual_git_email_never_reaches_the_allowed_signers_file() {
     assert_eq!(result["allowed_signers"], Value::Null);
     assert_eq!(result["test_signature"]["ok"], true, "{result}");
     assert!(!env.config().join("allowed_signers").exists());
+}
+
+#[test]
+fn unlock_still_works_when_the_certificate_cache_cannot_be_written() {
+    let env = Env::new();
+    env.vault();
+    env.json(&[
+        "gpg",
+        "new",
+        "work",
+        "--name",
+        "Ada",
+        "--email",
+        "ada@example.invalid",
+    ]);
+    let _agent = env.start();
+    // Others may write the directory: kw refuses to keep its cache there.
+    fs::set_permissions(env.config(), fs::Permissions::from_mode(0o770)).unwrap();
+    let out = env.run(&["agent", "unlock"]);
+    fs::set_permissions(env.config(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("the OpenPGP certificate cache was not updated"),
+        "{}",
+        stderr(&out)
+    );
+    let agent = env.json(&["agent", "status"]);
+    assert_eq!(agent["locked"], false);
+    assert_eq!(agent["signers"][0]["label"], "work");
 }

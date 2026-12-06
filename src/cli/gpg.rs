@@ -221,6 +221,9 @@ pub enum SubkeyCommand {
         label: Option<String>,
         /// The subkey: fingerprint or long key ID
         subkey: Option<String>,
+        /// Its secret key leaked or may have: no signature it ever made is good any more
+        #[arg(long)]
+        compromised: bool,
         #[command(flatten)]
         yes: Yes,
         #[command(flatten)]
@@ -834,14 +837,23 @@ fn subkey(p: &Paths, ui: &Ui, command: SubkeyCommand) -> Result<()> {
         SubkeyCommand::Revoke {
             label,
             subkey,
+            compromised,
             yes,
             passphrase,
         } => {
             let label = choose(p, ui, label, "<LABEL>", "OpenPGP key", true)?;
             let subkey = pick_subkey(p, ui, &label, subkey, false)?;
             let mut ask = asker(ui, &passphrase, "OpenPGP primary key passphrase: ");
-            let key = gpg::subkey_revoke(p, &label, &subkey, &mut ask, |fp| {
-                ui.confirm(yes.yes, &format!("revoke subkey {fp} of {label}"))
+            let key = gpg::subkey_revoke(p, &label, &subkey, compromised, &mut ask, |fp| {
+                let action = if compromised {
+                    format!(
+                        "revoke subkey {fp} of {label} as compromised; git will reject every \
+                         signature it made"
+                    )
+                } else {
+                    format!("revoke subkey {fp} of {label}")
+                };
+                ui.confirm(yes.yes, &action)
             })?;
             ui.emit(&key, |out| {
                 summary(out, &format!("Revoked subkey {subkey} of {label}"), &key)

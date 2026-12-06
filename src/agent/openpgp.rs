@@ -315,12 +315,13 @@ pub(crate) fn gpg_sign(
     response(&mut s)
 }
 
-/// Gives a running, unlocked agent `updates` from vault `revision`. `None`
-/// when the agent is not running or locked: it gets all keys at the next
-/// unlock anyway.
+/// Gives a running, unlocked agent `updates` that took the vault from
+/// revision `before` to `after`. `None` when the agent is not running or
+/// locked: it gets all keys at the next unlock anyway.
 pub(crate) fn gpg_update(
     p: &Paths,
-    revision: &[u8; 32],
+    before: &[u8; 32],
+    after: &[u8; 32],
     updates: &[Update],
 ) -> Result<Option<String>> {
     if updates.is_empty() {
@@ -331,7 +332,8 @@ pub(crate) fn gpg_update(
         return Ok(None);
     };
     let mut request = Zeroizing::new(vec![GPG_UPDATE]);
-    request.extend(revision);
+    request.extend(before);
+    request.extend(after);
     request.extend((updates.len() as u32).to_be_bytes());
     for update in updates {
         match update {
@@ -357,8 +359,11 @@ pub(crate) fn gpg_update(
     }
 }
 
-/// Applies a GPG_UPDATE request to an unlocked agent.
+/// Applies a GPG_UPDATE request to an unlocked agent. Keys that were current
+/// before the change stay current after it; changed keys get the new
+/// revision.
 pub(super) fn serve_update(server: &Server, mut data: &[u8]) -> Result<String> {
+    let before = take_revision(&mut data)?;
     let revision = take_revision(&mut data)?;
     let count = take_u32(&mut data)?;
     ensure!(count <= MAX_IDENTITIES, "too many OpenPGP updates");
@@ -408,6 +413,11 @@ pub(super) fn serve_update(server: &Server, mut data: &[u8]) -> Result<String> {
         keys.entries.len() <= MAX_IDENTITIES,
         "too many OpenPGP keys"
     );
+    for entry in keys.entries.values_mut() {
+        if entry.revision == before {
+            entry.revision = revision;
+        }
+    }
     Ok("OpenPGP keys updated".into())
 }
 
@@ -898,10 +908,23 @@ mod tests {
             .find(|fp| *fp != first)
             .unwrap();
         // A public update (a ★ move, a fnox key) keeps the loaded key.
-        assert!(gpg_update(&f.paths, &[1; 32], &[merge(LABEL, public(&grown)?)])?.is_some());
+        assert!(
+            gpg_update(
+                &f.paths,
+                &[1; 32],
+                &[1; 32],
+                &[merge(LABEL, public(&grown)?)]
+            )?
+            .is_some()
+        );
         assert_eq!(f.loaded(), [format!("{LABEL} {first}")]);
         // An update with secrets adds them.
-        gpg_update(&f.paths, &[1; 32], &[Update::Merge(entry(LABEL, &grown)?)])?;
+        gpg_update(
+            &f.paths,
+            &[1; 32],
+            &[1; 32],
+            &[Update::Merge(entry(LABEL, &grown)?)],
+        )?;
         let mut both = vec![format!("{LABEL} {first}"), format!("{LABEL} {second}")];
         both.sort();
         assert_eq!(f.loaded(), both);
@@ -924,25 +947,82 @@ mod tests {
             .set_reason_for_revocation(ReasonForRevocation::KeyRetired, b"")?
             .build(&mut signer, &grown, &first_key, None)?;
         let revoked = grown.clone().insert_packets(revocation)?.0;
-        gpg_update(&f.paths, &[2; 32], &[merge(LABEL, public(&revoked)?)])?;
+        gpg_update(
+            &f.paths,
+            &[2; 32],
+            &[2; 32],
+            &[merge(LABEL, public(&revoked)?)],
+        )?;
         assert_eq!(f.loaded(), [format!("{LABEL} {second}")]);
         assert!(f.sign(LABEL, &first, b"x").is_err());
         // A different key under the label replaces it.
         let other = cert()?;
-        gpg_update(&f.paths, &[3; 32], &[merge(LABEL, public(&other)?)])?;
+        gpg_update(
+            &f.paths,
+            &[3; 32],
+            &[3; 32],
+            &[merge(LABEL, public(&other)?)],
+        )?;
         assert!(f.loaded().is_empty());
         // Removal, and an update on a locked agent changes nothing.
         gpg_update(
             &f.paths,
             &[3; 32],
+            &[3; 32],
             &[Update::Merge(entry(LABEL, &release)?)],
         )?;
         assert_eq!(f.loaded(), [format!("{LABEL} {first}")]);
-        gpg_update(&f.paths, &[3; 32], &[Update::Remove(LABEL.into())])?;
+        gpg_update(
+            &f.paths,
+            &[3; 32],
+            &[3; 32],
+            &[Update::Remove(LABEL.into())],
+        )?;
         assert!(f.loaded().is_empty());
         f.lock()?;
         let update = Update::Merge(entry(LABEL, &release)?);
-        assert!(gpg_update(&f.paths, &[4; 32], &[update])?.is_none());
+        assert!(gpg_update(&f.paths, &[4; 32], &[4; 32], &[update])?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_change_keeps_unchanged_keys_current_unless_the_vault_moved_on() -> Result<()> {
+        let f = fixture(IO_TIMEOUT)?;
+        let (a, b) = (cert()?, cert()?);
+        f.unlock(&[("a", &a), ("b", &b)])?; // revision [7; 32]
+        let stale = |revision: [u8; 32]| -> Vec<String> {
+            let state = f.server.state.read().unwrap();
+            let text = state
+                .unlocked
+                .as_ref()
+                .unwrap()
+                .gpg
+                .describe(Some(revision));
+            let mut labels: Vec<_> = text
+                .lines()
+                .filter(|l| l.ends_with("vault changed since unlock"))
+                .filter_map(|l| l.strip_prefix("OpenPGP signer "))
+                .map(|l| l.split(':').next().unwrap().to_owned())
+                .collect();
+            labels.sort();
+            labels
+        };
+        // A change from the revision the agent has: every key stays current.
+        gpg_update(
+            &f.paths,
+            &[7; 32],
+            &[9; 32],
+            &[Update::Merge(entry("a", &a)?)],
+        )?;
+        assert!(stale([9; 32]).is_empty());
+        // The vault moved on meanwhile (a pull): unchanged keys are stale.
+        gpg_update(
+            &f.paths,
+            &[8; 32],
+            &[10; 32],
+            &[Update::Merge(entry("a", &a)?)],
+        )?;
+        assert_eq!(stale([10; 32]), ["b"]);
         Ok(())
     }
 

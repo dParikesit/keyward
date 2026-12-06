@@ -182,15 +182,22 @@ pub fn unlock(p: &Paths) -> Result<String> {
     // Never give passphrases to the daemon. Only the decrypted snapshot
     // travels over the authenticated local socket. Provider resolution
     // can prompt indefinitely, so do not hold a connection during it.
-    // OpenPGP key changes wait until the agent has this snapshot, so the
-    // certificate cache and the agent never end up older than the vault.
-    let _order = crate::gpg::order_lock()?;
     let (config, keys, gpg, revision) = vault::unlock_material(p)?;
     let ui = crate::ui::Ui::new(false, false);
-    let gpg = crate::gpg::unlock_snapshot(&gpg, revision, &ui)?;
-    let payload = encode_unlock(&config, &keys, &gpg)?;
+    let snapshot = crate::gpg::unlock_snapshot(&gpg, revision, &ui)?;
+    let payload = encode_unlock(&config, &keys, &snapshot)?;
     drop(keys);
-    drop(gpg.entries);
+    drop(snapshot);
+    // Prompts are over. OpenPGP key changes wait until the agent has this
+    // snapshot, so the certificate cache never ends up older than the
+    // vault; a broken settings directory never blocks SSH.
+    let order = crate::gpg::order_lock()
+        .map_err(|e| eprintln!("warning: the OpenPGP certificate cache was not updated ({e:#})"))
+        .ok();
+    if order.is_some() {
+        crate::gpg::cache_unlocked(p, &gpg, &revision);
+    }
+    drop(gpg);
     let mut socket =
         connect(&control)?.ok_or_else(|| Exit::locked("agent stopped while unlocking"))?;
     deadlines(&socket, UNLOCK_TIMEOUT)?;

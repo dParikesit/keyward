@@ -18,7 +18,7 @@ pub use keys::{
     Algo, Expiry, NewKey, NewSubkey, Revoked, generate, revoke, subkey_new, subkey_revoke,
     subkey_use, user_id,
 };
-pub(crate) use load::{AgentEntry, Snapshot, Update, unlock_snapshot};
+pub(crate) use load::{AgentEntry, Snapshot, Update, cache_unlocked, unlock_snapshot};
 pub use select::Chosen;
 
 use crate::{
@@ -398,7 +398,13 @@ fn edit<T>(
     p: &Paths,
     f: impl FnOnce(&mut BTreeMap<String, Record>) -> Result<(T, Vec<load::Changed>)>,
 ) -> Result<T> {
-    let _order = cache::lock()?;
+    // Decrypt before taking the order lock: a protected identity's prompt
+    // must not hold up other commands (the edit reuses this decryption).
+    vault::load(p)?;
+    let order = cache::lock()
+        .map_err(|e| eprintln!("warning: OpenPGP changes are not ordered or cached ({e:#})"))
+        .ok();
+    let before = vault::revision(p).ok();
     let mut done = None;
     vault::mutate(p, |v| {
         let (value, changed) = f(&mut v.gpg)?;
@@ -406,7 +412,8 @@ fn edit<T>(
         Ok(())
     })?;
     let (value, changed, records) = done.expect("set by mutate");
-    load::after_change(p, &records, changed);
+    load::after_change(p, &records, changed, before);
+    drop(order);
     Ok(value)
 }
 
@@ -839,7 +846,6 @@ pub fn agent_holds(p: &Paths, chosen: &Chosen) -> Result<Option<String>> {
 /// Loads `chosen`'s signing keys into the agent from the vault, asking
 /// `passphrase` for a protected key: for a key that was skipped at unlock.
 pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Result<()> {
-    let _order = cache::lock()?;
     let (mut vault, revision) = vault::load_revision(p)?;
     vault::forget();
     let records = vault.gpg.clone();
@@ -866,13 +872,20 @@ pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Re
                 .unwrap_or("its signing key is not available")
         )));
     }
+    // Prompts are over: order with key changes and unlocks.
+    let _order = cache::lock()?;
+    ensure!(
+        vault::revision(p)? == revision,
+        "the vault changed while loading OpenPGP key {}; try again",
+        chosen.label
+    );
     cache::write(&records, &revision)?;
     let entry = AgentEntry {
         label: chosen.label.clone(),
         cert: unlocked.cert,
         note: unlocked.note.unwrap_or_default(),
     };
-    match agent::gpg_update(p, &revision, &[Update::Merge(entry)])? {
+    match agent::gpg_update(p, &revision, &revision, &[Update::Merge(entry)])? {
         Some(_) => Ok(()),
         None => bail!(Exit::locked("keyward agent is locked; run kw agent unlock")),
     }

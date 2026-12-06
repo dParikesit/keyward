@@ -1174,6 +1174,9 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
 /// when the agent cannot sign yet: locked, stopped, or without the key.
 fn test_signature(p: &Paths, ui: &Ui, program: &str, sign: &Sign, email: Option<&str>) -> Check {
     if let Err(e) = agent_ready(p) {
+        if crate::error::code(&e) != crate::error::Code::Locked {
+            return Check::failed(format!("{e:#}"));
+        }
         match offer_unlock(p, ui, &e) {
             Ok(true) => {}
             Ok(false) => return Check::skipped(format!("{e:#}")),

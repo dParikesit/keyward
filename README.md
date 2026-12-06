@@ -484,6 +484,7 @@ kw gpg subkey list work            # ★ marks the subkey that signs
 kw gpg subkey new work             # a new signing subkey, now ★ (--no-use keeps ★)
 kw gpg subkey use work SUBKEY      # move ★ (fingerprint or long key ID)
 kw gpg subkey revoke work SUBKEY   # retire a subkey; git still accepts what it signed before
+kw gpg subkey revoke work SUBKEY --compromised   # leaked: none of its signatures count
 kw gpg use work                    # this machine's default key, for programs that name none
 kw gpg revoke work > revoked.asc   # revoke the whole key; publish the printed certificate
 ```
@@ -491,7 +492,9 @@ kw gpg revoke work > revoked.asc   # revoke the whole key; publish the printed c
 Subkeys can only be added or revoked for a key whose primary secret key is
 in the vault (made by `kw gpg new`, or imported in full). `gpg subkey revoke`
 retires a subkey (a soft revocation): it stops signing, and git still
-accepts the signatures it made before. `gpg revoke` revokes the whole key
+accepts the signatures it made before. With `--compromised` (its secret
+leaked or may have) it is a hard revocation instead, and git rejects every
+signature it made. `gpg revoke` revokes the whole key
 with the stored revocation certificate (or one made from the vault's primary
 key), a hard revocation for a lost or compromised key: git then reports
 every signature of the key as made by a revoked key. It cannot be undone.
@@ -536,7 +539,10 @@ When a program asks `kw` to sign (`-u` for gpg, `--key` for `kw gpg sign`):
 * **Changes.** `gpg new`, `import`, `rm`, `revoke` and `subkey new|use|revoke`
   update the cache and an unlocked agent at once, without asking again. A
   vault changed elsewhere (`kw vault pull`, `kw vault import`) reaches the
-  agent and the cache at the next `kw agent unlock`.
+  agent and the cache at the next `kw agent unlock`. A lock file beside the
+  cache orders these updates (never while kw prompts); a command that finds
+  it busy says it is waiting. If the cache cannot be written, unlock warns and
+  SSH still unlocks.
 * **Output:** to check the signature, a regular file is read twice; stdin or
   pipe input is buffered in memory, beyond 8 MiB in an unnamed temporary
   file. For binary output omit `--armor`; use `-o PATH` to choose a new
