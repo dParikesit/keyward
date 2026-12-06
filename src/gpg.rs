@@ -30,6 +30,7 @@ pub use select::Chosen;
 use crate::{
     Paths, agent,
     error::Exit,
+    ui::Waiting,
     vault::{self, Secret},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -98,10 +99,11 @@ fn open(path: &Path) -> Result<File> {
 }
 
 fn input(path: &Path) -> Result<Box<dyn Read + Send + Sync>> {
+    // A path may name a pipe (`<(…)`, /dev/fd/N) as well as stdin.
     if path == Path::new("-") {
-        Ok(Box::new(io::stdin()))
+        Ok(Box::new(Waiting(io::stdin())))
     } else {
-        Ok(Box::new(open(path)?))
+        Ok(Box::new(Waiting(open(path)?)))
     }
 }
 
@@ -766,12 +768,15 @@ impl Signed {
         Ok(if file.metadata()?.is_file() {
             Self::File(file)
         } else {
-            Self::Stream(Box::new(file), tempfile::spooled_tempfile(SPOOL))
+            Self::Stream(Box::new(Waiting(file)), tempfile::spooled_tempfile(SPOOL))
         })
     }
 
     pub fn stdin() -> Self {
-        Self::Stream(Box::new(io::stdin()), tempfile::spooled_tempfile(SPOOL))
+        Self::Stream(
+            Box::new(Waiting(io::stdin())),
+            tempfile::spooled_tempfile(SPOOL),
+        )
     }
 
     fn again(self) -> io::Result<Box<dyn Read + Send + Sync>> {

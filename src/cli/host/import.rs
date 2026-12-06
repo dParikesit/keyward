@@ -11,7 +11,7 @@ use crate::{
     },
     error::Exit,
     integration,
-    ui::{PassphraseArgs, Ui},
+    ui::{PassphraseArgs, Ui, Waiting},
     vault::{self, KeyInfo, Storage},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -140,13 +140,18 @@ fn tilde(path: &Path, home: &Path) -> String {
 fn read(file: &Path) -> Result<Vec<u8>> {
     if file == Path::new("-") {
         let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
+        Waiting(io::stdin().lock())
             .read_to_end(&mut bytes)
             .context("read SSH config from stdin")?;
         return Ok(bytes);
     }
-    match fs::read(file) {
+    // The path may name a pipe (`<(…)`, /dev/fd/N).
+    let read = fs::File::open(file).and_then(|file| {
+        let mut bytes = Vec::new();
+        Waiting(file).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    match read {
         Err(e) if e.kind() == io::ErrorKind::NotFound => bail!(Exit::not_found(format!(
             "{} does not exist",
             file.display()

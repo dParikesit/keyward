@@ -13,9 +13,10 @@ use std::{
     cell::RefCell,
     env,
     fs::File,
-    io::{self, BufRead, IsTerminal, Write},
-    os::fd::FromRawFd,
+    io::{self, BufRead, IsTerminal, Read, Write},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
     path::{Path, PathBuf},
+    ptr,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -131,8 +132,8 @@ impl Ui {
         write!(err, "{prompt}")?;
         err.flush()?;
         drop(err);
-        let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line)? == 0 {
+        let line = stdin_line()?;
+        if line.is_empty() {
             bail!(Exit::input("no answer given (end of input)"));
         }
         Ok(line.trim().to_owned())
@@ -418,7 +419,8 @@ impl PassphraseArgs {
                      hidden prompt"
                 ));
             }
-            return read_secret(io::stdin().lock(), "--passphrase-stdin").map(Some);
+            let stdin = io::stdin();
+            return read_secret(stdin.lock(), stdin.as_fd(), "--passphrase-stdin").map(Some);
         }
         let Some(fd) = self.passphrase_fd else {
             return Ok(None);
@@ -438,18 +440,136 @@ impl PassphraseArgs {
         if fd > 2 {
             unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         }
-        let file = io::BufReader::new(unsafe { File::from_raw_fd(dup) });
-        read_secret(file, "--passphrase-fd").map(Some)
+        let file = unsafe { File::from_raw_fd(dup) };
+        read_secret(io::BufReader::new(&file), file.as_fd(), "--passphrase-fd").map(Some)
     }
 }
 
-/// The first line of secret input, without its line ending.
-pub fn read_secret(reader: impl BufRead, label: &str) -> Result<Zeroizing<String>> {
+/// Waits until `fd` has input, reached its end or has an error to report.
+///
+/// An inherited descriptor may be non-blocking: O_NONBLOCK belongs to the
+/// open pipe or terminal, which every process holding it shares, so a
+/// parent (a CI runner, Node) can leave it set, and a read with nothing to
+/// read yet then fails with EAGAIN instead of waiting. kw waits here rather
+/// than clear the flag, which would change it for those processes too.
+pub fn wait_readable(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let raw = fd.as_raw_fd();
+    let mut poll = libc::pollfd {
+        fd: raw,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    if poll.revents & libc::POLLNVAL == 0 {
+        return Ok(());
+    }
+    // poll(2) on macOS does not support most devices (a pseudo-terminal
+    // works) and reports them as invalid; select(2) does.
+    if usize::try_from(raw).map_or(true, |fd| fd >= libc::FD_SETSIZE) {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    loop {
+        let mut set = unsafe { std::mem::zeroed::<libc::fd_set>() };
+        unsafe {
+            libc::FD_ZERO(&mut set);
+            libc::FD_SET(raw, &mut set);
+        }
+        let ready = unsafe {
+            libc::select(
+                raw + 1,
+                &mut set,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ready >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Input that waits ([`wait_readable`]) when its descriptor is non-blocking,
+/// instead of failing with EAGAIN. Use it for anything read from stdin, a
+/// descriptor, or a path that may name one (a FIFO, `/dev/fd/N`).
+pub struct Waiting<R>(pub R);
+
+impl<R: Read + AsFd> Read for Waiting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_readable(self.0.as_fd())?,
+                read => return read,
+            }
+        }
+    }
+}
+
+/// Appends input up to and including the first newline (or up to the end of
+/// input, or until `out` holds `limit` bytes) to `out`, waiting like
+/// [`Waiting`] when `fd`, the descriptor under `reader`, is non-blocking.
+/// Nothing after the newline is consumed. `out` never grows past `limit`,
+/// so a secret in a buffer sized for it is never reallocated.
+pub fn read_line(
+    reader: &mut impl BufRead,
+    fd: BorrowedFd<'_>,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<()> {
+    while out.len() < limit {
+        let (used, end) = match reader.fill_buf() {
+            Ok([]) => return Ok(()),
+            Ok(available) => {
+                let available = &available[..available.len().min(limit - out.len())];
+                let (used, end) = match available.iter().position(|&b| b == b'\n') {
+                    Some(newline) => (newline + 1, true),
+                    None => (available.len(), false),
+                };
+                out.extend_from_slice(&available[..used]);
+                (used, end)
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wait_readable(fd)?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        reader.consume(used);
+        if end {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// One line from stdin (with its newline; empty at the end of input).
+pub fn stdin_line() -> Result<String> {
+    let stdin = io::stdin();
+    let mut line = Vec::new();
+    read_line(&mut stdin.lock(), stdin.as_fd(), &mut line, usize::MAX)?;
+    String::from_utf8(line).map_err(|_| anyhow::anyhow!("stdin did not contain valid UTF-8"))
+}
+
+/// The first line of secret input, without its line ending. `fd` is the
+/// descriptor `reader` reads.
+pub fn read_secret(
+    mut reader: impl BufRead,
+    fd: BorrowedFd<'_>,
+    label: &str,
+) -> Result<Zeroizing<String>> {
     // Sized up front: no reallocation leaves a copy behind in freed memory.
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE + 3));
-    reader
-        .take(MAX_PASSPHRASE as u64 + 2)
-        .read_until(b'\n', &mut bytes)
+    read_line(&mut reader, fd, &mut bytes, MAX_PASSPHRASE + 2)
         .with_context(|| format!("could not read the passphrase from {label}"))?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
@@ -472,4 +592,107 @@ pub fn expand_home(text: &str) -> Result<PathBuf> {
         None if text == "~" => crate::home()?,
         None => PathBuf::from(text),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::fd::OwnedFd, thread, time::Duration};
+
+    fn set_nonblocking(fd: BorrowedFd<'_>) {
+        let raw = fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+    }
+
+    /// Writes `parts` one by one, each after a pause.
+    fn feed(mut writer: impl Write + Send + 'static, parts: &'static [&'static [u8]]) {
+        thread::spawn(move || {
+            for part in parts {
+                thread::sleep(Duration::from_millis(50));
+                writer.write_all(part).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn a_non_blocking_pipe_is_waited_for() {
+        let (reader, writer) = io::pipe().unwrap();
+        set_nonblocking(reader.as_fd());
+        let mut byte = [0u8; 1];
+        let plain = (&reader).read(&mut byte).unwrap_err();
+        assert_eq!(plain.kind(), io::ErrorKind::WouldBlock);
+        feed(writer, &[b"pass", b"phrase\nnext line\n", b"last"]);
+        let mut line = Vec::new();
+        let mut buffered = io::BufReader::new(&reader);
+        read_line(&mut buffered, reader.as_fd(), &mut line, 64).unwrap();
+        assert_eq!(line, b"passphrase\n");
+        line.clear();
+        read_line(&mut buffered, reader.as_fd(), &mut line, 64).unwrap();
+        assert_eq!(line, b"next line\n");
+        // To the end of input (the writer closes after "last").
+        let mut rest = buffered.buffer().to_vec();
+        Waiting(&reader).read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"last");
+    }
+
+    #[test]
+    fn a_line_stops_at_its_limit_and_takes_nothing_after_it() {
+        let mut input = &b"abcdef\nghi"[..];
+        let fd = io::stdin();
+        let mut line = Vec::new();
+        read_line(&mut input, fd.as_fd(), &mut line, 3).unwrap();
+        assert_eq!((&line[..], input), (&b"abc"[..], &b"def\nghi"[..]));
+        line.clear();
+        read_line(&mut input, fd.as_fd(), &mut line, 64).unwrap();
+        assert_eq!((&line[..], input), (&b"def\n"[..], &b"ghi"[..]));
+        line.clear();
+        read_line(&mut input, fd.as_fd(), &mut line, 64).unwrap();
+        assert_eq!((&line[..], input), (&b"ghi"[..], &b""[..]));
+    }
+
+    /// macOS poll(2) reports a device such as /dev/null as invalid; select(2)
+    /// waits for it instead.
+    #[test]
+    fn a_device_is_waited_for_too() {
+        let null = File::open("/dev/null").unwrap();
+        wait_readable(null.as_fd()).unwrap();
+    }
+
+    /// What `ask` reads: a terminal left non-blocking.
+    #[test]
+    fn a_non_blocking_terminal_is_waited_for() {
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty: {}", io::Error::last_os_error());
+        let master = File::from(unsafe { OwnedFd::from_raw_fd(master) });
+        let slave = File::from(unsafe { OwnedFd::from_raw_fd(slave) });
+        set_nonblocking(slave.as_fd());
+        let mut byte = [0u8; 1];
+        let plain = (&slave).read(&mut byte).unwrap_err();
+        assert_eq!(plain.kind(), io::ErrorKind::WouldBlock);
+        // A copy: the terminal stays open (no hangup) while the line is read.
+        feed(master.try_clone().unwrap(), &[b"yes\n"]);
+        let mut line = Vec::new();
+        read_line(
+            &mut io::BufReader::new(&slave),
+            slave.as_fd(),
+            &mut line,
+            64,
+        )
+        .unwrap();
+        assert_eq!(line, b"yes\n");
+    }
 }

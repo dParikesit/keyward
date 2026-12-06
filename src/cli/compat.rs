@@ -15,6 +15,7 @@ use crate::{
         self,
         status::{Made, Outcome, Signer},
     },
+    ui::Waiting,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use sequoia_openpgp::{Fingerprint, KeyID};
@@ -322,9 +323,11 @@ fn verify(args: GpgArgs, status: &mut StatusFd) -> Result<ExitCode> {
     gpg::single_block(&bytes).map_err(|e| Exit::input(format!("{e:#}")))?;
     let keys = gpg::known()?;
     let input: Box<dyn Read + Send + Sync> = if data == Path::new("-") {
-        Box::new(io::stdin())
+        Box::new(Waiting(io::stdin()))
     } else {
-        Box::new(File::open(&data).with_context(|| format!("open {}", data.display()))?)
+        Box::new(Waiting(
+            File::open(&data).with_context(|| format!("open {}", data.display()))?,
+        ))
     };
     let outcome = gpg::status::verify(&keys, &bytes, input)?;
     report(&outcome, status)

@@ -23,7 +23,7 @@ use ssh_key::{Algorithm, HashAlg, Kdf, LineEnding, PrivateKey, PublicKey};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use crate::{Identity, Paths, agent::Refreshed, error::Exit};
+use crate::{Identity, Paths, agent::Refreshed, error::Exit, ui::Waiting};
 
 const FILE: &str = "vault.toml";
 // The schema version of the encrypted record:
@@ -2417,7 +2417,7 @@ pub fn import(
     confirm: impl FnOnce(&Imported) -> Result<()>,
 ) -> Result<Imported> {
     let bytes = if file == Path::new("-") {
-        bounded_read(io::stdin().lock(), MAX_VAULT, "encrypted vault")?
+        bounded_read(Waiting(io::stdin().lock()), MAX_VAULT, "encrypted vault")?
     } else {
         if fs::symlink_metadata(file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             bail!(Exit::not_found(format!(
@@ -2474,7 +2474,7 @@ pub fn keys(p: &Paths) -> Result<Vec<KeyInfo>> {
 /// Reads a private key file, or stdin for `-`.
 pub fn read_key_file(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
     if file == Path::new("-") {
-        return bounded_read(io::stdin().lock(), MAX_KEY, "SSH key from stdin");
+        return bounded_read(Waiting(io::stdin().lock()), MAX_KEY, "SSH key from stdin");
     }
     if fs::symlink_metadata(file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         bail!(Exit::not_found(format!(

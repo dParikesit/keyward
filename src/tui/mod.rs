@@ -44,7 +44,7 @@ use ratatui::{
 };
 use std::{
     cell::RefCell,
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     rc::Rc,
@@ -337,8 +337,7 @@ impl Screen {
         let out = f();
         print!("\nPress Enter to return to kw ");
         io::stdout().flush()?;
-        let mut line = String::new();
-        let _ = io::stdin().lock().read_line(&mut line);
+        let _ = crate::ui::stdin_line();
         enable_raw_mode()?;
         execute!(
             io::stdout(),

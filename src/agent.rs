@@ -661,7 +661,7 @@ fn watchdog(p: &Paths) -> Result<()> {
     let pid: libc::pid_t = env::var("SSH_AGENT_PID")?.parse()?;
     ensure!(pid > 1, "invalid OpenSSH agent pid");
     // The daemon holds the only write end. The kernel closes it even on SIGKILL.
-    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    let _ = io::copy(&mut crate::ui::Waiting(io::stdin().lock()), &mut io::sink());
     let unpublish = remove_file(&p.managed_config());
     let result = stop_backend(pid);
     let cleanup = scrub(p);

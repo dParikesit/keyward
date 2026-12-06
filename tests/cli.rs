@@ -953,29 +953,26 @@ fn passphrases_come_from_a_descriptor_or_the_first_line_of_stdin() {
     let secret = env.path("phrase");
     fs::write(&secret, "fd phrase\nignored second line\n").unwrap();
     let phrase = fs::File::open(&secret).unwrap();
-    let raw = phrase.as_raw_fd();
     let mut cmd = env.command(&["key", "import", "a", text(&file), "--passphrase-fd", "3"]);
+    on_fd3(&mut cmd, phrase.as_raw_fd());
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    drop(phrase);
+    // kw inherits whatever its parent left open: a CI runner may leave
+    // descriptor 9 open (macOS on GitHub Actions does), so close it first.
+    let mut cmd = env.command(&["key", "import", "b", text(&file), "--passphrase-fd", "9"]);
     unsafe {
-        cmd.pre_exec(move || {
-            // dup2 onto itself would keep close-on-exec.
-            let moved = if raw == 3 {
-                libc::fcntl(3, libc::F_SETFD, 0)
-            } else {
-                libc::dup2(raw, 3)
-            };
-            if moved < 0 {
-                return Err(io::Error::last_os_error());
-            }
+        cmd.pre_exec(|| {
+            libc::close(9);
             Ok(())
         });
     }
     let out = cmd.output().unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
-    drop(phrase);
-    env.fails(
-        &["key", "import", "b", text(&file), "--passphrase-fd", "9"],
-        2,
-        "--passphrase-fd 9 is not open",
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--passphrase-fd 9 is not open"),
+        "{}",
+        stderr(&out)
     );
     env.ok(&["key", "rm", "a", "--yes"]);
     let piped = |label: &str, input: &[u8]| {
@@ -1007,6 +1004,158 @@ fn passphrases_come_from_a_descriptor_or_the_first_line_of_stdin() {
         2,
         "cannot be used with",
     );
+}
+
+/// Hands the descriptor `raw` to the command as its descriptor 3.
+fn on_fd3(cmd: &mut Command, raw: i32) {
+    unsafe {
+        cmd.pre_exec(move || {
+            // dup2 onto itself would keep close-on-exec.
+            let moved = if raw == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(raw, 3)
+            };
+            if moved < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// A pipe whose reading end is non-blocking, as a parent can leave one
+/// (O_NONBLOCK belongs to the open pipe, shared by every process holding
+/// it): a read that finds nothing fails with EAGAIN instead of waiting.
+fn nonblocking_pipe() -> (io::PipeReader, io::PipeWriter) {
+    let (reader, writer) = io::pipe().unwrap();
+    let fd = reader.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    (reader, writer)
+}
+
+/// Runs `cmd`, which reads the non-blocking pipe `reader`: `first` is
+/// waiting in it, and `rest` follows only once kw has taken `first` and had
+/// time to read again. A reader that does not wait has failed by then.
+fn trickle(
+    mut cmd: Command,
+    reader: io::PipeReader,
+    mut writer: io::PipeWriter,
+    first: &[u8],
+    rest: &[u8],
+) -> Output {
+    writer.write_all(first).unwrap();
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(cmd); // our copy of a reading end given as stdin
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut queued: libc::c_int = 0;
+        let asked = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD as _, &mut queued) };
+        assert_eq!(asked, 0, "FIONREAD: {}", io::Error::last_os_error());
+        if queued == 0 || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "kw did not read its input");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    if child.try_wait().unwrap().is_none() {
+        writer.write_all(rest).unwrap();
+    }
+    drop(writer);
+    drop(reader);
+    child.wait_with_output().unwrap()
+}
+
+/// stdin or a descriptor may be non-blocking (left so by a CI runner, Node,
+/// or any parent sharing the pipe). kw then waits for its input instead of
+/// failing with EAGAIN ("Resource temporarily unavailable").
+#[test]
+fn non_blocking_input_is_waited_for() {
+    let env = Env::new();
+    let (_, cert) = env.vault();
+    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let file = env.path("protected");
+    let encrypted = key.encrypt(&mut OsRng, "slow phrase").unwrap();
+    fs::write(&file, encrypted.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+    // Every input is tried; the failures are reported together.
+    let mut failed = Vec::new();
+    let mut check = |what: &str, out: Output, then: &dyn Fn() -> Option<String>| {
+        if !out.status.success() {
+            failed.push(format!(
+                "{what}: exit {}: {}",
+                code(&out),
+                stderr(&out).trim()
+            ));
+        } else if let Some(problem) = then() {
+            failed.push(format!("{what}: {problem}"));
+        }
+    };
+    let imported = |label: &'static str| {
+        let (env, fingerprint) = (&env, &fingerprint);
+        move || {
+            let shown = env.json(&["key", "show", label]);
+            env.ok(&["key", "rm", label, "--yes"]);
+            (shown["fingerprint"] != fingerprint.as_str())
+                .then(|| format!("imported {}", shown["fingerprint"]))
+        }
+    };
+
+    // A passphrase from a descriptor (the CI failure), and from stdin.
+    let (reader, writer) = nonblocking_pipe();
+    let mut cmd = env.command(&["key", "import", "a", text(&file), "--passphrase-fd", "3"]);
+    on_fd3(&mut cmd, reader.as_raw_fd());
+    let out = trickle(cmd, reader, writer, b"slow ", b"phrase\nignored\n");
+    check("--passphrase-fd", out, &imported("a"));
+    let (reader, writer) = nonblocking_pipe();
+    let mut cmd = env.command(&["key", "import", "b", text(&file), "--passphrase-stdin"]);
+    cmd.stdin(reader.try_clone().unwrap());
+    let out = trickle(cmd, reader, writer, b"slow ", b"phrase\n");
+    check("--passphrase-stdin", out, &imported("b"));
+
+    // A key, an SSH configuration and signed data, each read from stdin.
+    let plain = key.to_openssh(LineEnding::LF).unwrap();
+    let (first, rest) = plain.as_bytes().split_at(plain.len() / 2);
+    let (reader, writer) = nonblocking_pipe();
+    let mut cmd = env.command(&["key", "import", "c", "-"]);
+    cmd.stdin(reader.try_clone().unwrap());
+    let out = trickle(cmd, reader, writer, first, rest);
+    check("key import -", out, &imported("c"));
+    let (reader, writer) = nonblocking_pipe();
+    let mut cmd = env.command(&["host", "import", "-"]);
+    cmd.stdin(reader.try_clone().unwrap());
+    let out = trickle(cmd, reader, writer, b"Host slow\n", b"    Port 2222\n");
+    check("host import -", out, &|| {
+        let shown = env.ok(&["host", "show", "slow"]);
+        (!shown.contains("Port 2222")).then(|| format!("imported {shown:?}"))
+    });
+    let data = b"signed data, sent slowly\n";
+    let signature = env.path("data.sig");
+    fs::write(&signature, detached_signature(&cert, data)).unwrap();
+    let (reader, writer) = nonblocking_pipe();
+    let mut cmd = env.command(&[
+        "gpg",
+        "verify",
+        "--signer",
+        "release",
+        text(&signature),
+        "-",
+    ]);
+    cmd.stdin(reader.try_clone().unwrap());
+    let (first, rest) = data.split_at(7);
+    let out = trickle(cmd, reader, writer, first, rest);
+    check("gpg verify -", out, &|| None);
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
 }
 
 #[test]
