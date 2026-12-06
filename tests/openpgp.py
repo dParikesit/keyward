@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Detached-signature interoperability, with throwaway GnuPG homes and an isolated sshp agent."""
+import contextlib
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+from acceptance import CLI, answer_prompts, client_env, run
+
+
+def frame(s, b):
+    s.sendall(struct.pack(">I", len(b)) + b)
+
+
+def recv(s):
+    def exact(n):
+        data = b""
+        while len(data) < n:
+            part = s.recv(n-len(data))
+            assert part
+            data += part
+        return data
+    return exact(struct.unpack(">I", exact(4))[0])
+
+
+def fake_agent(path, signatures):
+    """Stand-in control socket returning canned signatures, one per connection.
+
+    Returns a function that waits for it and raises anything it failed on."""
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen()
+    server.settimeout(30)
+    errors = []
+
+    def serve():
+        try:
+            with server:
+                for signature in signatures:
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.settimeout(30)
+                        request = recv(conn)
+                        assert request[:2] == b"\x07\x01", request
+                        frame(conn, b"\x06\x00")
+                        while recv(conn) != b"\x00":
+                            pass
+                        frame(conn, b"\x06" + signature)
+        except BaseException as exc:  # reported by join()
+            errors.append(exc)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def join():
+        thread.join(timeout=60)
+        assert not thread.is_alive(), "fake agent did not finish"
+        if errors:
+            raise errors[0]
+    return join
+
+
+def mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def main():
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="sshp-pgp-", dir="/tmp") as tmp, contextlib.ExitStack() as cleanup:
+        d = Path(tmp)
+        tools = d / "tools"
+        tools.mkdir()
+        (tools / "fnox").symlink_to(os.environ.get("SSHP_TEST_FNOX") or shutil.which("fnox"))
+        age = os.environ.get("SSHP_TEST_AGE_KEYGEN", "age-keygen")
+        identity = d / "age"
+        run(age, "-o", identity)
+        recipient = run(age, "-y", identity).stdout.decode().strip()
+        env = client_env(d / "home", tools, d / "run")
+        gnuhome = d / "gnupg"
+        gnuhome.mkdir()
+        env["GNUPGHOME"] = str(gnuhome)
+        cleanup.callback(run, "gpgconf", "--kill", "all", env=env, code=None)
+
+        def cli(*args, **kwargs):
+            return run(CLI, *args, env=env, **kwargs)
+
+        def gpg(*args, pw="", **kwargs):
+            return run("gpg", "--batch", "--yes", "--pinentry-mode", "loopback",
+                       "--passphrase", pw, *args, env=env, **kwargs)
+
+        def generate(uid, **kwargs):
+            gpg("--quick-generate-key", uid, "ed25519", "cert", "1y", **kwargs)
+            rows = gpg("--with-colons", "--list-keys", uid).stdout.decode().splitlines()
+            fp = next(r.split(":")[9] for r in rows if r.startswith("fpr:"))
+            gpg("--quick-add-key", fp, "ed25519", "sign", "1y", **kwargs)
+            return fp
+
+        password = "disposable fixture password"
+        release = generate("Release <release@example.invalid>", pw=password)
+        other = generate("Vendor <vendor@example.invalid>")
+        sub = gpg("--armor", "--export-secret-subkeys", release, pw=password).stdout
+        public = gpg("--armor", "--export", release).stdout
+        otherpub = gpg("--armor", "--export", other).stdout
+        payload = d / "artifact"
+        payload.write_bytes(bytes(range(256)) * 65536 + b"\x00EOF")
+        sig = d / "artifact.asc"
+        remote = d / "remote.git"
+        run("git", "init", "-q", "--bare", remote, env=env)
+        cli("settings", "set", "age-key-file", identity)
+        cli("init", "--recipient", recipient, "--remote", remote)
+        cli("gpg", "import", "release", "-", data=sub)
+        cli("gpg", "import", "vendor", "-", data=otherpub)
+        listed = cli("gpg", "list").stdout
+        assert release.encode() in listed and b"public only" in listed
+        # Human-readable primary expiry ("1y" above), in UTC.
+        expires = time.strftime("expires %Y-", time.gmtime(time.time() + 365 * 86400)).encode()
+        assert expires in listed and b" UTC" in listed, listed
+        pubfile = d / "release.asc"
+        pubfile.write_bytes(cli("gpg", "export-public", "release").stdout)
+        packets = gpg("--list-packets", pubfile).stdout
+        assert b":public key packet:" in packets and b":secret" not in packets
+        assert cli("gpg", "refresh", "release", "-", data=otherpub, code=None).returncode
+        cli("gpg", "refresh", "release", "-", data=public)
+        cli("agent", "start")
+        cleanup.callback(cli, "agent", "stop", code=None)
+        sign = [CLI, "gpg", "sign", "--key", "release", "--armor", payload]
+        assert run(*sign, env=env, code=None).returncode and not sig.exists()
+        cli("agent", "unlock")  # protected GPG subkey not needed to load SSH
+        # A few passphrase attempts on a terminal; a fourth prompt would hang here.
+        prompt = b"signing key passphrase"
+        assert answer_prompts(sign, env, [prompt] * 3, [b"wrong"] * 3) != 0 and not sig.exists()
+        assert answer_prompts(sign, env, [prompt] * 2, [b"wrong", password.encode()],
+                              expect_success=True) == 0
+        assert b"OpenPGP signer release" in cli("agent", "status").stdout
+        assert mode(sig) == 0o600  # follows this script's umask
+        gpg("--verify", sig, payload)
+        assert release.encode() in cli("gpg", "verify", "--signer", "release", sig, payload).stdout
+        assert cli("gpg", "sign", "--key", "vendor", payload, code=None).returncode
+        assert cli("gpg", "verify", "--signer", "vendor", sig, payload, code=None).returncode
+        bad = d / "tampered"
+        bad.write_bytes(b"different")
+        assert cli("gpg", "verify", "--cert", pubfile, sig, bad, code=None).returncode
+        assert cli("gpg", "verify", "--cert", pubfile, "-", payload,
+                   data=sig.read_bytes() * 2, code=None).returncode
+        existing = sig.read_bytes()
+        assert run(*sign, env=env, code=None).returncode and sig.read_bytes() == existing
+        # Signatures are ordinary new files: 0644 under the default umask.
+        shared = d / "shared.sig"
+        previous = os.umask(0o022)
+        try:
+            cli("gpg", "sign", "--key", "release", "-o", shared, payload)
+        finally:
+            os.umask(previous)
+        assert mode(shared) == 0o644
+        gpg("--verify", shared, payload)
+        # Genuine GPG signature checked with no HOME, encrypted vault or agent.
+        native = d / "gpg.sig"
+        gpg("--local-user", release, "--output", native, "--detach-sign", payload, pw=password)
+        assert release.encode() in run(CLI, "gpg", "verify", "--cert", pubfile, native, payload,
+                                       env={"PATH": "/usr/bin:/bin"}).stdout
+        # GnuPG can verify the math on an old signature; sshp additionally
+        # requires the pinned certificate and signer to be valid today.
+        old = int(time.time()) - 7 * 86400
+        expired_uid = "Retired <retired@example.invalid>"
+        gpg("--faked-system-time", str(old), "--quick-generate-key", expired_uid, "ed25519", "sign", "1d")
+        expired_pub, expired_sig = d / "expired.asc", d / "expired.sig"
+        expired_pub.write_bytes(gpg("--armor", "--export", expired_uid).stdout)
+        gpg("--faked-system-time", str(old+60), "--local-user", expired_uid, "-o", expired_sig,
+            "--detach-sign", bad)
+        expired = cli("gpg", "verify", "--cert", expired_pub, expired_sig, bad, code=None)
+        assert expired.returncode and b"expired" in expired.stderr.lower(), expired.stderr
+
+        # An in-flight stream is bound to an unlock generation. A fresh unlock
+        # must not authorize completing the previous session's signature.
+        vf = Path(env["SSHP_REPO"]) / "vault.toml"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3)
+            s.connect(str(d / "run/control.sock"))
+            frame(s, b"\x07\x01" + hashlib.sha256(vf.read_bytes()).digest() + b"release")
+            assert recv(s) == b"\x06\x00"  # already cached, no second prompt
+            frame(s, b"\x01some bytes")
+            cli("agent", "lock")
+            cli("agent", "unlock")
+            frame(s, b"\x00")
+            reply = recv(s)
+            assert reply == b"\x05agent locked or restarted during signing", reply
+        assert b"OpenPGP signer" not in cli("agent", "status").stdout
+
+        # Locking while the CLI streams: it reports the agent's reason rather
+        # than the EPIPE of its next write.
+        assert answer_prompts([*sign, "-o", d / "cached.asc"], env, [prompt], password.encode(),
+                              expect_success=True) == 0
+        proc = subprocess.Popen([str(CLI), "gpg", "sign", "--key", "release", "-"], env=env, bufsize=0,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = threading.Timer(60, proc.kill)  # a wedged CLI fails the test, not hangs it
+        deadline.start()
+        try:
+            def feed(data):
+                view = memoryview(data)
+                while view:
+                    view = view[proc.stdin.write(view):]
+            # More than a pipe holds: the CLI is reading stdin, so it is streaming.
+            feed(b"x" * (256 * 1024))
+            cli("agent", "lock")
+            with contextlib.suppress(BrokenPipeError):
+                feed(b"y" * (16 * 1024 * 1024))
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.close()
+            err = proc.stderr.read()
+            assert proc.wait(timeout=30) and b"agent locked or restarted during signing" in err, err
+            assert b"Broken pipe" not in err and not proc.stdout.read(), err
+        finally:
+            deadline.cancel()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            proc.wait()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                with contextlib.suppress(BrokenPipeError):
+                    pipe.close()
+        cli("agent", "unlock")
+
+        # The agent signs only with the key the vault pinned for a label at
+        # unlock, even if the vault now has a different key under that label.
+        intruder = generate("Intruder <intruder@example.invalid>")
+        cli("gpg", "delete", "release")
+        cli("gpg", "import", "release", "-", data=gpg("--armor", "--export-secret-subkeys", intruder).stdout)
+        swapped = d / "swapped.sig"
+        refused = cli("gpg", "sign", "--key", "release", "-o", swapped, payload, code=None)
+        assert refused.returncode and b"pinned for this label at unlock" in refused.stderr, refused.stderr
+        assert not swapped.exists()
+        cli("gpg", "delete", "release")
+        cli("gpg", "import", "release", "-", data=sub)
+        cli("gpg", "refresh", "release", "-", data=public)
+
+        # And the CLI checks each signature against the vault's pinned record
+        # before writing anything, whatever the agent returns.
+        fake = {**env, "SSHP_RUNTIME_DIR": str(d / "fake")}
+        (d / "fake").mkdir(mode=0o700)
+        genuine = gpg("--local-user", release, "--detach-sign", "-o", "-", payload, pw=password).stdout
+        foreign = gpg("--local-user", other, "--detach-sign", "-o", "-", payload).stdout
+        impostor_done = fake_agent(d / "fake/control.sock", [genuine, foreign, genuine])
+        run(CLI, "gpg", "sign", "--key", "release", "-o", d / "faked.sig", payload, env=fake)
+        gpg("--verify", d / "faked.sig", payload)
+        for target, data in [(d / "foreign.sig", payload), (d / "mismatch.sig", bad)]:
+            refused = run(CLI, "gpg", "sign", "--key", "release", "-o", target, data, env=fake, code=None)
+            assert refused.returncode and b"vault pins for this label" in refused.stderr, refused.stderr
+            assert not target.exists()
+        impostor_done()
+
+        cli("gpg", "delete", "vendor")
+        cfg = d / "fnox.toml"
+        cfg.write_text(f'[providers.store]\ntype="age"\nrecipients=["{recipient}"]\n')
+        env["SSHP_FNOX_CONFIG"] = str(cfg)
+        ext = d / "ext.asc"
+        ext.write_bytes(gpg("--armor", "--export-secret-subkeys", other).stdout)
+        def store():
+            run(tools / "fnox", "--no-daemon", "--config", cfg, "set", "SIGNER",
+                "--provider", "store", "--from-file", ext, env=env)
+        store()
+        # The agent pins keys at unlock; a label added later needs a new unlock.
+        cli("gpg", "add", "external", "--fnox-secret", "SIGNER")
+        def sign_external(**kwargs):
+            return cli("gpg", "sign", "--key", "external", "-", data=b"fixture", **kwargs)
+        assert b"run sshp agent unlock" in sign_external(code=None).stderr
+        cli("agent", "unlock")
+        external_sig = sign_external().stdout
+        assert cli("gpg", "verify", "--signer", "external", "-", bad, data=external_sig, code=None).returncode
+        cfg.rename(d / "offline")
+        assert sign_external().stdout
+        cli("agent", "lock")
+        cli("agent", "unlock")  # unresolved external GPG key never blocks SSH
+        assert sign_external(code=None).returncode
+        (d / "offline").rename(cfg)
+        ext.write_bytes(sub)
+        store()
+        assert b"pinned" in sign_external(code=None).stderr
+        cli("push")
+        assert b"PGP PRIVATE" not in vf.read_bytes() and release.encode() not in vf.read_bytes()
+        second = client_env(d / "second", tools, d / "r2")
+        run(CLI, "clone", remote, "--age-key-file", identity, env=second)
+        run(CLI, "agent", "start", env=second)
+        cleanup.callback(run, CLI, "agent", "stop", env=second, code=None)
+        run(CLI, "agent", "unlock", env=second)
+        restored = d / "restored.asc"
+        assert answer_prompts([*sign, "-o", restored], second, [b"signing key passphrase"], password.encode()) == 0
+        gpg("--verify", restored, payload)
+        # Refresh with a genuine primary-key revocation. Neither cached signing
+        # material nor re-importing an older public copy may undo revocation.
+        revfile = gnuhome / "openpgp-revocs.d" / (release + ".rev")
+        rev = revfile.read_bytes().split(b":-----BEGIN PGP PUBLIC KEY BLOCK-----", 1)[1]
+        gpg("--import", data=b"-----BEGIN PGP PUBLIC KEY BLOCK-----" + rev)
+        revoked = gpg("--armor", "--export", release).stdout
+        run(CLI, "gpg", "refresh", "release", "-", data=revoked, env=second)
+        run(CLI, "gpg", "refresh", "release", "-", data=public, env=second)
+        refused = run(CLI, "gpg", "sign", "--key", "release", "-", data=b"x", env=second, code=None)
+        assert refused.returncode and b"revoked" in refused.stderr, refused.stderr
+        refused = run(CLI, "gpg", "verify", "--signer", "release", restored, payload, env=second, code=None)
+        assert refused.returncode and b"revoked" in refused.stderr, refused.stderr
+        print("Passed: protected signing subkey with bounded passphrase retries, stock GPG both "
+              "directions, offline verification, tamper/expiry/revocation rejection, signature file "
+              "modes, lock during signing (protocol and CLI), agent refuses keys not pinned at "
+              "unlock, CLI refuses signatures not from the pinned certificate, fnox key check, "
+              "fresh Git restore")
+
+
+if __name__ == "__main__":
+    main()

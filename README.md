@@ -1,6 +1,6 @@
 # sshp
 
-Keep an OpenSSH configuration and signing keys in an age-encrypted Git vault.
+Keep OpenSSH configuration, SSH keys, and OpenPGP signing keys in an age-encrypted Git vault.
 Use `sshp` to manage it; use `ssh`, Git, scp and sftp as usual. Neither Git nor
 fnox runs in the SSH connection path.
 
@@ -298,6 +298,78 @@ of its contents. The public recipient, ciphertext size, Git author and history
 are not secret; host names, labels, public fingerprints, references and keys
 are inside the encrypted payload. The portable vault itself always uses age.
 
+## OpenPGP: import, sign and verify
+
+`sshp gpg` produces standard detached signatures. It does not require a GnuPG
+keyring or `gpg-agent`; the `gpg` commands below show how to interchange keys
+with an existing GnuPG installation.
+
+```sh
+# Select the full fingerprint from gpg --list-secret-keys --with-subkey-fingerprint.
+# In Bash or zsh, pass a signing-subkey export directly; stdin stays available
+# for a passphrase-protected age identity, and no secret export file is needed.
+sshp gpg import release <(gpg --armor --export-secret-subkeys "$FINGERPRINT")
+sshp gpg list
+sshp agent start
+sshp agent unlock
+sshp gpg sign --key release --armor artifact.tar       # creates artifact.tar.asc
+sshp gpg verify --signer release artifact.tar.asc artifact.tar
+sshp gpg export-public release > release-public.asc
+```
+
+On another machine, verify with an independently authenticated public
+certificate; no vault, age identity, fnox or running agent is needed:
+
+```sh
+sshp gpg verify --cert release-public.asc artifact.tar.asc artifact.tar
+# Or, with that public certificate already imported in GnuPG:
+gpg --verify artifact.tar.asc artifact.tar
+```
+
+* **Storage:** `gpg import LABEL FILE` accepts one binary or armored secret
+  key or public certificate (up to 1 MiB). A secret import retains its
+  original passphrase protection inside the age vault. If your only signing
+  key is the primary key, `--export-secret-subkeys` cannot provide it: use a
+  signing subkey or explicitly choose to import the full secret key. To keep
+  signing material outside Git, store an armored transferable secret key in a
+  fnox provider and use `sshp gpg add release --fnox-secret RELEASE_GPG_KEY`.
+  Restore provider access separately on each machine.
+* **Signing:** `agent unlock` records the primary fingerprint the vault pins
+  for each signing label, without resolving the key: SSH unlock doesn't
+  require the GPG provider or GPG passphrase. On first use the CLI loads only
+  the selected signing key into the agent; a protected key prompts in the
+  management client's terminal (three attempts). No prompt holds a connection
+  to the agent open, so take as long as you need. The agent refuses a key whose
+  primary fingerprint differs from the one pinned at unlock: after adding or
+  replacing a GPG key, run `sshp agent unlock` again. Subsequent signatures
+  reuse the loaded key until lock, agent restart, or a vault change;
+  `sshp agent status` lists the loaded signers by fingerprint. All agent lock
+  policies apply, including to an in-progress file stream, and an interrupted
+  signature reports the agent's reason. A signature fails, rather than
+  waiting, if a vault edit or sync holds the repository for over 10 seconds.
+* **Output:** before writing anything, the CLI opens the vault and checks the
+  agent's signature against the certificate the vault pins for the label (a
+  passphrase-protected age identity therefore prompts for each signature). To
+  check it, a regular file is read twice; stdin or pipe input is buffered in
+  memory, beyond 8 MiB in an unnamed temporary file. For binary output omit
+  `--armor`; use `-o PATH` to choose a new destination. Input `-` reads stdin
+  and defaults to signature output on stdout. A signature file is created
+  atomically with your umask's permissions (usually 0644); an existing file is
+  never overwritten. `sshp gpg list` shows each primary key's expiry in UTC.
+* **Verification and updates:** verification requires exactly one valid
+  signature from the specified certificate or its authorized signing subkey.
+  Both must still be valid under current policy. Success reports both
+  fingerprints; failure returns nonzero. There is no keyserver lookup.
+  `sshp gpg refresh LABEL updated-public.asc` merges current subkeys and
+  revocations without changing the pinned primary fingerprint.
+  `sshp gpg delete LABEL` removes the record, not an external item or older
+  encrypted Git history.
+* **Compatibility:** SSH-only vaults remain compatible. The first OpenPGP
+  record uses schema v3; upgrade other clients before syncing that history.
+  `sshp push`, `clone`, `pull`, and encrypted vault export/import carry GPG
+  records alongside SSH identities. After upgrading, restart a running agent
+  (`sshp agent stop`, then `start`) before unlocking a vault with GPG keys.
+
 ## Synchronization and recovery
 
 ```sh
@@ -332,6 +404,7 @@ or configuration.
 cargo test --locked
 cargo build --locked
 python3 tests/acceptance.py
+python3 tests/openpgp.py     # requires gpg and gpgconf; uses throwaway keyrings
 ```
 
 The acceptance runner uses throwaway keys, repositories, client homes and a

@@ -1,14 +1,17 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
 pub mod agent;
 pub mod config;
+pub mod gpg;
 pub mod integration;
 pub mod settings;
 mod source;
@@ -79,6 +82,31 @@ impl Paths {
     /// A lock beside the repository works even before a clone exists. Closing it
     /// releases flock; never unlink a live lock (that would split the lock domain).
     pub fn lock_repo(&self) -> Result<File> {
+        lock_file(&self.repo_lock()?)
+    }
+
+    /// Like `lock_repo`, but gives up after `timeout`: the agent must not wait
+    /// indefinitely on a sync that holds the lock across network operations.
+    pub(crate) fn lock_repo_within(&self, timeout: Duration) -> Result<File> {
+        let file = open_lock(&self.repo_lock()?)?;
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                    thread::sleep(Duration::from_millis(25))
+                }
+                Err(TryLockError::WouldBlock) => {
+                    bail!("the vault is busy (an edit or sync is in progress); retry")
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(e).context("acquire exclusive lock");
+                }
+            }
+        }
+    }
+
+    fn repo_lock(&self) -> Result<PathBuf> {
         let parent = self
             .repo
             .parent()
@@ -93,7 +121,7 @@ impl Paths {
             .context("invalid vault path")?
             .to_owned();
         name.push(".sshp.lock");
-        lock_file(&parent.join(name))
+        Ok(parent.join(name))
     }
 }
 
@@ -117,6 +145,12 @@ fn default_runtime() -> Result<PathBuf> {
 }
 
 pub(crate) fn lock_file(path: &Path) -> Result<File> {
+    let file = open_lock(path)?;
+    file.lock().context("acquire exclusive lock")?;
+    Ok(file)
+}
+
+fn open_lock(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -131,6 +165,5 @@ pub(crate) fn lock_file(path: &Path) -> Result<File> {
         m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
         "unsafe lock file"
     );
-    file.lock().context("acquire exclusive lock")?;
     Ok(file)
 }

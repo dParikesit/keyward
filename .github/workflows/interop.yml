@@ -26,10 +26,10 @@ jobs:
             *) exit 1 ;;
           esac
           if [ "$(uname -s)" = Darwin ]; then
-            brew install age
+            brew install age gnupg
           else
             sudo apt-get update -q
-            sudo apt-get install -y age openssh-server dbus-daemon gnome-keyring python3-dbus python3-gi
+            sudo apt-get install -y age gnupg libclang-dev openssh-server dbus-daemon gnome-keyring python3-dbus python3-gi
             sudo mkdir -p /run/sshd
           fi
           cd "$RUNNER_TEMP"
@@ -43,6 +43,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked
       - run: python3 tests/acceptance.py
+      - run: python3 tests/openpgp.py
       - if: runner.os == 'Linux'
         run: bash tests/secret-service.sh
       - if: runner.os == 'Linux'

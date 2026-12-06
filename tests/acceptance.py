@@ -105,12 +105,15 @@ def fingerprint(pub):
     return run("ssh-keygen", "-lf", pub).stdout.decode().split()[1]
 
 
-def answer_prompts(argv, env, prompts, reply, retry_prompt=None):
-    """Drive the real age/fnox password prompts without a passphrase in argv or env."""
+def answer_prompts(argv, env, prompts, reply, retry_prompt=None, expect_success=False):
+    """Drive the real age/fnox password prompts without a passphrase in argv or env.
+
+    `reply` answers every prompt, or is a list with one answer per prompt."""
     pid, term = pty.fork()
     if pid == 0:
         os.execvpe(str(argv[0]), list(map(str, argv)), env)
     pending = list(prompts)
+    replies = list(reply) if isinstance(reply, list) else [reply] * len(pending)
     output = b""
     deadline = time.monotonic() + 45
     try:
@@ -128,7 +131,7 @@ def answer_prompts(argv, env, prompts, reply, retry_prompt=None):
             output += chunk
             if pending and pending[0] in output.lower():
                 pending.pop(0)
-                os.write(term, reply + b"\n")
+                os.write(term, replies.pop(0) + b"\n")
                 output = b""
             elif not pending and retry_prompt and retry_prompt in output.lower():
                 os.write(term, reply + b"\n")
@@ -139,6 +142,8 @@ def answer_prompts(argv, env, prompts, reply, retry_prompt=None):
         _, status = os.waitpid(pid, 0)
         pid = 0
         assert not pending, f"terminal command exited before prompt {pending}"
+        if expect_success and status:
+            raise AssertionError(output.decode(errors="replace"))
         return os.waitstatus_to_exitcode(status)
     finally:
         if pid:

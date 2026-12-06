@@ -65,6 +65,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # sequoia-openpgp's OpenSSL backend (ossl, openssl-sys) generates its
+      # bindings with bindgen, which needs libclang. Vendored OpenSSL builds
+      # with the runner's compiler, make and perl. On macOS, the Xcode
+      # command line tools provide libclang.
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends libclang-dev
       - name: Build the CLI and agent for each revision
         shell: bash
         env:

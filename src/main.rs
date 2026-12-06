@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use sshp::{Paths, agent, config, integration, settings, sync, vault};
+use sshp::{Paths, agent, config, gpg, integration, settings, sync, vault};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -58,6 +58,11 @@ enum Cmd {
         #[command(subcommand)]
         command: vault::KeyCommand,
     },
+    /// Manage OpenPGP certificates, sign files, and verify detached signatures
+    Gpg {
+        #[command(subcommand)]
+        command: gpg::GpgCommand,
+    },
     /// Import or export encrypted vault snapshots
     Vault {
         #[command(subcommand)]
@@ -72,6 +77,18 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Cmd::Gpg {
+        command:
+            gpg::GpgCommand::Verify {
+                cert: Some(cert),
+                signature,
+                file,
+                ..
+            },
+    }) = &cli.cmd
+    {
+        return gpg::verify_file(cert, signature, file);
+    }
     let p = Paths::discover()?;
     match cli.cmd.unwrap_or(Cmd::Tui) {
         Cmd::Init { recipient, remote } => {
@@ -98,6 +115,7 @@ fn main() -> Result<()> {
         Cmd::Tui => config::tui(&p),
         Cmd::Config { command } => config::config_cmd(&p, command),
         Cmd::Key { command } => vault::key_cmd(&p, command),
+        Cmd::Gpg { command } => gpg::run(&p, command),
         Cmd::Vault { command } => vault::vault_cmd(&p, command),
         Cmd::Agent { command } => agent::agent_cmd(&p, command),
         Cmd::InstallConfig { apply } => {

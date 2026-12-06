@@ -26,7 +26,8 @@ use zeroize::Zeroizing;
 use crate::{Identity, Paths};
 
 const FILE: &str = "vault.toml";
-const VERSION: u32 = 2;
+const SSH_VERSION: u32 = 2;
+const GPG_VERSION: u32 = 3;
 const MAX_RECORD: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_VAULT: usize = 12 * 1024 * 1024;
 const MAX_CONFIG: usize = 1024 * 1024;
@@ -75,10 +76,10 @@ struct AgeSecret {
     env: Option<bool>,
 }
 
-struct Secret(Zeroizing<String>);
+pub(crate) struct Secret(pub(crate) Zeroizing<String>);
 
 impl Secret {
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
@@ -112,6 +113,12 @@ pub struct Vault {
     legacy_providers: BTreeMap<String, BTreeMap<String, Secret>>,
     #[serde(deserialize_with = "unique_map")]
     keys: BTreeMap<String, Key>,
+    #[serde(
+        default,
+        deserialize_with = "unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) gpg: BTreeMap<String, crate::gpg::Record>,
 }
 
 fn unique_map<'de, D, T>(deserializer: D) -> std::result::Result<BTreeMap<String, T>, D::Error>
@@ -168,7 +175,11 @@ struct Snapshot {
     vault: Vault,
 }
 
-fn bounded_read(reader: impl Read, max: usize, label: &str) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn bounded_read(
+    reader: impl Read,
+    max: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut data = Zeroizing::new(Vec::new());
     reader
         .take(max as u64 + 1)
@@ -533,11 +544,12 @@ pub fn init(p: &Paths, recipient: &str) -> Result<()> {
     }
     let snapshot = Snapshot {
         vault: Vault {
-            version: VERSION,
+            version: SSH_VERSION,
             recipient: recipient.to_string(),
             config: String::new(),
             legacy_providers: BTreeMap::new(),
             keys: BTreeMap::new(),
+            gpg: BTreeMap::new(),
         },
         recipient,
     };
@@ -549,6 +561,24 @@ pub fn load(p: &Paths) -> Result<Vault> {
     Ok(snapshot_file(&p.repo.join(FILE))?.1.vault)
 }
 
+/// Cheap cache key for lazy OpenPGP loads; no decryption or fnox lookup.
+pub(crate) fn revision(p: &Paths) -> Result<[u8; 32]> {
+    let bytes = read_regular(&p.repo.join(FILE), MAX_VAULT, "encrypted vault", false)?;
+    Ok(digest(&bytes))
+}
+
+fn digest(ciphertext: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(ciphertext).into()
+}
+
+/// Decrypt the vault, with the revision of exactly the ciphertext decrypted.
+pub(crate) fn load_revision(p: &Paths) -> Result<(Vault, [u8; 32])> {
+    ensure_repo_directory(p, false)?;
+    let (bytes, snapshot) = snapshot_file(&p.repo.join(FILE))?;
+    Ok((snapshot.vault, digest(&bytes)))
+}
+
 pub fn validate_file(file: &Path) -> Result<()> {
     snapshot_file(file).map(|_| ())
 }
@@ -557,13 +587,17 @@ pub fn edit_config(p: &Paths, f: impl FnOnce(&mut String) -> Result<()>) -> Resu
     mutate(p, |vault| f(&mut vault.config))
 }
 
-fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
+pub(crate) fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
     let _lock = p.lock_repo()?;
     ensure_repo_directory(p, false)?;
     let path = p.repo.join(FILE);
     let (_, mut snapshot) = snapshot_file(&path)?;
     f(&mut snapshot.vault)?;
-    snapshot.vault.version = VERSION;
+    snapshot.vault.version = if snapshot.vault.gpg.is_empty() {
+        SSH_VERSION
+    } else {
+        GPG_VERSION
+    };
     snapshot.vault.legacy_providers.retain(|label, _| {
         snapshot.vault.keys.values().any(
             |key| matches!(&key.source, Source::Provider { provider, .. } if provider == label),
@@ -572,7 +606,7 @@ fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Result<()> {
     atomic_write(&path, seal(&snapshot)?.as_bytes(), true)
 }
 
-fn valid_label(label: &str) -> bool {
+pub(crate) fn valid_label(label: &str) -> bool {
     label.len() <= 64
         && label
             .as_bytes()
@@ -606,7 +640,8 @@ fn acceptable_algorithm(algorithm: Algorithm) -> bool {
 impl Vault {
     fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.version, 1 | VERSION),
+            (1..=GPG_VERSION).contains(&self.version)
+                && (self.gpg.is_empty() || self.version >= GPG_VERSION),
             "unsupported vault schema version"
         );
         ensure!(
@@ -618,6 +653,15 @@ impl Vault {
             "invalid vault SSH configuration"
         );
         let mut fingerprints = BTreeSet::new();
+        for (label, record) in &self.gpg {
+            ensure!(valid_label(label), "invalid GPG label");
+            record.validate()?;
+            ensure!(
+                fingerprints.insert(&record.fingerprint),
+                "duplicate OpenPGP fingerprint"
+            );
+        }
+        fingerprints.clear();
         for (name, key) in &self.keys {
             ensure!(valid_label(name), "invalid key label");
             key.validate(self)?;
@@ -643,7 +687,7 @@ impl Vault {
     }
 }
 
-fn validate_secret_name(name: &str) -> Result<()> {
+pub(crate) fn validate_secret_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty() && name.len() <= MAX_REFERENCE && !name.chars().any(char::is_control),
         "invalid fnox secret name"
@@ -651,7 +695,7 @@ fn validate_secret_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_fnox_key(secret: &str) -> Result<PrivateKey> {
+pub(crate) fn resolve_fnox_secret(secret: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     validate_secret_name(secret)?;
     // Only the name travels in the vault. Config (including imports/plugins),
     // profile selection and provider credentials are local to this client.
@@ -680,12 +724,17 @@ fn resolve_fnox_key(secret: &str) -> Result<PrivateKey> {
         .args(["--no-daemon", "--no-color", "--config"])
         .arg(&config)
         .args(["get", "--if-missing", "error", "--", secret]);
-    let mut data = Fnox::run(&mut cmd, None, MAX_KEY + 1)
+    let mut data = Fnox::run(&mut cmd, None, max + 1)
         .context("fnox key lookup failed; check the local config, profile and provider login")?;
     if data.last() == Some(&b'\n') {
         data.pop(); // fnox get appends a newline.
     }
-    let key = parse_private(&data)?;
+    ensure!(data.len() <= max, "fnox secret too large");
+    Ok(data)
+}
+
+fn resolve_fnox_key(secret: &str) -> Result<PrivateKey> {
+    let key = parse_private(&resolve_fnox_secret(secret, MAX_KEY)?)?;
     ensure!(
         !key.is_encrypted(),
         "fnox secret must contain a private key without an SSH passphrase"
@@ -839,8 +888,12 @@ fn normalized_pem(mut key: PrivateKey) -> Result<Zeroizing<String>> {
         .map_err(|_| anyhow!("could not encode SSH private key"))
 }
 
-pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>)> {
-    let Vault { config, keys, .. } = load(p)?;
+/// SSH configuration and keys, plus the primary fingerprint pinned for each
+/// OpenPGP signing label. GPG secrets stay unresolved until first use.
+pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<String, String>)> {
+    let Vault {
+        config, keys, gpg, ..
+    } = load(p)?;
     let keys = keys
         .into_iter()
         .map(|(name, key)| {
@@ -848,7 +901,12 @@ pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>)> {
                 .with_context(|| format!("could not unlock key {name}"))
         })
         .collect::<Result<_>>()?;
-    Ok((config, keys))
+    let pins = gpg
+        .into_iter()
+        .filter(|(_, record)| record.can_sign())
+        .map(|(label, record)| (label, record.fingerprint))
+        .collect();
+    Ok((config, keys, pins))
 }
 
 #[derive(Subcommand)]
@@ -1087,11 +1145,12 @@ mod tests {
     fn example(recipient: x25519::Recipient) -> Snapshot {
         Snapshot {
             vault: Vault {
-                version: VERSION,
+                version: SSH_VERSION,
                 recipient: recipient.to_string(),
                 config: "Host demo\n  HostName example.test\n".into(),
                 legacy_providers: BTreeMap::new(),
                 keys: BTreeMap::new(),
+                gpg: BTreeMap::new(),
             },
             recipient,
         }
