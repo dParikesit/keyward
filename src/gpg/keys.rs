@@ -71,22 +71,47 @@ impl Expiry {
     }
 }
 
-/// The public-key algorithm of a new key or subkey.
+/// The type of a new OpenPGP key or subkey (`--type`, like `kw key new`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum Algo {
-    /// Ed25519 (default)
+pub enum KeyType {
+    /// Ed25519 (recommended)
     #[default]
     Ed25519,
-    /// RSA, 4096 bits
-    Rsa4096,
+    /// RSA, with --bits 2048, 3072 or 4096
+    Rsa,
 }
 
-impl Algo {
-    fn suite(self) -> CipherSuite {
-        match self {
-            Self::Ed25519 => CipherSuite::Cv25519,
-            Self::Rsa4096 => CipherSuite::RSA4k,
-        }
+/// RSA size of a new OpenPGP key or subkey when none is given.
+pub const DEFAULT_RSA_BITS: usize = 4096;
+
+/// The checked algorithm of a new key or subkey: `--type` and, for RSA,
+/// `--bits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Algorithm(CipherSuite);
+
+impl Default for Algorithm {
+    fn default() -> Self {
+        Self(CipherSuite::Cv25519)
+    }
+}
+
+impl Algorithm {
+    /// Fails with exit code 2 for `--bits` without RSA, or an RSA size the
+    /// OpenPGP keys kw makes cannot have: 2048 (the least the standard
+    /// policy accepts), 3072 or 4096.
+    pub fn new(kind: KeyType, bits: Option<usize>) -> Result<Self> {
+        Ok(Self(match (kind, bits) {
+            (KeyType::Ed25519, None) => CipherSuite::Cv25519,
+            (KeyType::Ed25519, Some(_)) => {
+                bail!(Exit::input("--bits applies only to RSA keys"))
+            }
+            (KeyType::Rsa, None | Some(DEFAULT_RSA_BITS)) => CipherSuite::RSA4k,
+            (KeyType::Rsa, Some(3072)) => CipherSuite::RSA3k,
+            (KeyType::Rsa, Some(2048)) => CipherSuite::RSA2k,
+            (KeyType::Rsa, Some(_)) => bail!(Exit::input(
+                "OpenPGP RSA keys need --bits 2048, 3072 or 4096"
+            )),
+        }))
     }
 }
 
@@ -96,7 +121,7 @@ pub struct NewKey<'a> {
     pub name: &'a str,
     pub email: &'a str,
     pub expiry: Expiry,
-    pub algo: Algo,
+    pub algorithm: Algorithm,
     /// An extra passphrase on the secret keys (in addition to the vault).
     pub passphrase: Option<&'a str>,
 }
@@ -155,7 +180,7 @@ pub fn generate(p: &Paths, new: &NewKey) -> Result<Info> {
     let userid = user_id(new.name, new.email)?;
     let password: Option<Password> = new.passphrase.map(Into::into);
     let (cert, revocation) = CertBuilder::new()
-        .set_cipher_suite(new.algo.suite())
+        .set_cipher_suite(new.algorithm.0)
         .set_primary_key_flags(KeyFlags::empty().set_certification())
         .set_validity_period(new.expiry.duration())
         .add_userid(userid)
@@ -273,7 +298,7 @@ pub struct NewSubkey {
 pub fn subkey_new(
     p: &Paths,
     label: &str,
-    algo: Algo,
+    algorithm: Algorithm,
     expiry: Expiry,
     keep_star: bool,
     passphrase: Passphrase,
@@ -285,7 +310,7 @@ pub fn subkey_new(
     let (signer, password) = primary_signer(&tsk, label, passphrase)?;
     let policy = StandardPolicy::new();
     let packets = KeyBuilder::new(KeyFlags::empty().set_signing())
-        .set_cipher_suite(algo.suite())
+        .set_cipher_suite(algorithm.0)
         .set_password(password.clone())
         .subkey(tsk.with_policy(&policy, None).map_err(|e| {
             Exit::input(format!("OpenPGP key {label} cannot get new subkeys: {e}"))

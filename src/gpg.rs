@@ -16,8 +16,8 @@ pub mod status;
 
 pub(crate) use cache::{Known, config_dir};
 pub use keys::{
-    Algo, Expiry, NewKey, NewSubkey, Revoked, generate, revoke, subkey_new, subkey_revoke,
-    subkey_use, user_id,
+    Algorithm, DEFAULT_RSA_BITS, Expiry, KeyType, NewKey, NewSubkey, Revoked, generate, revoke,
+    subkey_new, subkey_revoke, subkey_use, user_id,
 };
 #[cfg(test)]
 pub(crate) use load::AgentEntry;

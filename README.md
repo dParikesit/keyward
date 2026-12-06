@@ -676,8 +676,11 @@ gpg --verify artifact.tar.asc artifact.tar
 ### New keys, subkeys and ★
 
 `kw gpg new` creates a certify-only primary key and one signing subkey,
-Ed25519 by default (`--algo rsa4096` for RSA), valid for 2 years by default
-(`--expire 1y`, `2y`, `5y` or `never`). In a terminal it asks for the name
+Ed25519 by default, valid for 2 years by default (`--expire 1y`, `2y`, `5y`
+or `never`). Like `kw key new`, `--type rsa` makes RSA keys instead, 4096 bits
+unless `--bits 2048` or `--bits 3072` (the sizes kw makes OpenPGP keys in;
+2048 is the least OpenPGP's standard policy accepts); `--bits` applies only
+to RSA. In a terminal it asks for the name
 and email (defaults from `git config user.name` and `user.email`), the label,
 the expiry and whether to add an extra passphrase, then offers the next
 steps: set up git signing (`kw git setup`), add the public key to GitHub
@@ -702,7 +705,8 @@ kw gpg revoke work > revoked.asc   # revoke the whole key; publish the printed c
 ```
 
 Subkeys can only be added or revoked for a key whose primary secret key is
-in the vault (made by `kw gpg new`, or imported in full). `gpg subkey revoke`
+in the vault (made by `kw gpg new`, or imported in full). `gpg subkey new`
+takes `--type` and `--bits` like `gpg new` (Ed25519 by default). `gpg subkey revoke`
 retires a subkey (a soft revocation): it stops signing, and git still
 accepts the signatures it made before. With `--compromised` (its secret
 leaked or may have) it is a hard revocation instead, and git rejects every

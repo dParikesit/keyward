@@ -546,29 +546,82 @@ fn gpg_new_with_flags_only() {
         2,
         "already exists",
     );
-    // RSA, with an extra passphrase from stdin.
-    let out = env.piped(
-        &[
+    // RSA (--type and --bits, as for SSH keys), with an extra passphrase
+    // from stdin. --bits needs RSA, and a size the OpenPGP keys kw makes
+    // can have; both are refused before anything is asked.
+    let named = |label: &'static str, extra: &[&'static str]| -> Vec<&'static str> {
+        let mut args = vec![
             "gpg",
             "new",
-            "rsa",
+            label,
             "--name",
             "Rsa",
             "--email",
             "rsa@example.invalid",
-            "--algo",
-            "rsa4096",
-            "--expire",
-            "never",
-            "--passphrase",
-            "--passphrase-stdin",
-            "--json",
-        ],
+        ];
+        args.extend(extra);
+        args
+    };
+    env.fails(
+        &named("e", &["--bits", "4096"]),
+        2,
+        "--bits applies only to RSA keys",
+    );
+    env.fails(
+        &named("r", &["--type", "rsa", "--bits", "1024"]),
+        2,
+        "OpenPGP RSA keys need --bits 2048, 3072 or 4096",
+    );
+    let out = env.piped(
+        &named(
+            "rsa",
+            &[
+                "--type",
+                "rsa",
+                "--expire",
+                "never",
+                "--passphrase",
+                "--passphrase-stdin",
+                "--json",
+            ],
+        ),
         b"stdin phrase\n",
     );
     assert!(out.status.success(), "{}", stderr(&out));
     let rsa: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rsa["expires"], Value::Null);
+    // 4096 bits unless --bits says otherwise, also for a new subkey.
+    let sizes = || -> Vec<usize> {
+        use sequoia_openpgp::parse::Parse;
+        let cert =
+            sequoia_openpgp::Cert::from_bytes(env.ok(&["gpg", "pub", "rsa"]).as_bytes()).unwrap();
+        // The primary key, then the subkeys by size.
+        let mut sizes: Vec<usize> = cert
+            .keys()
+            .subkeys()
+            .map(|ka| ka.key().mpis().bits().unwrap())
+            .collect();
+        sizes.sort_unstable();
+        sizes.insert(0, cert.primary_key().key().mpis().bits().unwrap());
+        sizes
+    };
+    assert_eq!(sizes(), [4096, 4096]);
+    let out = env.piped(
+        &[
+            "gpg",
+            "subkey",
+            "new",
+            "rsa",
+            "--type",
+            "rsa",
+            "--bits",
+            "3072",
+            "--passphrase-stdin",
+        ],
+        b"stdin phrase\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(sizes(), [4096, 3072, 4096]);
     // --passphrase without a source has nothing to read without a terminal.
     env.fails(
         &[

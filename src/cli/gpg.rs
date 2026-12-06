@@ -3,7 +3,7 @@ use super::{Yes, visible};
 use crate::{
     Paths, agent,
     error::{self, Code, Exit},
-    gpg::{self, Algo, Expiry, Info},
+    gpg::{self, Algorithm, Expiry, Info, KeyType},
     ui::{Choice, PassphraseArgs, Ui},
 };
 use anyhow::{Result, bail, ensure};
@@ -40,9 +40,12 @@ pub enum GpgCommand {
         /// How long the key is valid [default: 2y; asked in a terminal]
         #[arg(long, value_name = "WHEN")]
         expire: Option<Expiry>,
-        /// Public-key algorithm of the primary key and the signing subkey [default: ed25519]
-        #[arg(long)]
-        algo: Option<Algo>,
+        /// Key type of the primary key and the signing subkey
+        #[arg(long = "type", value_name = "TYPE", default_value = "ed25519")]
+        kind: KeyType,
+        /// RSA key size: 2048, 3072 or 4096 [default: 4096]
+        #[arg(long, value_name = "N")]
+        bits: Option<usize>,
         /// Protect the secret keys with an extra passphrase (asked at each kw agent unlock)
         #[arg(long, conflicts_with = "no_passphrase")]
         passphrase: bool,
@@ -196,9 +199,12 @@ pub enum SubkeyCommand {
     New {
         /// Label of the key
         label: Option<String>,
-        /// Public-key algorithm of the new subkey
-        #[arg(long, default_value = "ed25519")]
-        algo: Algo,
+        /// Key type of the new subkey
+        #[arg(long = "type", value_name = "TYPE", default_value = "ed25519")]
+        kind: KeyType,
+        /// RSA key size: 2048, 3072 or 4096 [default: 4096]
+        #[arg(long, value_name = "N")]
+        bits: Option<usize>,
         /// How long the new subkey is valid (never beyond the primary key)
         #[arg(long, value_name = "WHEN", default_value = "2y")]
         expire: Expiry,
@@ -380,7 +386,8 @@ pub fn run(p: &Paths, ui: &Ui, command: GpgCommand) -> Result<()> {
             name,
             email,
             expire,
-            algo,
+            kind,
+            bits,
             passphrase,
             no_passphrase,
             input,
@@ -392,7 +399,8 @@ pub fn run(p: &Paths, ui: &Ui, command: GpgCommand) -> Result<()> {
                 name,
                 email,
                 expire,
-                algo,
+                // Checked before anything is asked.
+                algorithm: Algorithm::new(kind, bits)?,
                 passphrase: passphrase || input.given(),
                 no_passphrase,
                 input,
@@ -593,7 +601,7 @@ struct New {
     name: Option<String>,
     email: Option<String>,
     expire: Option<Expiry>,
-    algo: Option<Algo>,
+    algorithm: Algorithm,
     passphrase: bool,
     no_passphrase: bool,
     input: PassphraseArgs,
@@ -694,7 +702,7 @@ fn new(p: &Paths, ui: &Ui, args: New) -> Result<()> {
             name: &name,
             email: &email,
             expiry: expire,
-            algo: args.algo.unwrap_or_default(),
+            algorithm: args.algorithm,
             passphrase: passphrase.as_deref().map(String::as_str),
         },
     )?;
@@ -801,14 +809,16 @@ fn subkey(p: &Paths, ui: &Ui, command: SubkeyCommand) -> Result<()> {
         }
         SubkeyCommand::New {
             label,
-            algo,
+            kind,
+            bits,
             expire,
             no_use,
             passphrase,
         } => {
+            let algorithm = Algorithm::new(kind, bits)?;
             let label = choose(p, ui, label, "<LABEL>", "OpenPGP key", true)?;
             let mut ask = asker(ui, &passphrase, "OpenPGP primary key passphrase: ");
-            let added = gpg::subkey_new(p, &label, algo, expire, no_use, &mut ask)?;
+            let added = gpg::subkey_new(p, &label, algorithm, expire, no_use, &mut ask)?;
             ui.emit(&added.info, |out| {
                 let star = if no_use {
                     ""
