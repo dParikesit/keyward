@@ -1,10 +1,16 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
     fs::{self, DirBuilder, File, OpenOptions, TryLockError},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
+
+/// What a command says while another one holds the vault lock.
+const BUSY: &str = "Waiting for another kw command that is using the vault (it may be waiting for \
+                    an answer in another terminal)…";
 use zeroize::Zeroizing;
 
 pub mod age_key;
@@ -88,20 +94,48 @@ impl Paths {
     /// It is the one lock that orders vault changes: every write of the
     /// working vault (an edit, a pull, an import, a rekey), and the agent
     /// refresh and certificate cache update that follow it, happen while it
-    /// is held, as does handing an unlock's snapshot to the agent. Nothing
-    /// holding it waits for another lock. A busy lock is waited for with a
-    /// notice.
+    /// is held. Nothing holding it waits for another lock (some commands do
+    /// wait for an answer or the network while holding it). `kw agent
+    /// unlock` never takes it: it checks the vault's digest before and
+    /// after handing its snapshot over instead. A busy lock is waited for
+    /// with a notice.
     pub fn lock_repo(&self) -> Result<File> {
         let file = open_lock(&self.repo_lock()?)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                eprintln!("Waiting for another kw command that is using the vault…");
+                eprintln!("{BUSY}");
                 file.lock().context("acquire exclusive lock")?;
             }
             Err(TryLockError::Error(e)) => return Err(e).context("acquire exclusive lock"),
         }
         Ok(file)
+    }
+
+    /// Like `lock_repo`, but gives up after `timeout`: for a command that
+    /// another program (git) waits on, while the vault may be held by a
+    /// command waiting for an answer or the network.
+    pub(crate) fn lock_repo_within(&self, timeout: Duration) -> Result<File> {
+        let file = open_lock(&self.repo_lock()?)?;
+        let start = Instant::now();
+        let mut told = false;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                    if !told {
+                        eprintln!("{BUSY}");
+                        told = true;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(TryLockError::WouldBlock) => bail!(
+                    "the vault is busy: another kw command is using it (it may be waiting for an \
+                     answer in another terminal, or for the network); try again when it is done"
+                ),
+                Err(TryLockError::Error(e)) => return Err(e).context("acquire exclusive lock"),
+            }
+        }
     }
 
     fn repo_lock(&self) -> Result<PathBuf> {

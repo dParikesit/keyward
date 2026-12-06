@@ -22,7 +22,7 @@ pub use keys::{
 #[cfg(test)]
 pub(crate) use load::AgentEntry;
 pub(crate) use load::{
-    Changed, Snapshot, cache_differs, refresh_snapshot, unlock_snapshot, write_cache,
+    Changed, Earlier, Snapshot, cache_differs, refresh_snapshot, unlock_snapshot, write_cache,
 };
 pub use select::Chosen;
 
@@ -844,7 +844,9 @@ pub fn agent_holds(p: &Paths, chosen: &Chosen) -> Result<Option<String>> {
             if status.signers.iter().any(|s| s.label == chosen.label) {
                 format!("the agent holds other signing keys of {}", chosen.label)
             } else {
-                "it was added or changed after the agent was unlocked".into()
+                // Vault changes kw saves reach the agent at once; this one
+                // did not (made outside kw, or the agent could not take it).
+                "the vault changed since the agent got its keys".into()
             }
         });
     Ok(Some(format!(
@@ -855,50 +857,68 @@ pub fn agent_holds(p: &Paths, chosen: &Chosen) -> Result<Option<String>> {
 
 /// Loads `chosen`'s signing keys into the agent from the vault, asking
 /// `passphrase` for a protected key: for a key that was skipped at unlock.
-/// The agent gets the whole vault as it is now, like after a vault change.
+/// The agent gets the whole vault as it is now, like after a vault change,
+/// under the vault lock, which it waits for 10 seconds at most (git may be
+/// waiting on this); when the vault changed meanwhile, it is read again
+/// (the key is not asked for again if it did not change).
 pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Result<()> {
-    let (vault, digest) = vault::load_with_digest(p)?;
-    vault::forget();
-    let record = vault
-        .gpg
-        .get(&chosen.label)
-        .ok_or_else(|| unknown(&chosen.label))?;
-    ensure!(
-        record.fingerprint == chosen.cert.fingerprint().to_hex(),
-        "the vault changed: {} is now a different key; run kw agent unlock",
-        chosen.label
-    );
-    let source = record
-        .secret()?
-        .with_context(|| format!("{} is a public certificate", chosen.label))?;
-    let unlocked = unlock_signers(source, &record.public()?, passphrase)?;
-    if !unlocked.loaded.contains(&chosen.signer) {
-        bail!(Exit::locked(format!(
-            "could not load OpenPGP key {}: {}",
-            chosen.label,
-            unlocked
-                .note
-                .as_deref()
-                .unwrap_or("its signing key is not available")
-        )));
-    }
-    let unlocked = parse(&unlocked.cert)?;
-    // Prompts are over. Under the vault lock, like every refresh: the agent
-    // gets this vault only while it is still the working vault.
-    let _lock = p.lock_repo()?;
-    ensure!(
-        vault::working_digest(p)? == digest,
-        "the vault changed while loading OpenPGP key {}; try again",
-        chosen.label
-    );
-    let changed = vec![load::Changed::new(&chosen.label, Some(unlocked))];
-    match vault::follow(p, Some(&vault.gpg), &vault, digest, &[], changed) {
-        agent::Refreshed::Updated(_) => Ok(()),
-        agent::Refreshed::Locked | agent::Refreshed::NotRunning | agent::Refreshed::Unchanged => {
-            bail!(Exit::locked("keyward agent is locked; run kw agent unlock"))
+    let mut unlocked: Option<(Record, Cert)> = None;
+    for _ in 0..3 {
+        let (vault, digest) = vault::load_with_digest(p)?;
+        vault::forget();
+        let record = vault
+            .gpg
+            .get(&chosen.label)
+            .ok_or_else(|| unknown(&chosen.label))?;
+        ensure!(
+            record.fingerprint == chosen.cert.fingerprint().to_hex(),
+            "the vault changed: {} is now a different key; run kw agent unlock",
+            chosen.label
+        );
+        let cert = match &unlocked {
+            Some((same, cert)) if same.same(record) => cert.clone(),
+            _ => {
+                let source = record
+                    .secret()?
+                    .with_context(|| format!("{} is a public certificate", chosen.label))?;
+                let result = unlock_signers(source, &record.public()?, &mut *passphrase)?;
+                if !result.loaded.contains(&chosen.signer) {
+                    bail!(Exit::locked(format!(
+                        "could not load OpenPGP key {}: {}",
+                        chosen.label,
+                        result
+                            .note
+                            .as_deref()
+                            .unwrap_or("its signing key is not available")
+                    )));
+                }
+                let cert = parse(&result.cert)?;
+                unlocked = Some((record.clone(), cert.clone()));
+                cert
+            }
+        };
+        // Prompts are over. Under the vault lock, like every refresh: the
+        // agent never gets this vault after a newer one.
+        let _lock = p.lock_repo_within(std::time::Duration::from_secs(10))?;
+        if vault::working_digest(p)? != digest {
+            eprintln!("The vault changed meanwhile; reading it again.");
+            continue;
         }
-        agent::Refreshed::Failed(reason) => bail!("{reason}"),
+        let changed = vec![load::Changed::new(&chosen.label, Some(cert))];
+        return match vault::follow(p, Some(&vault.gpg), &vault, digest, &[], changed) {
+            agent::Refreshed::Updated(_) => Ok(()),
+            agent::Refreshed::Locked
+            | agent::Refreshed::NotRunning
+            | agent::Refreshed::Unchanged => {
+                bail!(Exit::locked("keyward agent is locked; run kw agent unlock"))
+            }
+            agent::Refreshed::Failed(reason) => bail!("{reason}"),
+        };
     }
+    bail!(
+        "the vault kept changing while loading OpenPGP key {}; try again",
+        chosen.label
+    )
 }
 
 /// A detached signature by the agent's key `chosen`, checked against the

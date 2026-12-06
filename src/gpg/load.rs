@@ -4,10 +4,10 @@
 //! passphrases in a terminal; after any vault change the agent gets the same
 //! full list again in a refresh, without prompts, and keeps the signing keys
 //! it already holds that can still sign.
-use super::{Record, Source, cache, tsk_bytes, unlock_signers};
+use super::{Record, Source, cache, parse, tsk_bytes, unlock_signers, usable_secret};
 use crate::ui::Ui;
 use anyhow::Result;
-use sequoia_openpgp::Cert;
+use sequoia_openpgp::{Cert, Fingerprint};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -87,20 +87,39 @@ fn entry(
     })
 }
 
+/// What an attempt of `kw agent unlock` unlocked, by label: the record and
+/// its unlocked signing keys (none if they were skipped). When the vault
+/// changed and unlock reads it again, an unchanged record is not asked for
+/// again.
+#[derive(Default)]
+pub(crate) struct Earlier(BTreeMap<String, (Record, Option<Cert>)>);
+
 /// Every key's signing keys for `kw agent unlock`. In a terminal, a key with
 /// a passphrase asks for it (Enter skips it); otherwise it is skipped with a
-/// notice. Takes no lock: prompts never hold up other commands.
+/// notice. A key `earlier` has unchanged is not asked for again. Takes no
+/// lock: prompts never hold up other commands.
 pub(crate) fn unlock_snapshot(
     records: &BTreeMap<String, Record>,
     digest: [u8; 32],
     ui: &Ui,
+    earlier: &mut Earlier,
 ) -> Result<Snapshot> {
     let mut entries = Vec::new();
     for (label, record) in records.iter().filter(|(_, r)| r.can_sign()) {
-        let entry = entry(label, record, None, Some(ui))?;
-        if !entry.note.is_empty() {
-            eprintln!("OpenPGP key {label}: {}", entry.note);
-        }
+        let entry = match earlier.0.get(label) {
+            Some((same, unlocked)) if same.same(record) => {
+                entry(label, record, unlocked.clone(), None)?
+            }
+            _ => {
+                let entry = entry(label, record, None, Some(ui))?;
+                if !entry.note.is_empty() {
+                    eprintln!("OpenPGP key {label}: {}", entry.note);
+                }
+                entry
+            }
+        };
+        let unlocked = parse(&entry.cert).ok().filter(Cert::is_tsk);
+        earlier.0.insert(label.clone(), (record.clone(), unlocked));
         entries.push(entry);
     }
     Ok(Snapshot { digest, entries })
@@ -133,9 +152,31 @@ pub(crate) fn refresh_snapshot(
         if entry.note.starts_with("could not read") {
             entry.note = "run kw agent unlock to load it".into();
         }
+        if let Source::Vault { .. } = &record.source {
+            entry.cert = with_vault_secrets(&entry.cert, record)?;
+        }
         entries.push(entry);
     }
     Ok(Snapshot { digest, entries })
+}
+
+/// `cert` without the subkeys whose secret the vault does not hold (or
+/// holds only as a GnuPG stub, for a card): the agent then drops a signing
+/// key it holds for one of them, rather than sign with a key the vault gave
+/// up. Subkeys with a passphrase-protected secret stay.
+fn with_vault_secrets(cert: &[u8], record: &Record) -> Result<Zeroizing<Vec<u8>>> {
+    let held: Vec<Fingerprint> = match record.secret()? {
+        Some(secret) => secret
+            .keys()
+            .subkeys()
+            .secret()
+            .filter(|ka| usable_secret(ka.key()))
+            .map(|ka| ka.key().fingerprint())
+            .collect(),
+        None => Vec::new(),
+    };
+    let cert = parse(cert)?.retain_subkeys(|ka| held.contains(&ka.key().fingerprint()));
+    tsk_bytes(&cert)
 }
 
 /// Replaces this machine's certificate cache with the public certificates of

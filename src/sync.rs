@@ -1037,6 +1037,16 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<Cloned> {
     save_state(p, &synced_state(state.as_ref(), &opened, &tip, &bytes)?)?;
     // An unlock in the same command reads this ciphertext again.
     vault::remember(&bytes, &opened);
+    // Like every vault this machine installs: the OpenPGP certificate cache
+    // (kw verifies signatures with it), and an agent still unlocked with
+    // keys of a vault this path held before, follow it.
+    if let crate::agent::Refreshed::Failed(reason) =
+        vault::follow(p, None, &opened, vault::digest(&bytes), &[], Vec::new())
+    {
+        eprintln!(
+            "warning: the agent did not take the cloned vault ({reason}); run `kw agent unlock`"
+        );
+    }
     Ok(Cloned {
         revision: opened.revision(),
         commit: tip.commit,
@@ -1243,6 +1253,7 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
         || (remote_bytes.as_deref() != Some(working.as_slice()) && mine.revision() <= floor);
     if reseal {
         mine.set_revision(vault::next_revision(mine.revision().max(floor))?);
+        mine.current_schema();
     }
     let mut changes = mine.changes_since(replaced);
     if let (None, Some(s)) = (&theirs, synced) {
@@ -1907,6 +1918,7 @@ pub fn rekey(
     mine.rotate_sync_key(base.as_ref());
     let floor = state.as_ref().map_or(0, |s| s.seen).max(mine.revision());
     mine.set_revision(vault::next_revision(floor)?);
+    mine.current_schema();
     let sealed = vault::seal_vault(&mine)?;
     // This machine's copy of the last synced version must stay readable
     // with the new key: it is the base of the next merge.

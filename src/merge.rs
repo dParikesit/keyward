@@ -854,11 +854,16 @@ pub(crate) fn merge_records<T: Serialize + Clone>(
         } else if dm == db {
             t
         } else {
+            let mut detail = record_detail(kind, b, m, t);
+            if kind == "gpg" && m.is_some() && t.is_some() {
+                // A record is kept whole: its certificate and secret key.
+                detail.push_str("; the version not kept loses its subkeys and other changes");
+            }
             let conflict = Conflict {
                 kind,
                 name: visible(label),
                 key: label.clone(),
-                detail: record_detail(kind, b, m, t),
+                detail,
                 mine: None,
                 theirs: None,
                 editable: false,
@@ -1175,7 +1180,8 @@ mod tests {
         let conflict = open[0].to_string();
         assert_eq!(
             conflict,
-            "conflict: gpg release  ★ subkey 1111 (yours) vs 2222 (theirs)"
+            "conflict: gpg release  ★ subkey 1111 (yours) vs 2222 (theirs); the version not \
+             kept loses its subkeys and other changes"
         );
         assert!(!conflict.contains("REVOCATION"));
     }

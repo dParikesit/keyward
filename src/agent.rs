@@ -190,27 +190,24 @@ pub fn unlock(p: &Paths) -> Result<String> {
         Exit::locked("agent is not running; start it first")
     );
     let ui = crate::ui::Ui::new(false, false);
+    // OpenPGP keys unlocked by an earlier attempt: unchanged ones are not
+    // asked for again.
+    let mut earlier = crate::gpg::Earlier::default();
     for _ in 0..UNLOCK_ATTEMPTS {
         // Never give passphrases to the daemon. Only the decrypted snapshot
         // travels over the authenticated local socket. Provider resolution
-        // and passphrases can take indefinitely, so neither a connection nor
-        // the vault lock is held during them.
+        // and passphrases can take indefinitely, so neither a connection
+        // nor any lock is held during them, or later: an unlock never waits
+        // for another kw command.
         let (config, keys, gpg, digest) = vault::unlock_material(p)?;
-        let snapshot = crate::gpg::unlock_snapshot(&gpg, digest, &ui)?;
+        let snapshot = crate::gpg::unlock_snapshot(&gpg, digest, &ui, &mut earlier)?;
         let payload = encode_unlock(&config, &keys, &snapshot)?;
         drop(keys);
         drop(snapshot);
-        // Prompts are over. Vault changes refresh the agent under the vault
-        // lock; so does this unlock, and only with the vault as it is now:
-        // a change saved meanwhile (whose refresh found the agent locked)
-        // is never undone by this older snapshot.
-        let _lock = p.lock_repo()?;
         if vault::working_digest(p)? != digest {
             eprintln!("The vault changed while unlocking; reading it again.");
             continue;
         }
-        crate::gpg::write_cache(&gpg, &digest);
-        drop(gpg);
         let mut socket =
             connect(&control)?.ok_or_else(|| Exit::locked("agent stopped while unlocking"))?;
         deadlines(&socket, UNLOCK_TIMEOUT)?;
@@ -218,7 +215,7 @@ pub fn unlock(p: &Paths) -> Result<String> {
         drop(payload);
         // Matches parse_unlock's error text exactly as an older agent
         // sends it; keep that error free of added context.
-        return control_reply(&mut socket).map_err(|e| {
+        let reply = control_reply(&mut socket).map_err(|e| {
             if [
                 "trailing data in unlock request",
                 "invalid OpenPGP section in unlock request",
@@ -229,8 +226,22 @@ pub fn unlock(p: &Paths) -> Result<String> {
             } else {
                 e
             }
-        });
+        })?;
+        crate::gpg::write_cache(&gpg, &digest);
+        // A change saved after the vault was read refreshed the agent only
+        // if it was already unlocked; one that found it locked did nothing.
+        // Either way it wrote the vault before its refresh, so it shows
+        // here: then this snapshot may be older than the vault, and the
+        // certificate cache too. Lock (never leave an older snapshot
+        // loaded) and start over.
+        if vault::working_digest(p)? != digest {
+            let _ = lock(p);
+            eprintln!("The vault changed while unlocking; reading it again.");
+            continue;
+        }
+        return Ok(reply);
     }
+    let _ = lock(p);
     bail!("the vault kept changing while unlocking; run kw agent unlock again")
 }
 
@@ -290,9 +301,26 @@ pub fn refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Refreshed {
     }
 }
 
-/// Whether an agent answers on the control socket (it may be locked).
-pub(crate) fn reachable(p: &Paths) -> bool {
-    connect(&p.runtime.join(CONTROL_SOCKET)).is_ok_and(|socket| socket.is_some())
+/// What a vault change can expect of the agent, asked without sending it
+/// anything secret: `NotRunning`, `Locked`, or `None` when it is unlocked
+/// and should get the change. An agent unlocked right after this answer
+/// read the vault before the change was written, or after: in the first
+/// case `unlock` sees the change and reads the vault again.
+pub(crate) fn probe(p: &Paths) -> Option<Refreshed> {
+    let status = (|| -> Result<Option<String>> {
+        let Some(mut socket) = connect(&p.runtime.join(CONTROL_SOCKET))? else {
+            return Ok(None);
+        };
+        deadlines(&socket, IO_TIMEOUT)?;
+        send_frame(&mut socket, &[STATUS])?;
+        Ok(Some(control_reply(&mut socket)?))
+    })();
+    match status {
+        Ok(None) => Some(Refreshed::NotRunning),
+        Ok(Some(text)) if text.starts_with("agent running (locked)") => Some(Refreshed::Locked),
+        Ok(Some(_)) => None,
+        Err(e) => Some(Refreshed::Failed(format!("{e:#}"))),
+    }
 }
 
 fn try_refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Result<Refreshed> {
@@ -311,6 +339,9 @@ fn try_refresh(p: &Paths, snapshot: &vault::AgentSnapshot) -> Result<Refreshed> 
             e
         }
     })?;
+    if let Some((_, missing)) = reply.split_once("; not loaded until kw agent unlock") {
+        eprintln!("warning: the agent does not hold every SSH key yet{missing}");
+    }
     Ok(
         match reply
             .strip_prefix("agent refreshed (")
@@ -1111,7 +1142,7 @@ impl Server {
     /// Applies a snapshot to an unlocked agent (see `refresh`); `None` when
     /// it is locked, which stays so. A refused snapshot leaves the current
     /// generation as it was.
-    fn refresh(&self, state: &mut State, input: &[u8]) -> Result<Option<usize>> {
+    fn refresh(&self, state: &mut State, input: &[u8]) -> Result<Option<(usize, Vec<String>)>> {
         ensure!(
             !self.closing.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire),
             "agent is stopping"
@@ -1127,7 +1158,8 @@ impl Server {
         let request = parse_unlock(input)?;
         let mut backend = self.backend()?;
         let held = &state.unlocked.as_ref().expect("unlocked").types;
-        let mut next = reload_snapshot(&self.paths, &mut backend, request, held)?;
+        let mut missing = Vec::new();
+        let mut next = reload_snapshot(&self.paths, &mut backend, request, held, &mut missing)?;
         let mut old = state.unlocked.take().expect("unlocked");
         next.ticket = old.ticket;
         next.activity = old.activity;
@@ -1150,7 +1182,7 @@ impl Server {
                 return Err(err.context("the agent locked"));
             }
         }
-        Ok(Some(count))
+        Ok(Some((count, missing)))
     }
 }
 
@@ -1173,7 +1205,14 @@ fn control_client(mut socket: UnixStream, server: &Server) -> Result<()> {
             server
                 .refresh(&mut server.state.write().unwrap(), data)
                 .map(|n| match n {
-                    Some(n) => format!("agent refreshed ({n} identities)"),
+                    Some((n, missing)) if missing.is_empty() => {
+                        format!("agent refreshed ({n} identities)")
+                    }
+                    Some((n, missing)) => format!(
+                        "agent refreshed ({n} identities); not loaded until kw agent unlock \
+                         (kept outside the vault): {}",
+                        missing.join(", ")
+                    ),
                     None => "agent locked".into(),
                 }),
             false,
@@ -1515,11 +1554,13 @@ struct Loaded<'a> {
 }
 
 /// Checks one snapshot key. With `held` (a refresh), an empty private key
-/// stands for a key the agent already holds.
+/// stands for a key the agent already holds; one it does not hold (a key
+/// kept in fnox, added elsewhere) is `None`: left out until an unlock
+/// resolves it.
 fn check_key<'a>(
     entry: VaultKey<'a>,
     held: Option<&HashMap<Vec<u8>, KeyType>>,
-) -> Result<Loaded<'a>> {
+) -> Result<Option<Loaded<'a>>> {
     let public = PublicKey::from_openssh(entry.public).context("decode vault public key")?;
     let blob = public.to_bytes()?;
     let comment = public.comment();
@@ -1533,11 +1574,9 @@ fn check_key<'a>(
     );
     let private = match held {
         Some(held) if entry.pem.is_empty() => {
-            ensure!(
-                held.contains_key(&blob),
-                "the agent does not hold key {} (kept outside the vault); run kw agent unlock",
-                public.fingerprint(ssh_key::HashAlg::Sha256)
-            );
+            if !held.contains_key(&blob) {
+                return Ok(None);
+            }
             None
         }
         _ => {
@@ -1550,12 +1589,12 @@ fn check_key<'a>(
             Some(private)
         }
     };
-    Ok(Loaded {
+    Ok(Some(Loaded {
         blob,
         public,
         private,
         hosts: entry.hosts,
-    })
+    }))
 }
 
 /// The reply to an identity list request.
@@ -1574,7 +1613,7 @@ fn load_snapshot(p: &Paths, backend: &mut UnixStream, snapshot: Snapshot<'_>) ->
     let keys = snapshot
         .keys
         .into_iter()
-        .map(|entry| check_key(entry, None))
+        .map(|entry| check_key(entry, None).map(|key| key.expect("an unlock has every key")))
         .collect::<Result<Vec<_>>>()?;
     let mut types = HashMap::new();
     let mut listed = Vec::new();
@@ -1607,12 +1646,20 @@ fn reload_snapshot(
     backend: &mut UnixStream,
     snapshot: Snapshot<'_>,
     held: &HashMap<Vec<u8>, KeyType>,
+    missing: &mut Vec<String>,
 ) -> Result<Unlocked> {
-    let keys = snapshot
-        .keys
-        .into_iter()
-        .map(|entry| check_key(entry, Some(held)))
-        .collect::<Result<Vec<_>>>()?;
+    let mut keys = Vec::new();
+    for entry in snapshot.keys {
+        let public = entry.public;
+        match check_key(entry, Some(held))? {
+            Some(key) => keys.push(key),
+            None => missing.push(
+                PublicKey::from_openssh(public)?
+                    .fingerprint(ssh_key::HashAlg::Sha256)
+                    .to_string(),
+            ),
+        }
+    }
     let mut types = HashMap::new();
     let mut listed = Vec::new();
     let mut added = Vec::new();
@@ -1965,7 +2012,7 @@ mod tests {
             identity(&a, false, "a.invalid")?,
             identity(&b, true, "b.invalid")?,
         ];
-        assert_eq!(refresh(&snapshot(&both)?)?, Some(2));
+        assert_eq!(refresh(&snapshot(&both)?)?, Some((2, Vec::new())));
         assert_eq!(ops(), [ADD, ADD]);
         let config = fs::read_to_string(paths.managed_config())?;
         assert!(config.contains("Host a.invalid") && config.contains("Host b.invalid"));
@@ -1983,7 +2030,7 @@ mod tests {
         // A key the vault dropped leaves the private agent.
         assert_eq!(
             refresh(&snapshot(&[identity(&b, false, "b.invalid")?])?)?,
-            Some(1)
+            Some((1, Vec::new()))
         );
         assert_eq!(ops(), [ADD, ADD, REMOVE]);
         let removed = requests.lock().unwrap()[2].clone();
@@ -1997,12 +2044,20 @@ mod tests {
         // This generation's public key files, and the previous one's.
         assert_eq!(fs::read_dir(paths.runtime.join(IDENTITY_DIR))?.count(), 2);
 
-        // A key the agent does not hold needs its private half: refused,
-        // and the current generation stays as it was.
-        let err = refresh(&snapshot(&[identity(&c, false, "c.invalid")?])?).unwrap_err();
-        assert!(format!("{err:#}").contains("does not hold"), "{err:#}");
+        // A key the agent does not hold, without its private half (kept in
+        // fnox, added elsewhere), stays out until an unlock; the rest of
+        // the change applies.
+        let fingerprint = c.public_key().fingerprint(ssh_key::HashAlg::Sha256);
+        assert_eq!(
+            refresh(&snapshot(&[
+                identity(&b, false, "b.invalid")?,
+                identity(&c, false, "c.invalid")?,
+            ])?)?,
+            Some((1, vec![fingerprint.to_string()]))
+        );
         assert_eq!(ops(), [ADD, ADD, REMOVE]);
-        assert!(fs::read_to_string(paths.managed_config())?.contains("Host b.invalid"));
+        let config = fs::read_to_string(paths.managed_config())?;
+        assert!(config.contains("Host b.invalid") && !config.contains("Host c.invalid"));
         assert_eq!(
             server
                 .state

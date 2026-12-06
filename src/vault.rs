@@ -1008,8 +1008,9 @@ pub(crate) fn follow(
     if crate::gpg::cache_differs(before, &vault.gpg) {
         crate::gpg::write_cache(&vault.gpg, &digest);
     }
-    if !crate::agent::reachable(p) {
-        return Refreshed::NotRunning;
+    // No private key travels to an agent that is locked or not running.
+    if let Some(state) = crate::agent::probe(p) {
+        return state;
     }
     match vault.agent_snapshot(digest, keys, gpg) {
         Ok(snapshot) => crate::agent::refresh(p, &snapshot),
@@ -1092,11 +1093,18 @@ impl Vault {
             );
         }
         fingerprints.clear();
+        let mut rotated = BTreeSet::new();
         for (name, key) in &self.keys {
             ensure!(valid_label(name), "invalid key label");
             ensure!(
                 key.replaces.as_ref().is_none_or(|r| r.label != *name),
                 "an SSH key cannot replace itself"
+            );
+            ensure!(
+                key.replaces
+                    .as_ref()
+                    .is_none_or(|r| rotated.insert(&r.label)),
+                "two SSH keys replace the same key"
             );
             key.validate(self)?;
             ensure!(
@@ -1156,6 +1164,12 @@ impl Vault {
     pub fn key(&self, name: &str) -> Result<KeyInfo> {
         let label = self.key_label(name)?;
         Ok(self.keys[&label].info(&label))
+    }
+
+    /// Marks a vault this process is about to write outside `save` (a push
+    /// that re-encrypts it, a rekey) as this version's schema.
+    pub(crate) fn current_schema(&mut self) {
+        self.version = VERSION;
     }
 
     /// This version's schema, a sync key, and no unreferenced legacy data.
@@ -1363,6 +1377,11 @@ impl Vault {
         };
         merged.schema();
         merged.revision = merged.next_revision()?;
+        if let Some(clash) = merged.clash(mine, theirs) {
+            bail!(Exit::conflict(format!(
+                "the versions cannot be merged: {clash}; then pull again"
+            )));
+        }
         merged.validate().map_err(|e| {
             Exit::conflict(format!(
                 "the merged vault would be invalid ({e:#}); pull with --prefer mine or \
@@ -1370,6 +1389,81 @@ impl Vault {
             ))
         })?;
         Ok(merged)
+    }
+
+    /// What makes a merge of entries that merged cleanly invalid, with
+    /// what to do about it: the same key under two labels (one from each
+    /// side), or two rotations of the same key.
+    fn clash(&self, mine: &Vault, theirs: &Vault) -> Option<String> {
+        let side = |label: &str, mine_has: bool, theirs_has: bool| match (mine_has, theirs_has) {
+            (true, false) => format!("{label} (yours)"),
+            (false, true) => format!("{label} (theirs)"),
+            _ => label.to_owned(),
+        };
+        let mut seen = BTreeMap::new();
+        for (label, key) in &self.keys {
+            if let Some(other) = seen.insert(&key.fingerprint, label) {
+                return Some(format!(
+                    "SSH key {} is in both versions under different labels, {} and {}; \
+                     remove one with `kw key rm LABEL`",
+                    key.fingerprint,
+                    side(
+                        other,
+                        mine.keys.contains_key(other),
+                        theirs.keys.contains_key(other)
+                    ),
+                    side(
+                        label,
+                        mine.keys.contains_key(label),
+                        theirs.keys.contains_key(label)
+                    ),
+                ));
+            }
+        }
+        let mut seen = BTreeMap::new();
+        for (label, record) in &self.gpg {
+            if let Some(other) = seen.insert(&record.fingerprint, label) {
+                return Some(format!(
+                    "OpenPGP key {} is in both versions under different labels, {} and {}; \
+                     remove one with `kw gpg rm LABEL`",
+                    record.fingerprint,
+                    side(
+                        other,
+                        mine.gpg.contains_key(other),
+                        theirs.gpg.contains_key(other)
+                    ),
+                    side(
+                        label,
+                        mine.gpg.contains_key(label),
+                        theirs.gpg.contains_key(label)
+                    ),
+                ));
+            }
+        }
+        let mut seen = BTreeMap::new();
+        for (label, key) in &self.keys {
+            let Some(replaced) = &key.replaces else {
+                continue;
+            };
+            if let Some(other) = seen.insert(&replaced.label, label) {
+                return Some(format!(
+                    "both versions started a rotation of {}, as {} and {}; cancel one with \
+                     `kw key rm LABEL --unlink`",
+                    replaced.label,
+                    side(
+                        other,
+                        mine.keys.contains_key(other),
+                        theirs.keys.contains_key(other)
+                    ),
+                    side(
+                        label,
+                        mine.keys.contains_key(label),
+                        theirs.keys.contains_key(label)
+                    ),
+                ));
+            }
+        }
+        None
     }
 
     /// The private half of a key, for `vault export --plaintext`.
@@ -2776,6 +2870,55 @@ mod tests {
         );
         assert_eq!(v.keys["a"].hosts, ["www"]);
         assert!(v.keys["b"].hosts.is_empty());
+    }
+
+    #[test]
+    fn merges_that_would_be_invalid_name_the_labels() {
+        use ssh_key::rand_core::OsRng;
+        let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let base = example(x25519::Identity::generate().to_public()).vault;
+        let mut leave = |_: &crate::merge::Conflict| Ok(None);
+        // The same key imported under two labels, one on each machine.
+        let key = random();
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.insert_key("laptop", &key, Storage::Age, None, &[])
+            .unwrap();
+        theirs
+            .insert_key("work", &key, Storage::Age, None, &[])
+            .unwrap();
+        let err = Vault::merge(Some(&base), &mine, &theirs, &mut leave)
+            .err()
+            .unwrap();
+        assert_eq!(crate::error::code(&err), crate::error::Code::Conflict);
+        let err = err.to_string();
+        assert!(
+            err.contains("laptop (yours) and work (theirs)") && err.contains("kw key rm"),
+            "{err}"
+        );
+        // Two rotations of one key.
+        let mut base = base;
+        base.insert_key("web", &random(), Storage::Age, None, &["demo".into()])
+            .unwrap();
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.start_rotation("web", "web.new", &random(), None)
+            .unwrap();
+        theirs
+            .start_rotation("web", "web.next", &random(), None)
+            .unwrap();
+        let err = Vault::merge(Some(&base), &mine, &theirs, &mut leave)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("rotation of web, as web.new (yours) and web.next (theirs)"),
+            "{err}"
+        );
+        // A vault with both is not valid either.
+        let mut both = mine.clone();
+        both.keys
+            .insert("web.next".into(), theirs.keys["web.next"].clone());
+        both.version = VERSION;
+        assert!(both.validate().is_err());
     }
 
     #[test]

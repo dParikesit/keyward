@@ -562,9 +562,11 @@ fn rotate(
     pubkey::next_steps(ui, &new, None, hosts.iter().any(pubkey::is_github))?;
     let mut tested = None;
     if let Some(first) = hosts.first() {
-        if !matches!(refreshed, agent::Refreshed::Updated(_))
-            && ui
-                .offer("The agent is not unlocked, so ssh cannot reach the host. Unlock it now?")?
+        if matches!(
+            refreshed,
+            agent::Refreshed::Locked | agent::Refreshed::NotRunning
+        ) && ui
+            .offer("The agent is not unlocked, so ssh cannot reach the host. Unlock it now?")?
         {
             if matches!(refreshed, agent::Refreshed::NotRunning) {
                 agent::start(p, agent::CLI_PREFIX, None)?;

@@ -441,9 +441,9 @@ impl App {
 }
 
 /// The host a block edit renames: the Host line lost exactly one literal
-/// alias and gained exactly one that `draft` (before the edit) does not
-/// define elsewhere. Anything else renames nothing (removed aliases lose
-/// their links when saved).
+/// alias, which no other block names, and gained exactly one that `draft`
+/// (before the edit) does not define. Anything else renames nothing
+/// (removed aliases lose their links when saved).
 fn renamed(old: &str, new: &str, draft: &str) -> Option<(String, String)> {
     let patterns = |text: &str| -> Vec<String> {
         super::entries(text, &[])
@@ -459,15 +459,22 @@ fn renamed(old: &str, new: &str, draft: &str) -> Option<(String, String)> {
             .cloned()
             .collect()
     };
+    // How many Host blocks of the draft name an alias.
+    let named = |alias: &str| {
+        super::entries(draft, &[])
+            .iter()
+            .filter(|e| e.kind == "host")
+            .filter(|e| e.patterns.iter().any(|p| p.eq_ignore_ascii_case(alias)))
+            .count()
+    };
     match (
         missing(&old, &new).as_slice(),
         missing(&new, &old).as_slice(),
     ) {
         ([gone], [added])
             if vault::check_hosts(&[gone.clone(), added.clone()]).is_ok()
-                && !super::aliases(draft)
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(added)) =>
+                && named(gone) == 1
+                && named(added) == 0 =>
         {
             Some((gone.clone(), added.clone()))
         }
@@ -851,6 +858,12 @@ mod tests {
         assert_eq!(rename("Host web x\n", "Host a b\n"), None);
         assert_eq!(rename("Host web\n", "Host *.example\n"), None);
         assert_eq!(rename("Host web\n", "Host db\n"), None);
+        // web is also named by another block: its links stay with it.
+        let twice = "Host web\n  HostName w\nHost web\n  Port 2\n";
+        assert_eq!(
+            renamed("Host web\n  Port 2\n", "Host www\n  Port 2\n", twice),
+            None
+        );
     }
 
     #[test]
