@@ -1444,7 +1444,7 @@ fn key_new_in_a_terminal_and_the_agent_has_it() {
 fn key_new_with_flags_only() {
     let env = Env::new();
     env.vault();
-    env.fails(&["key", "new"], 2, "<NAME>");
+    env.fails(&["key", "new"], 2, "<LABEL>");
     env.fails(
         &["key", "new", "x", "--for", "nowhere"],
         5,

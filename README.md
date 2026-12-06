@@ -523,7 +523,7 @@ kw key rotate laptop --finish                 # laptop goes; laptop.new becomes 
   (`id_ed25519`, `id_rsa`, …) always
   stays, and so does one that changed since. kw cannot know about other
   programs that use a key file (such as Git signing): answer no if one does.
-* **New keys:** `key new NAME [--type ed25519|rsa] [--bits N] [--for HOST…]
+* **New keys:** `key new LABEL [--type ed25519|rsa] [--bits N] [--for HOST…]
   [--comment TEXT]` generates the key pair in memory and seals it straight
   into the vault; the private key is never written to disk. A comment ends
   the line `key pub` prints and names the key in `ssh-add -l`; keys have

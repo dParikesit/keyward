@@ -46,7 +46,7 @@ pub enum KeyCommand {
     #[command(long_about = NEW_ABOUT)]
     New {
         /// Label for the key: letters, digits, '-', '_' or '.'
-        #[arg(value_name = "NAME")]
+        #[arg(value_name = "LABEL")]
         name: Option<String>,
         /// Key type
         #[arg(long = "type", value_name = "TYPE", default_value = "ed25519")]
@@ -289,7 +289,7 @@ fn new(
     hosts: Vec<String>,
     comment: Option<String>,
 ) -> Result<()> {
-    let name = ui.require(name, "<NAME>")?;
+    let name = ui.require(name, "<LABEL>")?;
     if let Some(name) = &name {
         vault::check_label(name, "key")?;
     }
