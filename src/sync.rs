@@ -659,6 +659,16 @@ fn rekeyed(recipient: &str) -> String {
     )
 }
 
+/// This machine rekeyed since its last sync, and the remote changed since
+/// under the old key: one key cannot open both to merge them.
+fn rekeyed_here(recipient: &str) -> String {
+    format!(
+        "this machine re-encrypted the vault to a new age key since its last sync, but the \
+         remote changed since under the old one ({recipient}). Rekey back with `kw vault rekey \
+         --age-key-file OLD-KEY`, pull, then rekey again (rekey on one machine at a time)"
+    )
+}
+
 /// The version this machine last pushed or pulled.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1160,10 +1170,12 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
             ))
         })?;
         if theirs != vault::declared_recipient(&working)? {
-            bail!(Exit::conflict(format!(
-                "{NOT_MERGED}; {}",
-                rekeyed(&theirs)
-            )));
+            let here = synced.and_then(|s| s.recipient.as_deref()) == Some(theirs.as_str());
+            bail!(Exit::conflict(if here {
+                rekeyed_here(&theirs)
+            } else {
+                format!("{NOT_MERGED}; {}", rekeyed(&theirs))
+            }));
         }
     }
 
@@ -1417,12 +1429,17 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
         .transpose()?
         .is_some_and(|recipient| recipient != theirs_recipient);
     if unpushed && rekeyed_remote {
-        bail!(Exit::conflict(format!(
-            "the remote's vault is encrypted to another age key ({theirs_recipient}): it was \
-             rekeyed, while this machine has unpushed changes under the current key. Get the \
-             new key file, run `kw vault rekey --age-key-file PATH` (the current key still \
-             opens your changes), then pull again"
-        )));
+        let here = synced.and_then(|s| s.recipient.as_deref()) == Some(theirs_recipient.as_str());
+        bail!(Exit::conflict(if here {
+            rekeyed_here(&theirs_recipient)
+        } else {
+            format!(
+                "the remote's vault is encrypted to another age key ({theirs_recipient}): it was \
+                 rekeyed, while this machine has unpushed changes under the current key. Get \
+                 the new key file, run `kw vault rekey --age-key-file PATH` (the current key \
+                 still opens your changes), then pull again"
+            )
+        }));
     }
     // The last synced version helps only if the same key opens it.
     let base_bytes = base_bytes.filter(|bytes| {

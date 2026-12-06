@@ -1737,6 +1737,36 @@ fn other_machines_follow_a_rekey() {
 }
 
 #[test]
+fn a_rekey_here_does_not_hide_changes_pushed_meanwhile_under_the_old_key() {
+    let world = World::new();
+    let a = world.machine("a");
+    let old = a.vault();
+    let b = world.machine("b");
+    b.clone_with(&old);
+    let (new, _) = a.plain_key("new.txt");
+    a.ok(&["vault", "rekey", "--age-key-file", text(&new), "--yes"]);
+    b.hosts(&format!("{BASE}Host from-b\n"));
+    b.ok(&["vault", "push", "--yes"]);
+    let reason = "this machine re-encrypted the vault to a new age key since its last sync";
+    a.fails(&["vault", "push", "--yes"], 4, reason);
+    a.fails(
+        &["vault", "pull"],
+        4,
+        "kw vault rekey --age-key-file OLD-KEY",
+    );
+    // The way back: rekey to the old key, pull, rekey again, push.
+    a.ok(&["vault", "rekey", "--age-key-file", text(&old), "--yes"]);
+    assert_eq!(a.json(&["vault", "pull"])["result"], "merged");
+    a.ok(&["vault", "rekey", "--age-key-file", text(&new), "--yes"]);
+    a.ok(&["vault", "push", "--yes"]);
+    assert!(a.config().contains("Host from-b"));
+    let b_new = b.home.join("new.txt");
+    fs::copy(&new, &b_new).unwrap();
+    b.ok(&["vault", "pull", "--age-key-file", text(&b_new)]);
+    assert!(b.config().contains("Host from-b"));
+}
+
+#[test]
 fn rekey_in_a_terminal_creates_the_key_and_asks() {
     let world = World::new();
     let a = world.machine("a");
