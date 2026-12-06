@@ -200,6 +200,16 @@ impl Plan {
         // A running agent holds the daemon lock in its runtime directory,
         // wherever it started; a running command holds one of the others.
         let runtimes = runtimes(p, &home);
+        if cfg!(target_os = "macos")
+            && !env::var_os("TMPDIR").is_some_and(|dir| crate::private_parent(Path::new(&dir)))
+        {
+            plan.warnings.push(
+                "TMPDIR is not your private temporary directory here, so kw migrate cannot look \
+                 for an sshp agent or runtime directory in it: run kw migrate in your usual \
+                 terminal"
+                    .into(),
+            );
+        }
         for (runtime, _) in &runtimes {
             let lock = runtime.join(DAEMON_LOCK);
             plan.hold(&lock, || {
@@ -239,9 +249,10 @@ impl Plan {
                     socket.display(),
                     new.join(AGENT_SOCKET).display()
                 ));
-            } else if FORMER_MARKERS
-                .iter()
-                .any(|marker| contains(socket.as_os_str().as_bytes(), marker.as_bytes()))
+            } else if socket != p.runtime.join(AGENT_SOCKET)
+                && FORMER_MARKERS
+                    .iter()
+                    .any(|marker| contains(socket.as_os_str().as_bytes(), marker.as_bytes()))
             {
                 plan.warnings.push(format!(
                     "SSH_AUTH_SOCK looks like an sshp agent socket, {}: point it at keyward's \
@@ -333,7 +344,7 @@ impl Plan {
             .map(|(old, new)| (old.join("managed.conf"), new.join("managed.conf")))
             .collect();
         targets.push((selected, new_selected));
-        plan.includes(&ssh.join("config"), &home, &targets)?;
+        plan.includes(&ssh.join("config"), &home, &targets, &p.managed_config())?;
 
         for lock in stale {
             plan.removes(lock, "lock file");
@@ -423,7 +434,14 @@ impl Plan {
 
     /// Points Includes of sshp's files at keyward's, in place: every other
     /// byte of the file stays.
-    fn includes(&mut self, file: &Path, home: &Path, targets: &[(PathBuf, PathBuf)]) -> Result<()> {
+    /// `own` is keyward's runtime config, which a line may name already.
+    fn includes(
+        &mut self,
+        file: &Path,
+        home: &Path,
+        targets: &[(PathBuf, PathBuf)],
+        own: &Path,
+    ) -> Result<()> {
         // Per file, the ways a line can name it, each with keyward's file
         // spelled the same way.
         let groups: Vec<_> = targets
@@ -486,17 +504,21 @@ impl Plan {
             |bytes: &[u8]| visible(String::from_utf8_lossy(bytes).trim_end_matches(['\r', '\n']));
         let mut after = Vec::with_capacity(before.len());
         let mut edits = Vec::new();
+        // The line each file's Include was first written to in this pass.
+        let mut written = vec![None; groups.len()];
         for (index, line) in lines.iter().enumerate() {
             let found = include_path(line).and_then(|range| {
-                groups.iter().find_map(|group| {
+                groups.iter().enumerate().find_map(|(at, group)| {
                     group
                         .iter()
                         .find(|(old, _)| line[range.clone()] == *old.as_bytes())
-                        .map(|(_, new)| (range.clone(), new, group))
+                        .map(|(_, new)| (range.clone(), new, at))
                 })
             });
-            let Some((range, new, group)) = found else {
-                if mentions(line) {
+            let Some((range, new, at)) = found else {
+                let keywards =
+                    include_path(line).is_some_and(|r| line[r] == *own.as_os_str().as_bytes());
+                if mentions(line) && !keywards {
                     self.warnings.push(format!(
                         "{} line {} mentions an sshp file but is not an Include kw migrate \
                          changes; check it yourself: {}",
@@ -508,6 +530,7 @@ impl Plan {
                 after.extend_from_slice(line);
                 continue;
             };
+            let group = &groups[at];
             // keyward's Include, earlier and for every host, already does
             // what this line would: drop it. Anywhere else, removing this
             // line could change which value OpenSSH uses first.
@@ -531,13 +554,19 @@ impl Plan {
                 after.extend_from_slice(line);
                 continue;
             }
-            if let Some(other) = (0..lines.len()).find(|&i| i != index && includes_new(i, group)) {
+            // keyward's file included elsewhere already, or by another line
+            // this pass rewrites.
+            let other = (0..lines.len())
+                .find(|&i| i != index && includes_new(i, group))
+                .or(written[at]);
+            if let Some(other) = other {
                 self.warnings.push(format!(
                     "{} includes {new} at line {} too; OpenSSH reads it twice, so keep one",
                     file.display(),
                     other + 1
                 ));
             }
+            written[at].get_or_insert(index);
             let quoted = range.start > 0 && line[range.start - 1] == b'"';
             let mut next = line[..range.start].to_vec();
             if !quoted && new.contains([' ', '\t']) {
@@ -760,9 +789,10 @@ fn runtimes(p: &Paths, home: &Path) -> Vec<(PathBuf, PathBuf)> {
     {
         pairs.push((dir, p.runtime.clone()));
     }
+    // keyward's own runtime directory is never sshp's, whatever it is called.
     let mut unique: Vec<(PathBuf, PathBuf)> = Vec::new();
     for pair in pairs {
-        if !unique.iter().any(|(old, _)| *old == pair.0) {
+        if pair.0 != p.runtime && !unique.iter().any(|(old, _)| *old == pair.0) {
             unique.push(pair);
         }
     }

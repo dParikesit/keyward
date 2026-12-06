@@ -128,9 +128,13 @@ impl Old {
         mkdir(&home);
         mkdir(&run);
         let (runtime, env) = match kind {
+            // With TMPDIR as a Mac has it too (to the same directory).
             Runtime::Xdg => (
                 (run.join("sshp"), run.join("keyward")),
-                vec![("XDG_RUNTIME_DIR", run.clone().into_os_string())],
+                vec![
+                    ("XDG_RUNTIME_DIR", run.clone().into_os_string()),
+                    ("TMPDIR", format!("{}/", run.display()).into()),
+                ],
             ),
             // macOS's TMPDIR ends with a slash.
             Runtime::TmpDir => (
@@ -506,8 +510,10 @@ fn shows_the_plan_and_changes_nothing_without_yes() {
     assert_eq!(old.snapshot(), before);
 }
 
-/// Runs `cmd` on a new pseudo-terminal and answers its question.
-fn on_terminal(mut cmd: Command, answer: &str) -> (i32, String) {
+/// Runs `cmd` on a new pseudo-terminal and answers its question, after
+/// `meanwhile` runs.
+fn on_terminal(mut cmd: Command, answer: &str, meanwhile: impl FnOnce()) -> (i32, String) {
+    let mut meanwhile = Some(meanwhile);
     let (mut master, mut slave) = (0, 0);
     let opened = unsafe {
         libc::openpty(
@@ -561,6 +567,9 @@ fn on_terminal(mut cmd: Command, answer: &str) -> (i32, String) {
         }
         shown.extend_from_slice(&buf[..n as usize]);
         if !answered && String::from_utf8_lossy(&shown).contains("[y/N]") {
+            if let Some(meanwhile) = meanwhile.take() {
+                meanwhile();
+            }
             let line = format!("{answer}\n");
             let written =
                 unsafe { libc::write(master.as_raw_fd(), line.as_ptr().cast(), line.len()) };
@@ -578,7 +587,7 @@ fn on_terminal(mut cmd: Command, answer: &str) -> (i32, String) {
 fn a_terminal_is_shown_the_plan_and_asked() {
     let old = Old::new();
     let before = old.snapshot();
-    let (code, shown) = on_terminal(old.migrate_command(&[]), "n");
+    let (code, shown) = on_terminal(old.migrate_command(&[]), "n", || ());
     assert_eq!(code, 1, "{shown}");
     assert!(
         shown.contains("(vault repository)") && shown.contains("cancelled"),
@@ -586,7 +595,17 @@ fn a_terminal_is_shown_the_plan_and_asked() {
     );
     assert_eq!(old.snapshot(), before);
     // With --json the plan goes to stderr; stdout is the report.
-    let (code, shown) = on_terminal(old.migrate_command(&["--json"]), "y");
+    // What changes while the question is open is not migrated blindly.
+    let fnox = old.home.join(".config/sshp/fnox.toml");
+    let (code, shown) = on_terminal(old.migrate_command(&[]), "y", || {
+        fs::remove_file(&fnox).unwrap()
+    });
+    assert_eq!(code, 1, "{shown}");
+    assert!(shown.contains("changed while you were asked"), "{shown}");
+    assert!(old.vault().is_dir() && gone(&old.home.join(".local/share/keyward")));
+    write(&fnox, b"[providers.store]\ntype = \"age\"\n", 0o600);
+    assert_eq!(old.snapshot(), before);
+    let (code, shown) = on_terminal(old.migrate_command(&["--json"]), "y", || ());
     assert_eq!(code, 0, "{shown}");
     assert!(shown.contains("\"applied\":true"), "{shown}");
     old.assert_migrated();
@@ -674,6 +693,12 @@ fn finds_every_runtime_directory_sshp_can_have_used() {
     ] {
         assert!(warnings.contains(needle), "{needle} in {warnings}");
     }
+    // A Mac's usual runtime parent, TMPDIR, is missing here.
+    assert_eq!(
+        warnings.contains("TMPDIR is not your private temporary directory"),
+        cfg!(target_os = "macos"),
+        "{warnings}"
+    );
     old.assert_migrated();
     assert!(gone(&custom));
 }
@@ -850,6 +875,62 @@ fn keeps_which_include_comes_first() {
         fs::read(&config).unwrap(),
         [&old.user_config(false)[..], b"\n", keyward.as_bytes()].concat()
     );
+
+    // Two of sshp's Includes of the same file both become keyward's: the
+    // duplicate stays, with a warning.
+    let old = Old::new();
+    let config = old.home.join(".ssh/config");
+    let line = |runtime: &Path| format!("Include \"{}\"\n", runtime.join("managed.conf").display());
+    let original = [
+        &old.user_config(true)[..],
+        b"\n",
+        line(&old.runtime.0).as_bytes(),
+    ]
+    .concat();
+    write(&config, &original, 0o600);
+    let report = old.json(&["--yes"]);
+    assert!(
+        report["warnings"]
+            .to_string()
+            .contains("at line 1 too; OpenSSH reads it twice"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read(&config).unwrap(),
+        [
+            &old.user_config(false)[..],
+            b"\n",
+            line(&old.runtime.1).as_bytes()
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn never_takes_keywards_own_runtime_for_sshps() {
+    // keyward's agent runs in what was sshp's runtime directory.
+    let mut old = Old::new();
+    let runtime = old.runtime.0.clone();
+    old.env
+        .push(("KEYWARD_RUNTIME_DIR", runtime.clone().into_os_string()));
+    let held = File::open(runtime.join("daemon.lock")).unwrap();
+    held.lock().unwrap();
+    let report = old.json(&["--yes"]);
+    drop(held);
+    assert_eq!(report["applied"], true);
+    assert!(runtime.join("daemon.lock").is_file());
+    // Its Include already names keyward's runtime config: it stays, quietly.
+    assert!(
+        !report["warnings"]
+            .to_string()
+            .contains("mentions an sshp file"),
+        "{report}"
+    );
+    let config = fs::read(old.home.join(".ssh/config")).unwrap();
+    let expected = old.user_config(true);
+    let first = expected.iter().position(|b| *b == b'\n').unwrap() + 1;
+    assert_eq!(config[..first], expected[..first]);
+    assert!(String::from_utf8_lossy(&config).contains("keyward-selected.conf"));
 }
 
 #[test]

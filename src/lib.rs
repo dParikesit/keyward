@@ -156,13 +156,16 @@ pub(crate) fn runtime_parents() -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .map(PathBuf::from)
-        .filter(|base| {
-            base.is_absolute()
-                && fs::metadata(base).is_ok_and(|m| {
-                    m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0
-                })
-        })
+        .filter(|base| private_parent(base))
         .collect()
+}
+
+/// An absolute directory that only this user can use.
+pub(crate) fn private_parent(base: &Path) -> bool {
+    base.is_absolute()
+        && fs::metadata(base).is_ok_and(|m| {
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0
+        })
 }
 
 pub(crate) fn lock_file(path: &Path) -> Result<File> {
