@@ -1011,7 +1011,7 @@ read the old sync key from old copies); once it has, they cannot.
 The format is still a single regular `vault.toml` per commit; history is
 never merged or published.
 
-**Compatibility.** The first save by this version adds the revision counter
+**Compatibility.** The first save by keyward 0.3.0 adds the revision counter
 and the sync key to the encrypted record (vault schema v4, see
 [Vault format and compatibility](#vault-format-and-compatibility)). Older
 keyward versions cannot open such a vault: upgrade every machine before you
@@ -1075,9 +1075,9 @@ The encrypted record inside `vault.toml` has a schema version:
 | 1 | early sshp | keys that reference per-provider settings (read only; `key import --replace` moves them) |
 | 2 | sshp, keyward | SSH configuration and keys, stored with age or as fnox secret names |
 | 3 | sshp, keyward 0.2.0 | OpenPGP keys |
-| 4 | this version | the revision counter and sync keys; SSH key comments and rotations in progress; the ★ subkey and the revocation certificate of OpenPGP keys |
+| 4 | keyward 0.3.0 | the revision counter and sync keys; SSH key comments and rotations in progress; the ★ subkey and the revocation certificate of OpenPGP keys |
 
-This version opens vaults of versions 1 to 4 as they are, also vaults that
+keyward 0.3.0 opens vaults of versions 1 to 4 as they are, also vaults that
 sshp saved (record `SSHP_VAULT`): reading never re-encrypts anything. Every
 change it saves writes version 4. keyward 0.2.0 and older cannot read a
 version 4 vault and refuse it before changing anything (0.2.0 reports
