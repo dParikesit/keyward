@@ -811,6 +811,8 @@ fn pull_merges_entries_and_settles_conflicts_by_flag() {
     assert_eq!(pulled["revision"], 5);
     assert_eq!(pulled["remote_revision"], 4);
     assert_eq!(pulled["unpushed"], true);
+    // What an agent did with the merged vault (none runs here).
+    assert_eq!(pulled["agent"], "not_running");
     assert_eq!(
         pulled["changes"],
         json!([
@@ -1612,6 +1614,7 @@ fn import_shows_the_difference_and_needs_yes() {
     a.fails(&["vault", "import", text(&backup)], 2, "pass --yes");
     assert_eq!(a.vault_bytes(), before);
     let imported = a.json(&["vault", "import", "--yes", text(&backup)]);
+    assert_eq!(imported["agent"], "not_running");
     assert_eq!(imported["revision"], 2);
     assert_eq!(imported["replaced"], 4);
     assert_eq!(
@@ -1678,6 +1681,7 @@ fn rekey_without_a_terminal_moves_the_vault_to_another_key() {
     );
     assert_eq!(a.vault_bytes(), before);
     let rekeyed = a.json(&["vault", "rekey", "--age-key-file", text(&new), "--yes"]);
+    assert_eq!(rekeyed["agent"], "not_running");
     assert_eq!(rekeyed["recipient"], recipient.as_str());
     assert_eq!(rekeyed["revision"], 3);
     assert_eq!(rekeyed["created_age_key"], false);
