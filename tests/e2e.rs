@@ -884,3 +884,133 @@ fn an_unlock_never_leaves_the_agent_older_than_a_change_saved_meanwhile() {
         a.signing_keys()
     );
 }
+
+#[test]
+fn an_unlock_that_raced_a_save_locks_the_agent_and_reads_the_vault_again() {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
+        sync::Mutex,
+    };
+    let world = World::new();
+    let a = world.machine("a");
+    let identity = age::x25519::Identity::generate();
+    let key = a.home.join("age.txt");
+    {
+        use age::secrecy::ExposeSecret;
+        fs::write(&key, identity.to_string().expose_secret()).unwrap();
+    }
+    a.ok(&["vault", "init", "--age-key-file", text(&key)]);
+    a.ok(&[
+        "host",
+        "add",
+        "one",
+        "--hostname",
+        "one.example",
+        "--new-key",
+        "ed25519",
+    ]);
+
+    step("A stand-in agent lets a save land while the unlock snapshot is on its way");
+    fs::create_dir_all(&a.runtime).unwrap();
+    fs::set_permissions(&a.runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(a.runtime.join("control.sock")).unwrap();
+    // Every request the agent got: its op and its payload.
+    type Requests = Mutex<Vec<(u8, Vec<u8>)>>;
+    let seen = Requests::default();
+    let frame = |s: &mut UnixStream| -> Option<Vec<u8>> {
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len).ok()?;
+        let mut data = vec![0; u32::from_be_bytes(len) as usize];
+        s.read_exact(&mut data).ok()?;
+        Some(data)
+    };
+    let reply = |s: &mut UnixStream, text: &str| {
+        let mut data = vec![6u8]; // SUCCESS
+        data.extend(text.as_bytes());
+        let _ = s.write_all(&(data.len() as u32).to_be_bytes());
+        let _ = s.write_all(&data);
+    };
+    let save = {
+        let mut cmd = a.command(&[
+            "host",
+            "add",
+            "two",
+            "--hostname",
+            "two.example",
+            "--new-key",
+            "ed25519",
+        ]);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        Mutex::new(Some(cmd))
+    };
+    listener.set_nonblocking(true).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (seen, save) = (&seen, &save);
+                scope.spawn(move || {
+                    let Some(request) = frame(&mut stream) else {
+                        return; // kw checking that an agent runs
+                    };
+                    let op = request[0];
+                    seen.lock().unwrap().push((op, request.clone()));
+                    match op {
+                        1 => reply(&mut stream, "agent running (locked); auto-lock: restart"),
+                        3 => {
+                            // The first unlock: a change is saved before the
+                            // agent answers. Its refresh finds the agent locked.
+                            if let Some(mut cmd) = save.lock().unwrap().take() {
+                                let out = cmd.output().unwrap();
+                                assert!(out.status.success(), "{}", out_text(&out));
+                            }
+                            reply(&mut stream, "agent unlocked (1 identities)");
+                        }
+                        4 => reply(&mut stream, "agent locked"),
+                        2 => {
+                            reply(&mut stream, "agent stopped");
+                        }
+                        _ => reply(&mut stream, ""),
+                    }
+                });
+            }
+        });
+        let out = a.command(&["agent", "unlock"]).output().unwrap();
+        println!("A $ kw agent unlock  (exit {:?})", out.status.code());
+        for line in out_text(&out).lines() {
+            println!("    {line}");
+        }
+        assert!(out.status.success(), "{}", out_text(&out));
+        shows(
+            &out_text(&out),
+            &["The vault changed while unlocking; reading it again."],
+        );
+        let _ = a.command(&["agent", "stop"]).output();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let seen = seen.lock().unwrap();
+    let ops: Vec<u8> = seen
+        .iter()
+        .map(|(op, _)| *op)
+        .filter(|op| *op != 1)
+        .collect();
+    // UNLOCK, then LOCK (never leave the older snapshot), UNLOCK again, STOP.
+    assert_eq!(ops, [3, 4, 3, 2], "{ops:?}");
+    let unlocks: Vec<String> = seen
+        .iter()
+        .filter(|(op, _)| *op == 3)
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .collect();
+    assert!(!unlocks[0].contains("Host two") && unlocks[1].contains("Host two"));
+    println!("The agent got: unlock (without host two), lock, unlock (with host two)");
+}

@@ -970,21 +970,13 @@ fn save<T>(
     let path = working(p)?;
     let (_, mut snapshot) = snapshot_file(&path)?;
     forget();
-    let before = snapshot.vault.gpg.clone();
     let mut changed = Vec::new();
     let out = f(&mut snapshot.vault, &mut changed)?;
     snapshot.vault.schema();
     snapshot.vault.revision = snapshot.vault.next_revision()?;
     let sealed = seal(&snapshot)?;
     atomic_write(&path, sealed.as_bytes(), true)?;
-    let refreshed = follow(
-        p,
-        Some(&before),
-        &snapshot.vault,
-        digest(sealed.as_bytes()),
-        keys,
-        changed,
-    );
+    let refreshed = follow(p, &snapshot.vault, digest(sealed.as_bytes()), keys, changed);
     Ok((out, refreshed))
 }
 
@@ -993,19 +985,17 @@ fn save<T>(
 /// `digest`), from the plaintext this process holds: nothing is decrypted
 /// or asked again. The caller holds the vault lock, so the agent and the
 /// cache follow vault changes in the order they were saved, never an older
-/// one after a newer one. `before`: the OpenPGP records it replaced, if
-/// known (the cache is only rewritten when they differ). `keys` and `gpg`:
-/// private keys this process holds that the agent may lack (see
-/// `AgentSnapshot`). A locked or stopped agent stays as it is.
+/// one after a newer one. `keys` and `gpg`: private keys this process holds
+/// that the agent may lack (see `AgentSnapshot`). A locked or stopped agent
+/// stays as it is.
 pub(crate) fn follow(
     p: &Paths,
-    before: Option<&BTreeMap<String, crate::gpg::Record>>,
     vault: &Vault,
     digest: [u8; 32],
     keys: &[&PrivateKey],
     gpg: Vec<crate::gpg::Changed>,
 ) -> Refreshed {
-    if crate::gpg::cache_differs(before, &vault.gpg) {
+    if crate::gpg::cache_needed(&vault.gpg) {
         crate::gpg::write_cache(&vault.gpg, &digest);
     }
     // No private key travels to an agent that is locked or not running.
@@ -1395,71 +1385,58 @@ impl Vault {
     /// what to do about it: the same key under two labels (one from each
     /// side), or two rotations of the same key.
     fn clash(&self, mine: &Vault, theirs: &Vault) -> Option<String> {
-        let side = |label: &str, mine_has: bool, theirs_has: bool| match (mine_has, theirs_has) {
-            (true, false) => format!("{label} (yours)"),
-            (false, true) => format!("{label} (theirs)"),
-            _ => label.to_owned(),
+        // Two labels, as "a (yours) and b (theirs)", and the command that
+        // removes this machine's one (a label only this side has).
+        let pair = |a: &str, b: &str, has: &dyn Fn(&Vault, &str) -> bool, command: &str| {
+            let side = |label: &str| match (has(mine, label), has(theirs, label)) {
+                (true, false) => format!("{label} (yours)"),
+                (false, true) => format!("{label} (theirs)"),
+                _ => label.to_owned(),
+            };
+            let yours = [a, b]
+                .into_iter()
+                .find(|label| has(mine, label) && !has(theirs, label))
+                .unwrap_or("LABEL");
+            (
+                format!("{} and {}", side(a), side(b)),
+                format!("`{command}`").replace("LABEL", yours),
+            )
         };
+        let key = |v: &Vault, label: &str| v.keys.contains_key(label);
+        let gpg = |v: &Vault, label: &str| v.gpg.contains_key(label);
         let mut seen = BTreeMap::new();
-        for (label, key) in &self.keys {
-            if let Some(other) = seen.insert(&key.fingerprint, label) {
+        for (label, record) in &self.keys {
+            if let Some(other) = seen.insert(&record.fingerprint, label) {
+                let (labels, remove) = pair(other, label, &key, "kw key rm LABEL");
                 return Some(format!(
-                    "SSH key {} is in both versions under different labels, {} and {}; \
-                     remove one with `kw key rm LABEL`",
-                    key.fingerprint,
-                    side(
-                        other,
-                        mine.keys.contains_key(other),
-                        theirs.keys.contains_key(other)
-                    ),
-                    side(
-                        label,
-                        mine.keys.contains_key(label),
-                        theirs.keys.contains_key(label)
-                    ),
+                    "SSH key {} is in both versions under different labels, {labels}; remove \
+                     yours with {remove}",
+                    record.fingerprint
                 ));
             }
         }
         let mut seen = BTreeMap::new();
         for (label, record) in &self.gpg {
             if let Some(other) = seen.insert(&record.fingerprint, label) {
+                let (labels, remove) = pair(other, label, &gpg, "kw gpg rm LABEL");
                 return Some(format!(
-                    "OpenPGP key {} is in both versions under different labels, {} and {}; \
-                     remove one with `kw gpg rm LABEL`",
-                    record.fingerprint,
-                    side(
-                        other,
-                        mine.gpg.contains_key(other),
-                        theirs.gpg.contains_key(other)
-                    ),
-                    side(
-                        label,
-                        mine.gpg.contains_key(label),
-                        theirs.gpg.contains_key(label)
-                    ),
+                    "OpenPGP key {} is in both versions under different labels, {labels}; \
+                     remove yours with {remove}",
+                    record.fingerprint
                 ));
             }
         }
         let mut seen = BTreeMap::new();
-        for (label, key) in &self.keys {
-            let Some(replaced) = &key.replaces else {
+        for (label, record) in &self.keys {
+            let Some(replaced) = &record.replaces else {
                 continue;
             };
             if let Some(other) = seen.insert(&replaced.label, label) {
+                let (labels, remove) = pair(other, label, &key, "kw key rm LABEL --unlink");
                 return Some(format!(
-                    "both versions started a rotation of {}, as {} and {}; cancel one with \
-                     `kw key rm LABEL --unlink`",
-                    replaced.label,
-                    side(
-                        other,
-                        mine.keys.contains_key(other),
-                        theirs.keys.contains_key(other)
-                    ),
-                    side(
-                        label,
-                        mine.keys.contains_key(label),
-                        theirs.keys.contains_key(label)
-                    ),
+                    "both versions started a rotation of {}, as {labels}; cancel yours with \
+                     {remove}",
+                    replaced.label
                 ));
             }
         }
@@ -2368,14 +2345,7 @@ pub fn import(
     }
     atomic_write(&path, &bytes, true)?;
     // Still under the vault lock, like every save.
-    imported.agent = follow(
-        p,
-        old.as_ref().map(|old| &old.gpg),
-        &new,
-        digest(&bytes),
-        &[],
-        Vec::new(),
-    );
+    imported.agent = follow(p, &new, digest(&bytes), &[], Vec::new());
     Ok(imported)
 }
 
@@ -2892,7 +2862,8 @@ mod tests {
         assert_eq!(crate::error::code(&err), crate::error::Code::Conflict);
         let err = err.to_string();
         assert!(
-            err.contains("laptop (yours) and work (theirs)") && err.contains("kw key rm"),
+            err.contains("laptop (yours) and work (theirs)")
+                && err.contains("remove yours with `kw key rm laptop`"),
             "{err}"
         );
         // Two rotations of one key.
@@ -2910,7 +2881,8 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            err.contains("rotation of web, as web.new (yours) and web.next (theirs)"),
+            err.contains("rotation of web, as web.new (yours) and web.next (theirs)")
+                && err.contains("cancel yours with `kw key rm web.new --unlink`"),
             "{err}"
         );
         // A vault with both is not valid either.

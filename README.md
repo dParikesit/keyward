@@ -1050,8 +1050,13 @@ while they ask you something (`vault push`, `pull` with a conflict,
 it never waits for them: it reads the vault and asks its questions, then
 hands its snapshot over and checks that the vault did not change
 meanwhile. If it did (a change saved meanwhile finds the agent still
-locked), it locks the agent again and reads the vault again; OpenPGP keys
-that did not change are not asked for again. `kw gpg sign` loading a key
+locked), it locks the agent again, so that no older snapshot stays loaded,
+and reads the vault again: a protected age identity asks for its
+passphrase again, OpenPGP keys that did not change do not. (Two unlocks at
+once with a change in between can therefore leave the agent locked until
+the later one finishes.) The OpenPGP certificate cache is rewritten with
+every vault kw writes, and removed when an unlock gives up, so it never
+stays older than the vault. `kw gpg sign` loading a key
 that unlock skipped waits for the lock 10 seconds at most. Changes made
 outside kw (plain Git, another tool) reach the agent at the next
 `kw agent unlock`; until then `kw agent status` marks its OpenPGP keys

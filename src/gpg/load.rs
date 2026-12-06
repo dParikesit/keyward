@@ -192,18 +192,26 @@ pub(crate) fn write_cache(records: &BTreeMap<String, Record>, digest: &[u8; 32])
     }
 }
 
-/// Whether the cache needs writing after a change from `before` to `after`:
-/// the OpenPGP records differ (or the cache does not exist yet).
-pub(crate) fn cache_differs(
-    before: Option<&BTreeMap<String, Record>>,
-    after: &BTreeMap<String, Record>,
-) -> bool {
-    let unchanged = before.is_some_and(|before| {
-        before.len() == after.len()
-            && before
-                .iter()
-                .zip(after)
-                .all(|((la, a), (lb, b))| la == lb && a.same(b))
-    });
-    !unchanged || (!after.is_empty() && cache::path().is_ok_and(|path| !path.exists()))
+/// Whether a vault with these OpenPGP records needs the cache written: it
+/// has keys, or a cache exists (now possibly older than the vault). Every
+/// vault kw writes rewrites it, so a cache an interrupted unlock or a change
+/// made outside kw left behind does not outlive the next save.
+pub(crate) fn cache_needed(records: &BTreeMap<String, Record>) -> bool {
+    !records.is_empty() || cache::path().is_ok_and(|path| path.exists())
+}
+
+/// Removes the cache, when it may be older than the vault and cannot be
+/// rewritten now: the next unlock or save writes it again. A missing cache
+/// fails safe (kw finds no certificate); an old one would not.
+pub(crate) fn drop_cache() {
+    if let Ok(path) = cache::path()
+        && let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "warning: could not remove the OpenPGP certificate cache {} ({e}); kw agent unlock \
+             writes it again",
+            path.display()
+        );
+    }
 }

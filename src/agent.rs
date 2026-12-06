@@ -233,15 +233,16 @@ pub fn unlock(p: &Paths) -> Result<String> {
         // Either way it wrote the vault before its refresh, so it shows
         // here: then this snapshot may be older than the vault, and the
         // certificate cache too. Lock (never leave an older snapshot
-        // loaded) and start over.
+        // loaded), drop the cache (the next unlock or save writes it; none
+        // beats an older one) and start over.
         if vault::working_digest(p)? != digest {
             let _ = lock(p);
+            crate::gpg::drop_cache();
             eprintln!("The vault changed while unlocking; reading it again.");
             continue;
         }
         return Ok(reply);
     }
-    let _ = lock(p);
     bail!("the vault kept changing while unlocking; run kw agent unlock again")
 }
 

@@ -22,7 +22,8 @@ pub use keys::{
 #[cfg(test)]
 pub(crate) use load::AgentEntry;
 pub(crate) use load::{
-    Changed, Earlier, Snapshot, cache_differs, refresh_snapshot, unlock_snapshot, write_cache,
+    Changed, Earlier, Snapshot, cache_needed, drop_cache, refresh_snapshot, unlock_snapshot,
+    write_cache,
 };
 pub use select::Chosen;
 
@@ -905,15 +906,21 @@ pub fn load_into_agent(p: &Paths, chosen: &Chosen, passphrase: Passphrase) -> Re
             continue;
         }
         let changed = vec![load::Changed::new(&chosen.label, Some(cert))];
-        return match vault::follow(p, Some(&vault.gpg), &vault, digest, &[], changed) {
-            agent::Refreshed::Updated(_) => Ok(()),
+        match vault::follow(p, &vault, digest, &[], changed) {
+            agent::Refreshed::Updated(_) => {}
             agent::Refreshed::Locked
             | agent::Refreshed::NotRunning
             | agent::Refreshed::Unchanged => {
                 bail!(Exit::locked("keyward agent is locked; run kw agent unlock"))
             }
             agent::Refreshed::Failed(reason) => bail!("{reason}"),
-        };
+        }
+        drop(_lock);
+        // An unlock running at the same time (it takes no lock) may have
+        // replaced the agent's keys just after: then load it again.
+        if agent_holds(p, chosen)?.is_none() {
+            return Ok(());
+        }
     }
     bail!(
         "the vault kept changing while loading OpenPGP key {}; try again",

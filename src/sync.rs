@@ -1041,7 +1041,7 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<Cloned> {
     // (kw verifies signatures with it), and an agent still unlocked with
     // keys of a vault this path held before, follow it.
     if let crate::agent::Refreshed::Failed(reason) =
-        vault::follow(p, None, &opened, vault::digest(&bytes), &[], Vec::new())
+        vault::follow(p, &opened, vault::digest(&bytes), &[], Vec::new())
     {
         eprintln!(
             "warning: the agent did not take the cloned vault ({reason}); run `kw agent unlock`"
@@ -1273,14 +1273,7 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
         let sealed = vault::seal_vault(&mine)?.into_bytes();
         vault::write_working(p, &sealed)?;
         // A new revision of the same entries: the agent marks nothing stale.
-        let agent = vault::follow(
-            p,
-            Some(&mine.gpg),
-            &mine,
-            vault::digest(&sealed),
-            &[],
-            Vec::new(),
-        );
+        let agent = vault::follow(p, &mine, vault::digest(&sealed), &[], Vec::new());
         (sealed, agent)
     } else {
         (working, crate::agent::Refreshed::Unchanged)
@@ -1524,14 +1517,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
         vault::remember(&theirs_bytes, &theirs);
         // Still under the vault lock: an unlocked agent and the OpenPGP
         // certificate cache get the pulled vault at once.
-        let agent = vault::follow(
-            p,
-            base.as_ref().map(|base| &base.gpg),
-            &theirs,
-            vault::digest(&theirs_bytes),
-            &[],
-            Vec::new(),
-        );
+        let agent = vault::follow(p, &theirs, vault::digest(&theirs_bytes), &[], Vec::new());
         let changes = match &base {
             None if rekeyed_remote => vec![Change {
                 change: "~",
@@ -1568,7 +1554,6 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
     vault::remember(sealed.as_bytes(), &merged);
     let agent = vault::follow(
         p,
-        Some(&mine.gpg),
         &merged,
         vault::digest(sealed.as_bytes()),
         &[],
@@ -1940,14 +1925,7 @@ pub fn rekey(
         })?;
     }
     vault::remember(sealed.as_bytes(), &mine);
-    let agent = vault::follow(
-        p,
-        Some(&mine.gpg),
-        &mine,
-        vault::digest(sealed.as_bytes()),
-        &[],
-        Vec::new(),
-    );
+    let agent = vault::follow(p, &mine, vault::digest(sealed.as_bytes()), &[], Vec::new());
     Ok(Rekeyed {
         recipient: recipient.to_string(),
         revision: mine.revision(),
