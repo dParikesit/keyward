@@ -58,10 +58,11 @@ Publish the vault as the remote's only commit.
 The remote keeps only the latest version: each push replaces the branch with one commit by \
 \"keyward\", forced only with a lease on the tip it fetched and checked. If the remote holds a \
 version this machine has not merged, push refuses (exit code 4): run `kw vault pull` first. A \
-remote version older than one this machine has seen (a rollback), or without this vault's sync \
-key (not saved with its age key), is replaced after a warning. In a terminal it shows what \
-changes and asks; otherwise pass --yes. The first push to a remote with older history replaces \
-that history; old versions may stay reachable by commit hash and in existing clones.";
+remote version older than one this machine has seen (a rollback) is replaced after a warning; \
+one without this vault's sync key (not saved with its age key: a forgery, or another vault) \
+only with --replace-unverified, or a y in a terminal. In a terminal it shows what changes and \
+asks; otherwise pass --yes. The first push to a remote with older history replaces that \
+history; old versions may stay reachable by commit hash and in existing clones.";
 
 const PULL_ABOUT: &str = "\
 Bring in the remote's latest version.
@@ -99,9 +100,10 @@ Re-encrypt the vault to another age key, as a new revision.
 
 Create a new key with --new-age-key (its passphrase comes from a terminal prompt, \
 --passphrase-stdin or --passphrase-fd), or use an existing key file with --age-key-file. The \
-current key must still open the vault. The new key's path is saved in settings; after `kw \
-vault push`, every machine needs the new key file. The old key still opens older copies, \
-including old versions GitHub may keep reachable by commit hash.";
+current key must still open the vault. The new key's path is saved in settings, and the vault \
+gets a new sync key (machines that knew the old one follow). After `kw vault push`, every \
+machine needs the new key file: `kw vault pull --age-key-file PATH`. The old key still opens \
+older copies, including old versions GitHub may keep reachable by commit hash.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Prefer {
@@ -159,6 +161,9 @@ pub enum VaultCommand {
         /// Push without asking (required when not in a terminal)
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Also replace a remote version without this vault's sync key (a forgery, or another vault)
+        #[arg(long)]
+        replace_unverified: bool,
     },
     /// Bring in the remote's latest version, merging unpushed changes
     #[command(long_about = PULL_ABOUT)]
@@ -239,7 +244,10 @@ pub fn run(p: &Paths, ui: &Ui, command: VaultCommand) -> Result<()> {
             vault::forget();
             ui.emit(&status, |out| show_status(out, &status))
         }
-        VaultCommand::Push { yes } => push(p, ui, yes),
+        VaultCommand::Push {
+            yes,
+            replace_unverified,
+        } => push(p, ui, yes, replace_unverified),
         VaultCommand::Pull {
             age_key_file,
             prefer,
@@ -681,10 +689,22 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
             eprintln!("Created the age key {} ({recipient})", key.path().display());
         }
     }
-    if let Some(path) = &identity {
-        settings::use_identity(path)?;
-    }
-    if vault::init(p, &recipient)? {
+    // A new key file that no vault or setting uses yet, if this fails.
+    let orphan = |err: anyhow::Error| match &key {
+        Some(KeyChoice::New(_, path, _)) => err.context(format!(
+            "the new age key {} was created but is not in use; pass it with --age-key-file \
+             to use it, or delete it",
+            path.display()
+        )),
+        _ => err,
+    };
+    let created = identity
+        .as_deref()
+        .map(settings::use_identity)
+        .transpose()
+        .and_then(|_| vault::init(p, &recipient))
+        .map_err(orphan)?;
+    if created {
         sync::forget_state(p)?;
     }
     if let Some(path) = &identity {
@@ -944,9 +964,9 @@ fn show_status(out: &mut dyn Write, status: &sync::Status) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // push and pull
 
-fn push(p: &Paths, ui: &Ui, yes: bool) -> Result<()> {
+fn push(p: &Paths, ui: &Ui, yes: bool, replace_unverified: bool) -> Result<()> {
     // Asking shows the changes; the result then need not repeat them.
-    let asked = !yes && ui.interactive();
+    let mut asked = false;
     let pushed = sync::push(p, |plan| {
         let name = sync::remote_name(&plan.url);
         if plan.history {
@@ -973,6 +993,15 @@ fn push(p: &Paths, ui: &Ui, yes: bool) -> Result<()> {
                 capital(name)
             );
         }
+        // Replacing a version that is not this vault's takes more than --yes.
+        let foreign = plan.foreign && !replace_unverified;
+        if foreign && !ui.interactive() {
+            bail!(Exit::input(
+                "refusing to replace a remote vault without this vault's sync key; pass \
+                 --replace-unverified"
+            ));
+        }
+        asked = (!yes || foreign) && ui.interactive();
         if asked {
             let summary = match plan.replaces {
                 Some(old) => format!("Replace {name} v{old} with v{}:", plan.revision),
@@ -988,7 +1017,14 @@ fn push(p: &Paths, ui: &Ui, yes: bool) -> Result<()> {
             }
             eprint!("{text}");
         }
-        proceed(ui, yes, "Push?", &format!("replace the vault on {name}"))
+        if foreign {
+            ui.confirm(
+                false,
+                &format!("replace the vault on {name}, which lacks this vault's sync key"),
+            )
+        } else {
+            proceed(ui, yes, "Push?", &format!("replace the vault on {name}"))
+        }
     })?;
     vault::forget();
     let url = sync::origin(p)?.unwrap_or_default();

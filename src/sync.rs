@@ -611,7 +611,8 @@ struct State {
 /// Whether a remote version belongs to this machine's vault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trust {
-    /// It carries the sync key this machine knows.
+    /// It carries the sync key this machine knows, or (after a rekey) the
+    /// new one with the known one as its previous key.
     Verified,
     /// This machine knows no sync key yet: the first one is trusted.
     FirstUse,
@@ -623,9 +624,23 @@ enum Trust {
 fn trust(state: Option<&State>, vault: &Vault) -> Trust {
     match state.and_then(|s| s.key.as_deref()) {
         None => Trust::FirstUse,
-        Some(check) if vault.sync_check().as_deref() == Some(check) => Trust::Verified,
+        Some(check)
+            if vault.sync_check().as_deref() == Some(check)
+                || vault.previous_check().as_deref() == Some(check) =>
+        {
+            Trust::Verified
+        }
         Some(_) => Trust::Unverified,
     }
+}
+
+/// A machine that knows no sync key yet (all it trusted had none) takes
+/// the first version with one as the vault, whatever its revision: a real
+/// vault never loses its key, so the revisions it saw came from elsewhere.
+fn adopts(trusted: Trust, theirs: &Vault, base: Option<&Vault>) -> bool {
+    trusted == Trust::FirstUse
+        && theirs.sync_check().is_some()
+        && base.is_none_or(|base| base.sync_check().is_none())
 }
 
 fn unverified(p: &Paths) -> Exit {
@@ -990,6 +1005,7 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<Cloned> {
     let state = match trust(state.as_ref(), &opened) {
         Trust::Unverified => bail!(unverified(p)),
         Trust::Verified => state,
+        Trust::FirstUse if adopts(Trust::FirstUse, &opened, None) => None,
         Trust::FirstUse => state.filter(|s| s.recipient == opened.recipient()),
     };
     if let Some(state) = &state
@@ -1180,11 +1196,17 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
     let base = (opened.len() > 1).then(|| opened.pop().expect("two vaults"));
     let mut mine = opened.pop().expect("the working vault");
     let foreign = match &theirs {
-        Some(theirs) if trust(state.as_ref(), theirs) == Trust::Unverified => true,
-        Some(theirs) => {
-            ensure!(theirs.revision() < seen, Exit::conflict(NOT_MERGED));
-            false
-        }
+        Some(theirs) => match trust(state.as_ref(), theirs) {
+            Trust::Unverified => true,
+            // The first version with a sync key is the vault: pull it.
+            trusted if adopts(trusted, theirs, base.as_ref()) => {
+                bail!(Exit::conflict(NOT_MERGED))
+            }
+            _ => {
+                ensure!(theirs.revision() < seen, Exit::conflict(NOT_MERGED));
+                false
+            }
+        },
         None => false,
     };
     let replaced = theirs.as_ref().or(base.as_ref());
@@ -1421,9 +1443,15 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
     let mine = unpushed.then(|| opened.pop().expect("the working vault"));
     let base = (opened.len() > 1).then(|| opened.pop().expect("the base vault"));
     let theirs = opened.pop().expect("the remote vault");
-    if trust(state.as_ref(), &theirs) == Trust::Unverified {
+    let trusted = trust(state.as_ref(), &theirs);
+    if trusted == Trust::Unverified {
         bail!(unverified(p));
     }
+    // What this machine knew carries over, unless this is the first version
+    // with a sync key it sees: then the vault starts from that one.
+    let fresh = adopts(trusted, &theirs, base.as_ref());
+    let state = if fresh { None } else { state };
+    let seen = if fresh { 0 } else { seen };
     ensure!(
         theirs.revision() >= seen,
         Exit::conflict(format!(
@@ -1720,7 +1748,9 @@ pub fn status(p: &Paths, offline: bool) -> Result<Status> {
             "unverified"
         } else if *known {
             "synced"
-        } else if seen.is_some_and(|seen| theirs.revision() < seen) {
+        } else if seen.is_some_and(|seen| theirs.revision() < seen)
+            && !adopts(trusted, theirs, base.as_ref())
+        {
             "older"
         } else {
             "newer"
@@ -1807,7 +1837,9 @@ pub fn rekey(
     );
     confirm(&mine)?;
     mine.set_recipient(recipient);
-    mine.ensure_sync_key();
+    // A new sync key: a holder of only the old age key can read the old one
+    // from old copies. Machines that knew it follow through the previous key.
+    mine.rotate_sync_key();
     let floor = state.as_ref().map_or(0, |s| s.seen).max(mine.revision());
     mine.set_revision(vault::next_revision(floor)?);
     let sealed = vault::seal_vault(&mine)?;

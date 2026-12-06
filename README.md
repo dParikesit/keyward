@@ -164,7 +164,8 @@ turn prompts off even then. Without prompts:
   Without it the command fails with exit code 2 and changes nothing;
 * a conflict while merging a pull needs `--prefer mine` or
   `--prefer theirs`; without it `vault pull` fails with exit code 4 and
-  changes nothing;
+  changes nothing. A push over a remote version without this vault's sync
+  key also needs `--replace-unverified`;
 * a key passphrase is the first line of piped stdin (`--passphrase-stdin`)
   or of a descriptor (`--passphrase-fd 3 3<passphrase-file`). A passphrase-protected
   age identity is fnox's prompt: it appears whenever stdin and stderr are a
@@ -601,13 +602,16 @@ older backup.
 The age recipient is public, so anyone who can push to the repository can
 encrypt a vault of their own to it, with any revision and contents (a
 `ProxyCommand`, say). Every vault therefore also carries a random sync key
-inside its encryption, the same in all its versions; only holders of the age
-key can read it. This machine keeps a digest of it in the state file, and a
-pull, clone or status refuses a remote version without that key (exit code
-4; status shows `unverified`). `kw vault push` replaces such a version. A
-machine without state for the vault, such as a first clone, cannot tell and
-trusts the first key it sees. Vaults saved before sync keys get one at their
-next save.
+inside its encryption, the same in all its versions until a rekey; only
+holders of the age key can read it. This machine keeps a digest of it in the
+state file: a pull or clone refuses a remote version without that key (exit
+code 4), and status reports it as `unverified`. `kw vault push` replaces such
+a version only with `--replace-unverified` (or a `y` in a terminal), since it
+may also be another vault encrypted to the same key. A machine without state
+for the vault, such as a first clone, cannot tell and trusts the first key it
+sees; a machine that only ever saw versions without a key takes the first one
+with a key as the vault. Vaults saved before sync keys get one at their next
+save.
 
 **Merging.** When the remote holds a newer version and this machine has
 unpushed changes, `kw vault pull` merges them entry by entry: the SSH
@@ -647,14 +651,23 @@ Provision external provider access separately on each machine.
 revision: create one (`--new-age-key`, protected with a passphrase) or use
 an existing key file (`--age-key-file PATH`). The current key must still open
 the vault; the new key's path is saved in settings, and this machine's copy
-of the last synced version moves to the new key too. After `kw vault push`,
-every other machine needs the new key file: without local changes,
-`kw vault pull --age-key-file PATH` takes the new version (with the old key,
-pull and push explain that the remote was rekeyed, exit code 4). A machine
-with unpushed changes runs `kw vault rekey --age-key-file PATH` first (its
-current key still opens them), then `kw vault pull` merges as usual. The old
-key still opens older copies: backups, clones, and old versions GitHub may
-keep reachable by hash.
+of the last synced version moves to the new key too. A rekey also chooses a
+new sync key; the new version keeps the old one as its previous key, which
+only holders of the new age key can read, so machines that knew the old one
+follow the rekey. After `kw vault push`, every other machine needs the new
+key file: without local changes, `kw vault pull --age-key-file PATH` takes
+the new version (with the old key, pull and push explain that the remote was
+rekeyed, exit code 4). A machine with unpushed changes runs
+`kw vault rekey --age-key-file PATH` first (its current key still opens
+them), then `kw vault pull` merges as usual. A machine that missed two
+rekeys must delete its state file and pull again. Rekey on one machine at a
+time.
+
+The old key still opens older copies: backups, clones, and old versions
+GitHub may keep reachable by hash. If it leaked, rekey at once and pull on
+every machine soon after: until a machine has followed the rekey, whoever
+holds the old key can still make it accept a version of their own (they can
+read the old sync key from old copies); once it has, they cannot.
 
 The format is still a single regular `vault.toml` per commit; history is
 never merged or published. An unlocked agent represents a snapshot:

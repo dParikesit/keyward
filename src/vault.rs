@@ -137,6 +137,11 @@ pub struct Vault {
     /// next save adds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync_key: Option<Secret>,
+    /// The sync key before the last rekey, which chose a new one: machines
+    /// that knew it follow the rekey. Only holders of the new age key can
+    /// read it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_sync_key: Option<Secret>,
     recipient: String,
     pub config: String,
     // Inert v1 metadata: retain until its last key is explicitly relinked.
@@ -771,6 +776,7 @@ pub fn init(p: &Paths, recipient: &str) -> Result<bool> {
             version: SSH_VERSION,
             revision: 1,
             sync_key: Some(new_sync_key()),
+            previous_sync_key: None,
             recipient: recipient.to_string(),
             config: String::new(),
             legacy_providers: BTreeMap::new(),
@@ -804,6 +810,18 @@ fn new_sync_key() -> Secret {
     let mut bytes = Zeroizing::new([0u8; SYNC_KEY_BYTES]);
     OsRng.fill_bytes(&mut *bytes);
     Secret(Zeroizing::new(STANDARD.encode(*bytes)))
+}
+
+/// The hex SHA-256 of a sync key's bytes.
+fn check(key: &Secret) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = Zeroizing::new(STANDARD.decode(key.as_str()).ok()?);
+    Some(
+        Sha256::digest(&*bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 /// Encrypts `vault` to its own recipient, padded (see `PAD_STEP`).
@@ -903,7 +921,7 @@ impl Vault {
             self.revision <= MAX_REVISION,
             "invalid vault revision counter"
         );
-        if let Some(key) = &self.sync_key {
+        for key in self.sync_key.iter().chain(&self.previous_sync_key) {
             ensure!(
                 STANDARD
                     .decode(key.as_str())
@@ -912,6 +930,10 @@ impl Vault {
                 "invalid vault sync key"
             );
         }
+        ensure!(
+            self.sync_key.is_some() || self.previous_sync_key.is_none(),
+            "invalid vault sync key"
+        );
         ensure!(
             self.config.len() <= MAX_CONFIG
                 && !self
@@ -1017,15 +1039,12 @@ impl Vault {
     /// A digest of the sync key, to recognize this vault's versions without
     /// keeping the key itself; none for a vault saved before sync keys.
     pub(crate) fn sync_check(&self) -> Option<String> {
-        use sha2::{Digest, Sha256};
-        let key = self.sync_key.as_ref()?;
-        let bytes = Zeroizing::new(STANDARD.decode(key.as_str()).ok()?);
-        Some(
-            Sha256::digest(&*bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-        )
+        check(self.sync_key.as_ref()?)
+    }
+
+    /// The digest of the sync key before the last rekey.
+    pub(crate) fn previous_check(&self) -> Option<String> {
+        check(self.previous_sync_key.as_ref()?)
     }
 
     /// Gives a vault saved before sync keys one. True if it changed.
@@ -1037,22 +1056,28 @@ impl Vault {
         missing
     }
 
-    /// Takes the sync key of `other` (the remote's version), so a version
-    /// this machine publishes belongs to the remote's vault. True if it
-    /// changed.
-    pub(crate) fn adopt_sync_key(&mut self, other: &Vault) -> bool {
-        match &other.sync_key {
-            Some(key) if self.sync_key.as_ref().map(Secret::as_str) != Some(key.as_str()) => {
-                self.sync_key = Some(key.clone());
-                true
-            }
-            Some(_) => false,
-            None if self.sync_key.is_none() => {
-                self.sync_key = Some(new_sync_key());
-                true
-            }
-            None => false,
+    /// A new sync key for a rekey: whoever holds only the old age key can
+    /// read the old one from old copies. The old key stays as the
+    /// previous one, so machines that knew it can follow.
+    pub(crate) fn rotate_sync_key(&mut self) {
+        self.previous_sync_key = self.sync_key.take();
+        self.sync_key = Some(new_sync_key());
+    }
+
+    /// Takes the sync key of `base` (the remote's version as last synced),
+    /// so a version this machine publishes belongs to the remote's vault,
+    /// unless this machine rekeyed from it. True if it changed.
+    pub(crate) fn adopt_sync_key(&mut self, base: &Vault) -> bool {
+        let Some(key) = &base.sync_key else {
+            return self.ensure_sync_key();
+        };
+        let same = |own: &Option<Secret>| own.as_ref().map(Secret::as_str) == Some(key.as_str());
+        if same(&self.sync_key) || same(&self.previous_sync_key) {
+            return false;
         }
+        self.sync_key = Some(key.clone());
+        self.previous_sync_key = base.previous_sync_key.clone();
+        true
     }
 
     /// The save counter: every save increments it (0 for vaults saved
@@ -1170,8 +1195,13 @@ impl Vault {
         let mut merged = Vault {
             version: SSH_VERSION,
             revision: mine.revision.max(theirs.revision),
-            // The remote's vault: its key, which other machines expect.
+            // The remote's vault: its keys, which other machines expect.
             sync_key: theirs.sync_key.clone().or_else(|| mine.sync_key.clone()),
+            previous_sync_key: if theirs.sync_key.is_some() {
+                theirs.previous_sync_key.clone()
+            } else {
+                mine.previous_sync_key.clone()
+            },
             recipient: theirs.recipient.clone(),
             config,
             legacy_providers,
@@ -1793,6 +1823,7 @@ mod tests {
                 version: SSH_VERSION,
                 revision: 7,
                 sync_key: Some(new_sync_key()),
+                previous_sync_key: None,
                 recipient: recipient.to_string(),
                 config: "Host demo\n  HostName example.test\n".into(),
                 legacy_providers: BTreeMap::new(),

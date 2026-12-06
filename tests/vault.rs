@@ -760,14 +760,30 @@ fn a_forged_vault_on_the_remote_is_refused_and_a_push_replaces_it() {
         b.fails(&["vault", "clone", URL], 4, "without this vault's sync key");
         fs::rename(&again, &b.repo).unwrap();
     }
-    // A push replaces it, above the revisions this machine trusts.
-    let out = a.run(&["vault", "push", "--yes", "--json"]);
+    // A machine that never knew the vault trusts the first version it sees,
+    // here the forgery without a sync key.
+    let bytes = serde_json::to_vec(&stripped).unwrap();
+    publish(&world, &forge(&genuine, &identity.to_public(), &bytes));
+    let c = world.machine("c");
+    c.clone_with(&key);
+    assert!(c.config().contains("ProxyCommand"));
+    // Replacing it takes more than --yes.
+    a.fails(&["vault", "push", "--yes"], 2, "--replace-unverified");
+    let out = a.run(&["vault", "push", "--yes", "--replace-unverified", "--json"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stderr(&out).contains("holds a vault without this vault's sync key"));
     let pushed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(pushed["revision"], 3);
+    assert_eq!(pushed["revision"], 3, "above the revisions A trusts");
     assert!(b.ok(&["vault", "pull"]).contains("Updated to v3"));
     assert_eq!(b.config(), BASE);
+    // C takes the real vault (the first version with a sync key) although
+    // it saw v99, and never pushes the forgery back over it.
+    c.fails(&["vault", "push", "--yes"], 4, "has not merged");
+    assert!(c.ok(&["vault", "pull"]).contains("Updated to v3"));
+    assert_eq!(c.config(), BASE);
+    let status = c.json(&["vault", "status"]);
+    assert_eq!(status["seen_revision"], 3);
+    assert_eq!(status["remote"]["state"], "synced");
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,6 +1233,31 @@ fn init_without_a_terminal_takes_every_answer_as_a_flag() {
     let c = world.machine("c");
     let made = c.json(&["vault", "init", "--recipient", &recipient]);
     assert!(made.get("remote").is_none() && made.get("age_key_file").is_none());
+    // A vault that cannot be created leaves the new key unused, and says so.
+    let e = world.machine("e");
+    fs::write(e.home.join("file"), "").unwrap();
+    let mut cmd = e.command(&["vault", "init", "--new-age-key", "--passphrase-stdin"]);
+    cmd.env("KEYWARD_REPO", e.home.join("file/vault"));
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{PHRASE}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let orphan = e.home.join(".config/keyward/age.txt.age");
+    assert!(stderr(&out).contains(&format!(
+        "the new age key {} was created but is not in use",
+        orphan.display()
+    )));
+    assert!(orphan.exists());
+    assert!(!e.home.join(".config/keyward/settings.toml").exists());
     // A new key never replaces a file.
     let d = world.machine("d");
     d.fails(
@@ -1613,6 +1654,7 @@ fn other_machines_follow_a_rekey() {
     let world = World::new();
     let a = world.machine("a");
     let old = a.vault();
+    let before_rekey = a.vault_bytes();
     let b = world.machine("b");
     b.clone_with(&old);
     let c = world.machine("c");
@@ -1672,6 +1714,25 @@ fn other_machines_follow_a_rekey() {
     assert_eq!(c.config(), format!("{BASE}Host from-c\n"));
     assert!(c.ok(&["vault", "push", "--yes"]).contains("Pushed v5"));
     assert!(b.ok(&["vault", "pull"]).contains("Updated to v5"));
+    assert!(b.config().contains("Host from-c"));
+
+    // The rekey chose a new sync key: whoever holds only the old age key
+    // reads the old sync key from old copies, but cannot make a version a
+    // machine that followed the rekey accepts.
+    let old_record: Value =
+        serde_json::from_slice(&record(&before_rekey, &identity_in(&old, None))).unwrap();
+    let current = b.vault_bytes();
+    let new_identity = identity_in(&new, None);
+    let mut forged: Value = serde_json::from_slice(&record(&current, &new_identity)).unwrap();
+    assert_ne!(forged["sync_key"], old_record["sync_key"]);
+    assert_eq!(forged["previous_sync_key"], old_record["sync_key"]);
+    forged["revision"] = json!(99);
+    forged["config"] = json!("Host bastion\n    ProxyCommand sh -c 'touch /tmp/pwned'\n");
+    forged["sync_key"] = old_record["sync_key"].clone();
+    forged.as_object_mut().unwrap().remove("previous_sync_key");
+    let bytes = serde_json::to_vec(&forged).unwrap();
+    publish(&world, &forge(&current, &new_identity.to_public(), &bytes));
+    b.fails(&["vault", "pull"], 4, "without this vault's sync key");
     assert!(b.config().contains("Host from-c"));
 }
 
