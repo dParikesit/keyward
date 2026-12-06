@@ -341,7 +341,7 @@ impl Record {
     }
 
     /// The same record: nothing changed it between a read and an edit.
-    fn same(&self, other: &Self) -> bool {
+    pub(crate) fn same(&self, other: &Self) -> bool {
         let source = match (&self.source, &other.source) {
             (Source::Public, Source::Public) => true,
             (Source::Vault { data: a }, Source::Vault { data: b }) => a.as_str() == b.as_str(),
@@ -1142,6 +1142,17 @@ pub fn list(p: &Paths) -> Result<Vec<Info>> {
         .gpg
         .iter()
         .map(|(label, rec)| rec.info(label, false, default.as_deref() == Some(label)))
+        .collect()
+}
+
+/// Every OpenPGP key of a vault already open, with its subkeys (the
+/// editor's list: `gpg show` of each).
+pub(crate) fn all(vault: &vault::Vault) -> Result<Vec<Info>> {
+    let default = default_label();
+    vault
+        .gpg
+        .iter()
+        .map(|(label, rec)| rec.info(label, true, default.as_deref() == Some(label)))
         .collect()
 }
 

@@ -3,20 +3,20 @@
 //! the exit codes (`crate::error`).
 mod agent;
 pub mod compat;
-mod git;
-mod gpg;
-mod host;
-mod key;
-mod pubkey;
+pub(crate) mod git;
+pub(crate) mod gpg;
+pub(crate) mod host;
+pub(crate) mod key;
+pub(crate) mod pubkey;
 mod settings;
-mod vault;
+pub(crate) mod vault;
 
 use crate::{
     Paths,
     error::{self, Exit},
     ui::Ui,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::process::ExitCode;
 
@@ -192,14 +192,7 @@ fn run(command: Option<Command>, ui: &Ui) -> Result<()> {
     match command {
         None => {
             ui.no_json("kw without a command opens the interactive editor")?;
-            ensure!(
-                ui.interactive(),
-                Exit::input(
-                    "kw without a command opens the configuration editor, which needs a \
-                     terminal; see `kw --help` for commands"
-                )
-            );
-            crate::config::tui(&p)
+            crate::tui::run(&p, ui.interactive())
         }
         Some(Command::Host { command }) => host::run(&p, ui, command),
         Some(Command::Key { command }) => key::run(&p, ui, command),

@@ -26,6 +26,7 @@ mod migrate;
 pub mod settings;
 mod source;
 pub mod sync;
+mod tui;
 pub mod ui;
 pub mod vault;
 

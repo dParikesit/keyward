@@ -4,19 +4,20 @@ pub(crate) mod import;
 use super::{Yes, pubkey, visible};
 use crate::{
     Paths,
+    agent::Refreshed,
     config::{
         self,
         hosts::{self, Host, Op},
     },
     error::Exit,
     ui::{Choice, PassphraseArgs, Ui},
-    vault::{self, KeyInfo, KeyKind, Storage, Vault},
+    vault::{self, KeyInfo, KeyKind, Known, Storage, Vault},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use ssh_key::PrivateKey;
-use std::{io::Write, os::unix::fs::PermissionsExt};
+use std::{io::Write, os::unix::fs::PermissionsExt, path::Path};
 
 #[derive(Subcommand)]
 pub enum HostCommand {
@@ -408,7 +409,7 @@ pub fn run(p: &Paths, ui: &Ui, command: HostCommand) -> Result<()> {
 }
 
 /// What `host add` and `host edit` do about the host's key.
-enum KeyPlan {
+pub(crate) enum KeyPlan {
     /// Leave the links as they are.
     Keep,
     /// No key (edit: unlink every key).
@@ -426,7 +427,7 @@ enum KeyPlan {
 }
 
 impl KeyPlan {
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             Self::Keep => "unchanged".into(),
             Self::Nothing => "none".into(),
@@ -485,7 +486,7 @@ fn apply_key(
 
 /// The label a new key for `alias` gets: the alias itself when it is a free
 /// label, else a variant of it.
-fn label_for(vault: &Vault, alias: &str) -> String {
+pub(crate) fn label_for(vault: &impl Known, alias: &str) -> String {
     let base = if vault::valid_label(alias) {
         alias.to_owned()
     } else {
@@ -495,7 +496,12 @@ fn label_for(vault: &Vault, alias: &str) -> String {
 }
 
 /// A new key for `alias`, generated in memory.
-fn new_key(vault: &Vault, alias: &str, kind: KeyKind, bits: Option<usize>) -> Result<KeyPlan> {
+pub(crate) fn new_key(
+    vault: &impl Known,
+    alias: &str,
+    kind: KeyKind,
+    bits: Option<usize>,
+) -> Result<KeyPlan> {
     let label = label_for(vault, alias);
     if kind == KeyKind::Rsa {
         eprintln!("Generating an RSA key…");
@@ -544,7 +550,8 @@ fn ask(
     }
 }
 
-fn check_alias(vault: &Vault, alias: &str) -> Result<()> {
+/// A new host's alias: a literal alias no Host line names yet.
+pub(crate) fn check_alias(vault: &impl Known, alias: &str) -> Result<()> {
     vault::check_hosts(&[alias.to_owned()])?;
     ensure!(
         !vault.defines(alias),
@@ -555,12 +562,12 @@ fn check_alias(vault: &Vault, alias: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_port(text: &str) -> Result<()> {
+pub(crate) fn check_port(text: &str) -> Result<()> {
     hosts::check_value("Port", text, true)
 }
 
 /// The jump host, if it is a host the configuration defines (exit 5).
-fn check_jump(vault: &Vault, alias: &str, jump: &str) -> Result<()> {
+pub(crate) fn check_jump(vault: &impl Known, alias: &str, jump: &str) -> Result<()> {
     ensure!(
         !jump.eq_ignore_ascii_case(alias),
         Exit::input(format!("{alias} cannot jump through itself"))
@@ -568,19 +575,28 @@ fn check_jump(vault: &Vault, alias: &str, jump: &str) -> Result<()> {
     vault.check_defined(&[jump.to_owned()])
 }
 
-/// The Key menu: new keys, existing keys, a key file, none (and, editing,
-/// keeping the current links first).
-fn choose_key(ui: &Ui, vault: &Vault, alias: &str, current: Option<&[KeyInfo]>) -> Result<KeyPlan> {
-    enum Pick {
-        Keep,
-        New(KeyKind),
-        Existing(String),
-        File,
-        Nothing,
-    }
+/// One choice of the Key menu.
+pub(crate) enum Pick {
+    /// Editing: keep the current links.
+    Keep,
+    New(KeyKind),
+    Existing(String),
+    File,
+    Nothing,
+}
+
+/// The Key menu of `host add` and `host edit`, which the editor's key
+/// picker shows too: keeping the current links first (editing, with
+/// `current`), a new Ed25519 key (recommended), a new RSA key, every
+/// existing key, a key file, no key.
+pub(crate) fn key_menu(
+    vault: &impl Known,
+    keys: &[KeyInfo],
+    alias: &str,
+    current: Option<&[KeyInfo]>,
+) -> Vec<(Choice, Pick)> {
     let label = label_for(vault, alias);
-    let mut choices = Vec::new();
-    let mut picks = Vec::new();
+    let mut menu = Vec::new();
     if let Some(current) = current {
         let labels: Vec<_> = current.iter().map(|k| k.label.as_str()).collect();
         let text = if labels.is_empty() {
@@ -588,33 +604,39 @@ fn choose_key(ui: &Ui, vault: &Vault, alias: &str, current: Option<&[KeyInfo]>) 
         } else {
             format!("Keep: {}", labels.join(", "))
         };
-        choices.push(Choice::new(text, "(current)"));
-        picks.push(Pick::Keep);
+        menu.push((Choice::new(text, "(current)"), Pick::Keep));
     }
-    choices.push(Choice::new(
-        format!("New Ed25519 key \"{label}\""),
-        "(recommended)",
+    menu.push((
+        Choice::new(format!("New Ed25519 key \"{label}\""), "(recommended)"),
+        Pick::New(KeyKind::Ed25519),
     ));
-    picks.push(Pick::New(KeyKind::Ed25519));
-    choices.push(Choice::new(
-        format!("New RSA {} key \"{label}\"", vault::DEFAULT_RSA_BITS),
-        "(old servers)",
+    menu.push((
+        Choice::new(
+            format!("New RSA {} key \"{label}\"", vault::DEFAULT_RSA_BITS),
+            "(old servers)",
+        ),
+        Pick::New(KeyKind::Rsa),
     ));
-    picks.push(Pick::New(KeyKind::Rsa));
-    for key in vault.keys() {
-        choices.push(Choice::new(
-            format!("Use existing: {}", key.label),
-            key.summary(),
+    for key in keys {
+        menu.push((
+            Choice::new(format!("Use existing: {}", key.label), key.summary()),
+            Pick::Existing(key.label.clone()),
         ));
-        picks.push(Pick::Existing(key.label));
     }
-    choices.push(Choice::new(
-        "Import from file…",
-        "an OpenSSH private key file",
+    menu.push((
+        Choice::new("Import from file…", "an OpenSSH private key file"),
+        Pick::File,
     ));
-    picks.push(Pick::File);
-    choices.push(Choice::new("No key", ""));
-    picks.push(Pick::Nothing);
+    menu.push((Choice::new("No key", ""), Pick::Nothing));
+    menu
+}
+
+/// The Key menu: new keys, existing keys, a key file, none (and, editing,
+/// keeping the current links first).
+fn choose_key(ui: &Ui, vault: &Vault, alias: &str, current: Option<&[KeyInfo]>) -> Result<KeyPlan> {
+    let (choices, mut picks): (Vec<_>, Vec<_>) = key_menu(vault, &vault.keys(), alias, current)
+        .into_iter()
+        .unzip();
     let index = ui.menu("Key", &choices, 0)?;
     match picks.swap_remove(index) {
         Pick::Keep => Ok(KeyPlan::Keep),
@@ -625,38 +647,105 @@ fn choose_key(ui: &Ui, vault: &Vault, alias: &str, current: Option<&[KeyInfo]>) 
     }
 }
 
+/// The key file "Import from file…" offers first: ~/.ssh/id_ed25519.
+pub(crate) fn default_key_file() -> Result<Option<std::path::PathBuf>> {
+    let default = crate::home()?.join(".ssh/id_ed25519");
+    Ok(default.is_file().then_some(default))
+}
+
+/// The label "Import from file…" suggests for `file`: its name, else the
+/// alias, made free.
+pub(crate) fn file_label(vault: &impl Known, file: &Path, alias: &str) -> Option<String> {
+    file.file_name()
+        .and_then(|n| vault::suggest_label(&n.to_string_lossy()))
+        .or_else(|| vault::suggest_label(alias))
+        .map(|base| vault::free_label(vault, &base, &[]))
+}
+
+/// A label for a key new to the vault.
+pub(crate) fn check_new_label(vault: &impl Known, label: &str) -> Result<()> {
+    vault::check_label(label, "key")?;
+    ensure!(
+        !vault.has_key(label),
+        Exit::input(format!("key label {label} already exists"))
+    );
+    Ok(())
+}
+
+/// The plan for a key read from `file`: the vault's key if it holds it
+/// already (with a note saying so), else the key under `label`, which
+/// `label` gives once asked (it is not asked for a key the vault has).
+pub(crate) fn file_plan(
+    vault: &impl Known,
+    file: &Path,
+    key: PrivateKey,
+    label: impl FnOnce() -> Result<String>,
+) -> Result<(KeyPlan, Option<String>)> {
+    if let Some(existing) = vault.key_labelled(&vault::fingerprint(&key)?) {
+        let note = format!("That key is already in the vault as {existing}.");
+        return Ok((KeyPlan::Existing(existing), Some(note)));
+    }
+    let label = label()?;
+    check_new_label(vault, &label)?;
+    Ok((
+        KeyPlan::New {
+            what: format!("key {label} from {}", file.display()),
+            label,
+            key: Box::new(key),
+            comment: None,
+        },
+        None,
+    ))
+}
+
 /// "Import from file…": a private key file, its passphrase and a label.
 fn key_file(ui: &Ui, vault: &Vault, alias: &str) -> Result<KeyPlan> {
-    let default = crate::home()?.join(".ssh/id_ed25519");
-    let default = default.is_file().then_some(default);
+    let default = default_key_file()?;
     let file = ui.path(None, "<FILE>", "Private key file", default.as_deref())?;
     let bytes = vault::read_key_file(&file)?;
     let key = vault::decode_private(&bytes, None, || {
         ui.hidden("SSH key passphrase: ", PassphraseArgs::FLAGS)
     })?;
-    if let Some(existing) = vault.key_by_fingerprint(&vault::fingerprint(&key)?) {
-        eprintln!("That key is already in the vault as {}.", existing.label);
-        return Ok(KeyPlan::Existing(existing.label));
-    }
-    let suggestion = file
-        .file_name()
-        .and_then(|n| vault::suggest_label(&n.to_string_lossy()))
-        .or_else(|| vault::suggest_label(alias))
-        .map(|base| vault::free_label(vault, &base, &[]));
-    let label = ask(ui, "Label for the key", suggestion.as_deref(), |label| {
-        vault::check_label(label, "key")?;
-        ensure!(
-            !vault.has_label(label),
-            Exit::input(format!("key label {label} already exists"))
-        );
-        Ok(())
+    let (plan, note) = file_plan(vault, &file, key, || {
+        let suggestion = file_label(vault, &file, alias);
+        ask(ui, "Label for the key", suggestion.as_deref(), |label| {
+            check_new_label(vault, label)
+        })
     })?;
-    Ok(KeyPlan::New {
-        what: format!("key {label} from {}", file.display()),
-        label,
-        key: Box::new(key),
-        comment: None,
-    })
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    Ok(plan)
+}
+
+/// The hosts `alias` can jump through (not itself, nor a host that already
+/// jumps through it), with their destinations; a current value that is not
+/// an alias (user@host:port, a chain) stays choosable, first.
+pub(crate) fn jump_options(
+    config: &str,
+    alias: &str,
+    current: Option<&str>,
+) -> Vec<(String, String)> {
+    let through = hosts::jumps_through(config, alias);
+    let mut others: Vec<String> = config::aliases(config)
+        .into_iter()
+        .filter(|a| !a.eq_ignore_ascii_case(alias) && !through.contains(&format!("Host {a}")))
+        .collect();
+    if let Some(current) = current
+        && !others.iter().any(|o| o.eq_ignore_ascii_case(current))
+    {
+        others.insert(0, current.to_owned());
+    }
+    others
+        .into_iter()
+        .map(|other| {
+            let detail = match hosts::host(config, &other, &[]) {
+                Some(host) => host.destination(),
+                None => "(current)".into(),
+            };
+            (other, detail)
+        })
+        .collect()
 }
 
 /// The jump menu: none, or another host alias. Returns the chosen alias.
@@ -666,38 +755,23 @@ fn choose_jump(
     alias: &str,
     current: Option<&str>,
 ) -> Result<Option<String>> {
-    // Not the host itself, nor a host that already jumps through it.
-    let through = hosts::jumps_through(&vault.config, alias);
-    let mut others: Vec<String> = config::aliases(&vault.config)
-        .into_iter()
-        .filter(|a| !a.eq_ignore_ascii_case(alias) && !through.contains(&format!("Host {a}")))
-        .collect();
-    // A value that is not an alias (user@host:port, a chain) stays choosable.
-    if let Some(current) = current
-        && !others.iter().any(|o| o.eq_ignore_ascii_case(current))
-    {
-        others.insert(0, current.to_owned());
-    }
+    let others = jump_options(&vault.config, alias, current);
     if others.is_empty() {
         return Ok(None);
     }
     let mut choices = vec![Choice::new("none", "connect directly")];
-    for other in &others {
-        let detail = match hosts::host(&vault.config, other, &[]) {
-            Some(host) => host.destination(),
-            None => "(current)".into(),
-        };
-        choices.push(Choice::new(other.clone(), detail));
+    for (other, detail) in &others {
+        choices.push(Choice::new(other.clone(), detail.clone()));
     }
     let default = current
-        .and_then(|c| others.iter().position(|o| o.eq_ignore_ascii_case(c)))
+        .and_then(|c| others.iter().position(|(o, _)| o.eq_ignore_ascii_case(c)))
         .map_or(0, |i| i + 1);
     let index = ui.menu("Jump through", &choices, default)?;
-    Ok((index > 0).then(|| others[index - 1].clone()))
+    Ok((index > 0).then(|| others[index - 1].0.clone()))
 }
 
 /// `--set KEY=VALUE` as an option change, with KEY in its canonical spelling.
-fn set_op(text: &str) -> Result<Op> {
+pub(crate) fn set_op(text: &str) -> Result<Op> {
     let (key, value) = text.split_once('=').ok_or_else(|| {
         Exit::input(format!(
             "--set takes KEY=VALUE, e.g. ServerAliveInterval=30, not {text:?}"
@@ -722,6 +796,64 @@ struct Changed<'a> {
     key_created: bool,
     /// updated, locked, not_running or failed.
     agent: &'static str,
+}
+
+/// What `host add` and `host edit` saved.
+pub(crate) struct Saved {
+    pub(crate) host: Host,
+    /// The key it created or linked, and whether it is new to the vault.
+    pub(crate) key: Option<(KeyInfo, bool)>,
+    /// Entries whose ProxyJump followed a rename.
+    pub(crate) jumps: Vec<String>,
+    pub(crate) refreshed: Refreshed,
+}
+
+/// The change `host add` saves: the Host block for `alias` with `ops`, and
+/// its key.
+pub(crate) fn save_add(p: &Paths, alias: &str, ops: &[Op], plan: KeyPlan) -> Result<Saved> {
+    let ((host, key), refreshed) = vault::change(p, |v| {
+        hosts::add_host(&mut v.config, alias, ops)?;
+        let key = apply_key(v, alias, plan, false)?;
+        let host = hosts::host(&v.config, alias, &v.keys()).context("the new host")?;
+        Ok((host, key))
+    })?;
+    Ok(Saved {
+        host,
+        key,
+        jumps: Vec::new(),
+        refreshed,
+    })
+}
+
+/// The change `host edit` saves: `ops` in the host's own block, a rename
+/// (links and ProxyJump lines follow), and its key, which becomes its only
+/// linked key.
+pub(crate) fn save_edit(
+    p: &Paths,
+    alias: &str,
+    ops: &[Op],
+    rename: Option<&str>,
+    plan: KeyPlan,
+) -> Result<Saved> {
+    let rename = rename.filter(|new| *new != alias);
+    let (((host, key), jumps), refreshed) = vault::change(p, |v| {
+        hosts::edit_host(&mut v.config, alias, ops, rename)?;
+        let mut jumps = Vec::new();
+        if let Some(new) = rename {
+            v.rename_links(alias, new);
+            jumps = hosts::rename_jumps(&mut v.config, alias, new);
+        }
+        let name = rename.unwrap_or(alias);
+        let key = apply_key(v, name, plan, true)?;
+        let host = hosts::host(&v.config, name, &v.keys()).context("the edited host")?;
+        Ok(((host, key), jumps))
+    })?;
+    Ok(Saved {
+        host,
+        key,
+        jumps,
+        refreshed,
+    })
 }
 
 fn add(p: &Paths, ui: &Ui, args: AddArgs) -> Result<()> {
@@ -772,16 +904,7 @@ fn add(p: &Paths, ui: &Ui, args: AddArgs) -> Result<()> {
         None if guided => choose_jump(ui, &vault, &alias, None)?,
         None => None,
     };
-    let mut ops = vec![Op::Set("HostName".into(), hostname)];
-    if let Some(user) = user {
-        ops.push(Op::Set("User".into(), user));
-    }
-    if let Some(port) = port.filter(|&port| port != 22) {
-        ops.push(Op::Set("Port".into(), port.to_string()));
-    }
-    if let Some(jump) = jump {
-        ops.push(Op::Set("ProxyJump".into(), jump));
-    }
+    let mut ops = add_ops(hostname, user, port, jump);
     for set in &args.set {
         ops.push(set_op(set)?);
     }
@@ -801,12 +924,12 @@ fn add(p: &Paths, ui: &Ui, args: AddArgs) -> Result<()> {
         }
     }
     drop(vault);
-    let ((host, key), refreshed) = vault::change(p, |v| {
-        hosts::add_host(&mut v.config, &alias, &ops)?;
-        let key = apply_key(v, &alias, plan, false)?;
-        let host = hosts::host(&v.config, &alias, &v.keys()).context("the new host")?;
-        Ok((host, key))
-    })?;
+    let Saved {
+        host,
+        key,
+        refreshed,
+        ..
+    } = save_add(p, &alias, &ops, plan)?;
     let created = key.as_ref().is_some_and(|(_, created)| *created);
     let key = key.map(|(key, _)| key);
     let changed = Changed {
@@ -853,12 +976,33 @@ fn add(p: &Paths, ui: &Ui, args: AddArgs) -> Result<()> {
     Ok(())
 }
 
+/// The settings of a new host, as `host add` writes them: HostName, then
+/// User, Port (unless 22) and ProxyJump when given.
+pub(crate) fn add_ops(
+    hostname: String,
+    user: Option<String>,
+    port: Option<u16>,
+    jump: Option<String>,
+) -> Vec<Op> {
+    let mut ops = vec![Op::Set("HostName".into(), hostname)];
+    if let Some(user) = user {
+        ops.push(Op::Set("User".into(), user));
+    }
+    if let Some(port) = port.filter(|&port| port != 22) {
+        ops.push(Op::Set("Port".into(), port.to_string()));
+    }
+    if let Some(jump) = jump {
+        ops.push(Op::Set("ProxyJump".into(), jump));
+    }
+    ops
+}
+
 /// The host's own block, or the error explaining why it has none.
-fn existing(vault: &Vault, alias: &str) -> Result<Host> {
-    if let Some(host) = hosts::host(&vault.config, alias, &vault.keys()) {
+pub(crate) fn existing(config: &str, keys: &[KeyInfo], alias: &str) -> Result<Host> {
+    if let Some(host) = hosts::host(config, alias, keys) {
         return Ok(host);
     }
-    let shared = hosts::shared_entries(&vault.config, alias);
+    let shared = hosts::shared_entries(config, alias);
     if shared.is_empty() {
         bail!(Exit::not_found(format!(
             "no Host line names {alias}; see `kw host list`"
@@ -879,7 +1023,7 @@ fn edit(p: &Paths, ui: &Ui, args: EditArgs) -> Result<()> {
         return raw_edit(p, ui, &name);
     }
     let vault = vault::load(p)?;
-    let current = existing(&vault, &name)?;
+    let current = existing(&vault.config, &vault.keys(), &name)?;
     let alias = current.name.clone();
     let guided = !args.given();
     ensure!(
@@ -998,18 +1142,12 @@ fn edit(p: &Paths, ui: &Ui, args: EditArgs) -> Result<()> {
     }
     drop(vault);
     let rename = rename.filter(|new| *new != alias);
-    let (((host, key), jumps), refreshed) = vault::change(p, |v| {
-        hosts::edit_host(&mut v.config, &alias, &ops, rename.as_deref())?;
-        let mut jumps = Vec::new();
-        if let Some(new) = &rename {
-            v.rename_links(&alias, new);
-            jumps = hosts::rename_jumps(&mut v.config, &alias, new);
-        }
-        let name = rename.as_deref().unwrap_or(&alias);
-        let key = apply_key(v, name, plan, true)?;
-        let host = hosts::host(&v.config, name, &v.keys()).context("the edited host")?;
-        Ok(((host, key), jumps))
-    })?;
+    let Saved {
+        host,
+        key,
+        jumps,
+        refreshed,
+    } = save_edit(p, &alias, &ops, rename.as_deref(), plan)?;
     let created = key.as_ref().is_some_and(|(_, created)| *created);
     let key = key.map(|(key, _)| key);
     let changed = Changed {
@@ -1054,6 +1192,76 @@ fn edit(p: &Paths, ui: &Ui, args: EditArgs) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Checks the edited text of the entry `index` that `hosts::raw_block`
+/// gave for `alias` in `original`: the configuration with it, and the new
+/// alias when the block now names one new literal alias instead (a rename).
+pub(crate) fn raw_checked(
+    original: &str,
+    index: usize,
+    alias: &str,
+    edited: &str,
+) -> Result<(String, Option<String>)> {
+    let mut config = original.to_owned();
+    hosts::replace_raw(&mut config, index, edited)?;
+    let defined = |c: &str, a: &str| config::aliases(c).iter().any(|d| d.eq_ignore_ascii_case(a));
+    if defined(&config, alias) {
+        return Ok((config, None));
+    }
+    // The alias left the configuration: a rename when the block now
+    // names one new literal alias.
+    let header = config::entries(edited, &[]);
+    let patterns = header
+        .first()
+        .map(|e| e.patterns.clone())
+        .unwrap_or_default();
+    match patterns.as_slice() {
+        [new]
+            if vault::check_hosts(std::slice::from_ref(new)).is_ok()
+                && config::aliases(original)
+                    .iter()
+                    .all(|a| !a.eq_ignore_ascii_case(new)) =>
+        {
+            Ok((config, Some(new.clone())))
+        }
+        _ => bail!(Exit::input(format!(
+            "the edited block no longer names {alias}; keep it on the Host line, or give the \
+             block one new alias to rename it"
+        ))),
+    }
+}
+
+/// The change `host edit --raw` saves: `config` (from `raw_checked`) in
+/// place of `original`, which the vault must still hold; links follow a
+/// rename and go with aliases the edit took out. Returns the host (none if
+/// it is now named only on shared entries) and the entries whose ProxyJump
+/// followed.
+pub(crate) fn save_raw(
+    p: &Paths,
+    alias: &str,
+    original: &str,
+    config: String,
+    renamed: Option<&str>,
+) -> Result<(Option<Host>, Vec<String>, Refreshed)> {
+    let name = renamed.unwrap_or(alias).to_owned();
+    let ((host, jumps), refreshed) = vault::change(p, |v| {
+        ensure!(
+            v.config == original,
+            "the vault's configuration changed while the editor was open; nothing was saved"
+        );
+        v.config = config;
+        let mut jumps = Vec::new();
+        if let Some(new) = renamed {
+            v.rename_links(alias, new);
+            jumps = hosts::rename_jumps(&mut v.config, alias, new);
+        }
+        // Aliases the edit took out (`Host a b` became `Host a`) lose their links.
+        v.drop_removed_links(original);
+        let host = hosts::host(&v.config, &name, &v.keys());
+        Ok((host, jumps))
+    })?;
+    Ok((host, jumps, refreshed))
 }
 
 /// `host edit --raw`: the block in an editor, checked, then saved.
@@ -1107,37 +1315,7 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
             };
             return ui.emit(&unchanged, |out| writeln!(out, "No changes."));
         }
-        let checked = (|| -> Result<(String, Option<String>)> {
-            let mut config = original.clone();
-            hosts::replace_raw(&mut config, index, &edited)?;
-            let defined =
-                |c: &str, a: &str| config::aliases(c).iter().any(|d| d.eq_ignore_ascii_case(a));
-            if defined(&config, alias) {
-                return Ok((config, None));
-            }
-            // The alias left the configuration: a rename when the block now
-            // names one new literal alias.
-            let header = config::entries(&edited, &[]);
-            let patterns = header
-                .first()
-                .map(|e| e.patterns.clone())
-                .unwrap_or_default();
-            match patterns.as_slice() {
-                [new]
-                    if vault::check_hosts(std::slice::from_ref(new)).is_ok()
-                        && config::aliases(&original)
-                            .iter()
-                            .all(|a| !a.eq_ignore_ascii_case(new)) =>
-                {
-                    Ok((config, Some(new.clone())))
-                }
-                _ => bail!(Exit::input(format!(
-                    "the edited block no longer names {alias}; keep it on the Host line, or \
-                     give the block one new alias to rename it"
-                ))),
-            }
-        })();
-        match checked {
+        match raw_checked(&original, index, alias, &edited) {
             Ok((config, renamed)) => break (config, renamed, edited),
             Err(e) if ui.interactive() => {
                 eprintln!("error: {e:#}");
@@ -1149,28 +1327,10 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
         }
     };
     for option in hosts::unknown_options(&edited) {
-        eprintln!(
-            "warning: {option} is not an OpenSSH client option kw knows; ssh stops at an unknown \
-             option"
-        );
+        eprintln!("warning: {}", unknown_option(&option));
     }
     let name = renamed.clone().unwrap_or_else(|| alias.to_owned());
-    let ((host, jumps), refreshed) = vault::change(p, |v| {
-        ensure!(
-            v.config == original,
-            "the vault's configuration changed while the editor was open; nothing was saved"
-        );
-        v.config = config;
-        let mut jumps = Vec::new();
-        if let Some(new) = &renamed {
-            v.rename_links(alias, new);
-            jumps = hosts::rename_jumps(&mut v.config, alias, new);
-        }
-        // Aliases the edit took out (`Host a b` became `Host a`) lose their links.
-        v.drop_removed_links(&original);
-        let host = hosts::host(&v.config, &name, &v.keys());
-        Ok((host, jumps))
-    })?;
+    let (host, jumps, refreshed) = save_raw(p, alias, &original, config, renamed.as_deref())?;
     #[derive(Serialize)]
     struct Raw<'a> {
         host: Option<&'a Host>,
@@ -1194,21 +1354,45 @@ fn raw_edit(p: &Paths, ui: &Ui, alias: &str) -> Result<()> {
     )
 }
 
-fn rm(p: &Paths, ui: &Ui, name: Option<String>, delete_unused: bool, yes: Yes) -> Result<()> {
-    let name = ui.select(name, "<ALIAS>", "Host to remove", false, || {
-        alias_choices(p, false)
-    })?;
-    let vault = vault::load(p)?;
-    let host = existing(&vault, &name)?;
+/// The warning for an option `hosts::unknown_options` found.
+pub(crate) fn unknown_option(option: &str) -> String {
+    format!("{option} is not an OpenSSH client option kw knows; ssh stops at an unknown option")
+}
+
+/// What `host rm` removes, and what it asks about first.
+pub(crate) struct Removal {
+    pub(crate) alias: String,
+    /// "alias → destination · key …", the line it shows before asking.
+    pub(crate) line: String,
+    /// Linked keys no other host uses: each is kept or deleted too.
+    pub(crate) unused: Vec<KeyInfo>,
+    /// Other entries whose ProxyJump goes through the host.
+    pub(crate) jumps: Vec<String>,
+    /// Shared entries that name the alias and stay.
+    pub(crate) shared: Vec<String>,
+}
+
+/// What removing the host `name` means, from the vault's configuration and
+/// keys.
+pub(crate) fn removal(config: &str, keys: &[KeyInfo], name: &str) -> Result<Removal> {
+    let host = existing(config, keys, name)?;
     let alias = host.name.clone();
+    let defines = |h: &str| {
+        config::aliases(config)
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(h))
+    };
     let others = |key: &KeyInfo| -> Vec<String> {
         key.hosts
             .iter()
-            .filter(|h| !h.eq_ignore_ascii_case(&alias) && vault.defines(h))
+            .filter(|h| !h.eq_ignore_ascii_case(&alias) && defines(h))
             .cloned()
             .collect()
     };
-    let linked = vault.linked(&alias);
+    let linked: Vec<&KeyInfo> = keys
+        .iter()
+        .filter(|k| k.hosts.iter().any(|h| h.eq_ignore_ascii_case(&alias)))
+        .collect();
     let mut line = format!("{alias} → {}", host.destination());
     if linked.is_empty() {
         line.push_str(" · no key");
@@ -1228,13 +1412,71 @@ fn rm(p: &Paths, ui: &Ui, name: Option<String>, delete_unused: bool, yes: Yes) -
     let unused: Vec<KeyInfo> = linked
         .iter()
         .filter(|key| others(key).is_empty())
-        .cloned()
+        .map(|key| (*key).clone())
         .collect();
-    let jumps: Vec<String> = hosts::jumps_through(&vault.config, &alias)
+    let jumps: Vec<String> = hosts::jumps_through(config, &alias)
         .into_iter()
         .filter(|label| *label != format!("Host {alias}"))
         .collect();
-    let shared = hosts::shared_entries(&vault.config, &alias);
+    let shared = hosts::shared_entries(config, &alias);
+    Ok(Removal {
+        alias,
+        line,
+        unused,
+        jumps,
+        shared,
+    })
+}
+
+/// The change `host rm` saves: the host's own blocks and links go, and the
+/// keys of `delete` (labels) that no host uses after that.
+pub(crate) fn save_rm(
+    p: &Paths,
+    alias: &str,
+    delete: &[String],
+) -> Result<(Host, Vec<KeyInfo>, Refreshed)> {
+    let ((removed, deleted), refreshed) = vault::change(p, |v| {
+        let removed = existing(&v.config, &v.keys(), alias)?;
+        hosts::remove_host(&mut v.config, alias)?;
+        v.drop_links(alias);
+        let mut deleted = Vec::new();
+        for label in delete {
+            let still_used = v
+                .key(label)
+                .is_ok_and(|key| key.hosts.iter().any(|h| v.defines(h)));
+            if v.has_label(label) && !still_used {
+                deleted.push(v.delete_key(label)?);
+            }
+        }
+        Ok((removed, deleted))
+    })?;
+    Ok((removed, deleted, refreshed))
+}
+
+/// The question `host rm` asks about each unused key.
+pub(crate) fn unused_question(key: &KeyInfo) -> (String, [Choice; 2]) {
+    (
+        format!("Key {} is now unused", key.label),
+        [
+            Choice::new("Keep it in the vault", ""),
+            Choice::new("Delete it too", ""),
+        ],
+    )
+}
+
+fn rm(p: &Paths, ui: &Ui, name: Option<String>, delete_unused: bool, yes: Yes) -> Result<()> {
+    let name = ui.select(name, "<ALIAS>", "Host to remove", false, || {
+        alias_choices(p, false)
+    })?;
+    let vault = vault::load(p)?;
+    let Removal {
+        alias,
+        line,
+        unused,
+        jumps,
+        shared,
+        ..
+    } = removal(&vault.config, &vault.keys(), &name)?;
     drop(vault);
     if ui.interactive() && !yes.yes {
         eprintln!("{line}");
@@ -1246,35 +1488,15 @@ fn rm(p: &Paths, ui: &Ui, name: Option<String>, delete_unused: bool, yes: Yes) -
     let mut delete = Vec::new();
     for key in &unused {
         let gone = delete_unused
-            || (ui.interactive()
-                && !yes.yes
-                && ui.menu(
-                    &format!("Key {} is now unused", key.label),
-                    &[
-                        Choice::new("Keep it in the vault", ""),
-                        Choice::new("Delete it too", ""),
-                    ],
-                    0,
-                )? == 1);
+            || (ui.interactive() && !yes.yes && {
+                let (question, choices) = unused_question(key);
+                ui.menu(&question, &choices, 0)? == 1
+            });
         if gone {
             delete.push(key.label.clone());
         }
     }
-    let ((removed, deleted), refreshed) = vault::change(p, |v| {
-        let removed = existing(v, &alias)?;
-        hosts::remove_host(&mut v.config, &alias)?;
-        v.drop_links(&alias);
-        let mut deleted = Vec::new();
-        for label in &delete {
-            let still_used = v
-                .key(label)
-                .is_ok_and(|key| key.hosts.iter().any(|h| v.defines(h)));
-            if v.has_label(label) && !still_used {
-                deleted.push(v.delete_key(label)?);
-            }
-        }
-        Ok((removed, deleted))
-    })?;
+    let (removed, deleted, refreshed) = save_rm(p, &alias, &delete)?;
     #[derive(Serialize)]
     struct Removed<'a> {
         removed: &'a Host,

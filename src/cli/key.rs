@@ -1,11 +1,12 @@
 //! `kw key`: SSH keys stored in the vault or in fnox secrets.
 use super::{Yes, host::key_choices, pubkey};
 use crate::{
-    Paths, agent,
+    Paths,
+    agent::{self, Refreshed},
     config::hosts,
     error::Exit,
     ui::{Choice, PassphraseArgs, Ui},
-    vault::{self, KeyInfo, KeyKind, Storage},
+    vault::{self, KeyInfo, KeyKind, Known, Storage},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
@@ -255,17 +256,7 @@ pub fn run(p: &Paths, ui: &Ui, command: KeyCommand) -> Result<()> {
                         key.hosts.join(", ")
                     )));
                 }
-                let action = if linked {
-                    format!(
-                        "remove SSH key {} ({}) and its links to {}",
-                        key.label,
-                        key.fingerprint,
-                        key.hosts.join(", ")
-                    )
-                } else {
-                    format!("remove SSH key {} ({})", key.label, key.fingerprint)
-                };
-                ui.confirm(yes.yes, &action)
+                ui.confirm(yes.yes, &removal_action(key))
             })?;
             #[derive(Serialize)]
             struct Removed {
@@ -278,6 +269,66 @@ pub fn run(p: &Paths, ui: &Ui, command: KeyCommand) -> Result<()> {
             })
         }
     }
+}
+
+/// What `key rm` asks before removing `key` (it names the hosts it
+/// unlinks).
+pub(crate) fn removal_action(key: &KeyInfo) -> String {
+    if key.hosts.is_empty() {
+        format!("remove SSH key {} ({})", key.label, key.fingerprint)
+    } else {
+        format!(
+            "remove SSH key {} ({}) and its links to {}",
+            key.label,
+            key.fingerprint,
+            key.hosts.join(", ")
+        )
+    }
+}
+
+/// What a new key needs before it is generated (RSA takes a while): a free
+/// label, a valid comment and size, and hosts the configuration defines.
+pub(crate) fn check_new(
+    vault: &impl Known,
+    name: &str,
+    kind: KeyKind,
+    bits: Option<usize>,
+    hosts: &[String],
+    comment: Option<&str>,
+) -> Result<()> {
+    vault::check_label(name, "key")?;
+    if let Some(comment) = comment {
+        vault::check_comment(comment)?;
+    }
+    if !hosts.is_empty() {
+        vault::check_hosts(hosts)?;
+    }
+    if kind == KeyKind::Ed25519 && bits.is_some() {
+        bail!(Exit::input("--bits applies only to --type rsa"));
+    }
+    ensure!(
+        !vault.has_key(name),
+        Exit::input(format!(
+            "key label {name} already exists; choose another label"
+        ))
+    );
+    vault.check_defined(hosts)
+}
+
+/// The change `key new` saves: a key pair generated in memory, stored
+/// encrypted under `name` and linked to `hosts`.
+pub(crate) fn save_new(
+    p: &Paths,
+    name: &str,
+    kind: KeyKind,
+    bits: Option<usize>,
+    hosts: &[String],
+    comment: Option<String>,
+) -> Result<(KeyInfo, Refreshed)> {
+    let key = vault::generate(kind, bits)?;
+    vault::change(p, |v| {
+        v.insert_key(name, &key, Storage::Age, comment, hosts)
+    })
 }
 
 fn new(
@@ -315,22 +366,12 @@ fn new(
             }
         },
     };
-    ensure!(
-        !vault.has_label(&name),
-        Exit::input(format!(
-            "key label {name} already exists; choose another label"
-        ))
-    );
-    vault.check_defined(&hosts)?;
+    check_new(&vault, &name, kind, bits, &hosts, comment.as_deref())?;
     drop(vault);
     if kind == KeyKind::Rsa && !ui.json() {
         eprintln!("Generating an RSA key…");
     }
-    let key = vault::generate(kind, bits)?;
-    let (info, refreshed) = vault::change(p, |v| {
-        v.insert_key(&name, &key, Storage::Age, comment, &hosts)
-    })?;
-    drop(key);
+    let (info, refreshed) = save_new(p, &name, kind, bits, &hosts, comment)?;
     ui.emit(&info, |out| {
         write!(out, "✓ Key {} created ({})", info.label, info.summary())?;
         if info.hosts.is_empty() {
@@ -454,7 +495,7 @@ fn read_file(ui: &Ui, file: &Path, passphrase: &PassphraseArgs) -> Result<Privat
 }
 
 /// The replacement's label: KEY.new, or KEY.new-2… if that is taken.
-fn replacement_label(vault: &vault::Vault, old: &str) -> String {
+fn replacement_label(vault: &impl Known, old: &str) -> String {
     let base = format!("{}.new", &old[..old.len().min(56)]);
     vault::free_label(vault, &base, &[])
 }
@@ -469,15 +510,31 @@ struct Rotation<'a> {
     agent: &'static str,
 }
 
-fn rotate(
-    p: &Paths,
-    ui: &Ui,
+/// What `key rotate` makes: a key of `kind` (and `bits`) under `label`,
+/// for the hosts of `old`.
+pub(crate) struct RotationPlan {
+    pub(crate) old: KeyInfo,
+    pub(crate) kind: KeyKind,
+    pub(crate) bits: Option<usize>,
+    pub(crate) label: String,
+    /// The hosts to install the new public key on.
+    pub(crate) hosts: Vec<hosts::Host>,
+}
+
+/// The rotation of key `name`: refused while one is in progress. The new
+/// key has the old one's type unless `kind`, RSA at least 3072 bits.
+pub(crate) fn rotation(
+    vault: &impl Known,
+    keys: &[KeyInfo],
     name: &str,
     kind: Option<KeyKind>,
     bits: Option<usize>,
-) -> Result<()> {
-    let vault = vault::load(p)?;
-    let old = vault.key(name)?;
+) -> Result<RotationPlan> {
+    let old = keys
+        .iter()
+        .find(|k| k.label == name || (name.starts_with("SHA256:") && k.fingerprint == name))
+        .cloned()
+        .ok_or_else(|| Exit::not_found(format!("no SSH key with label or fingerprint {name}")))?;
     if let Some(old_label) = &old.replaces {
         bail!(Exit::input(format!(
             "{} is the new key of a rotation in progress; finish it with `kw key rotate \
@@ -485,11 +542,14 @@ fn rotate(
             old.label
         )));
     }
-    if let Some(pending) = vault.replacement_of(&old.label) {
+    if let Some(pending) = keys
+        .iter()
+        .find(|k| k.replaces.as_deref() == Some(old.label.as_str()))
+    {
         bail!(Exit::input(format!(
-            "a rotation of {} is in progress (new key {pending}); finish it with `kw key rotate \
-             {} --finish`, or cancel it with `kw key rm {pending} --unlink`",
-            old.label, old.label
+            "a rotation of {} is in progress (new key {}); finish it with `kw key rotate {} \
+             --finish`, or cancel it with `kw key rm {} --unlink`",
+            old.label, pending.label, old.label, pending.label
         )));
     }
     let kind = kind.unwrap_or(if old.algorithm == "ssh-rsa" {
@@ -507,20 +567,51 @@ fn rotate(
         })),
         KeyKind::Ed25519 => bits,
     };
-    let label = replacement_label(&vault, &old.label);
+    let label = replacement_label(vault, &old.label);
     let hosts: Vec<hosts::Host> = old
         .hosts
         .iter()
-        .filter_map(|h| hosts::host(&vault.config, h, &[]))
+        .filter_map(|h| hosts::host(vault.config_text(), h, &[]))
         .collect();
+    Ok(RotationPlan {
+        old,
+        kind,
+        bits,
+        label,
+        hosts,
+    })
+}
+
+/// The change `key rotate` saves: the new key, generated in memory, linked
+/// to the old key's hosts as its replacement. Returns the old and new key,
+/// the new private key (for a test login) and what the agent did.
+pub(crate) fn save_rotation(
+    p: &Paths,
+    plan: &RotationPlan,
+) -> Result<(KeyInfo, KeyInfo, PrivateKey, Refreshed)> {
+    let key = vault::generate(plan.kind, plan.bits)?;
+    let comment = plan.old.comment.clone();
+    let ((old, new), refreshed) = vault::change(p, |v| {
+        v.start_rotation(&plan.old.label, &plan.label, &key, comment)
+    })?;
+    Ok((old, new, key, refreshed))
+}
+
+fn rotate(
+    p: &Paths,
+    ui: &Ui,
+    name: &str,
+    kind: Option<KeyKind>,
+    bits: Option<usize>,
+) -> Result<()> {
+    let vault = vault::load(p)?;
+    let plan = rotation(&vault, &vault.keys(), name, kind, bits)?;
     drop(vault);
-    if kind == KeyKind::Rsa && !ui.json() {
+    if plan.kind == KeyKind::Rsa && !ui.json() {
         eprintln!("Generating an RSA key…");
     }
-    let key = vault::generate(kind, bits)?;
-    let comment = old.comment.clone();
-    let ((old, new), mut refreshed) =
-        vault::change(p, |v| v.start_rotation(&old.label, &label, &key, comment))?;
+    let (old, new, key, mut refreshed) = save_rotation(p, &plan)?;
+    let hosts = plan.hosts;
     ui.emit(
         &Rotation {
             old: &old,
@@ -580,7 +671,8 @@ fn rotate(
                 true,
             )?
         {
-            let ok = test_login(&first.name, &key, &new)?;
+            let (ok, message) = test_login(&first.name, &key, &new)?;
+            println!("{message}");
             tested = Some(ok);
         }
     }
@@ -613,8 +705,27 @@ fn rotate(
     }
 }
 
-fn finish_rotation(p: &Paths, ui: &Ui, name: &str) -> Result<()> {
+/// The change `key rotate --finish` saves: the old key goes, and its
+/// replacement takes its label. Returns the removed key (none if it was
+/// gone already), the key under the old label and what the agent did.
+pub(crate) fn save_finish(p: &Paths, name: &str) -> Result<(Option<KeyInfo>, KeyInfo, Refreshed)> {
     let ((removed, key), refreshed) = vault::change(p, |v| v.finish_rotation(name))?;
+    Ok((removed, key, refreshed))
+}
+
+/// "✓ Retired the old key (…); LABEL is now the new key (…)".
+pub(crate) fn finished_line(removed: Option<&KeyInfo>, key: &KeyInfo) -> String {
+    match removed {
+        Some(old) => format!(
+            "✓ Retired the old key ({}); {} is now the new key ({})",
+            old.fingerprint, key.label, key.fingerprint
+        ),
+        None => format!("✓ {} is now the new key ({})", key.label, key.fingerprint),
+    }
+}
+
+fn finish_rotation(p: &Paths, ui: &Ui, name: &str) -> Result<()> {
+    let (removed, key, refreshed) = save_finish(p, name)?;
     #[derive(Serialize)]
     struct Finished<'a> {
         /// The retired key (null if it was already removed).
@@ -630,18 +741,7 @@ fn finish_rotation(p: &Paths, ui: &Ui, name: &str) -> Result<()> {
             agent: refreshed.name(),
         },
         |out| {
-            match &removed {
-                Some(old) => writeln!(
-                    out,
-                    "✓ Retired the old key ({}); {} is now the new key ({})",
-                    old.fingerprint, key.label, key.fingerprint
-                )?,
-                None => writeln!(
-                    out,
-                    "✓ {} is now the new key ({})",
-                    key.label, key.fingerprint
-                )?,
-            }
+            writeln!(out, "{}", finished_line(removed.as_ref(), &key))?;
             pubkey::report_agent(ui, out, &refreshed, None)
         },
     )
@@ -665,7 +765,7 @@ impl Drop for TestAgent {
 /// still appears. The login counts only if the server accepted the new
 /// key (`ssh -v` names it): other keys the configuration names may log in
 /// too.
-fn test_login(alias: &str, key: &PrivateKey, info: &KeyInfo) -> Result<bool> {
+pub(crate) fn test_login(alias: &str, key: &PrivateKey, info: &KeyInfo) -> Result<(bool, String)> {
     // A short path: socket names are limited (104 bytes on macOS).
     let dir = tempfile::Builder::new()
         .prefix("kw-test")
@@ -734,23 +834,26 @@ fn test_login(alias: &str, key: &PrivateKey, info: &KeyInfo) -> Result<bool> {
         .collect();
     let authenticated = log.lines().any(|line| line.contains("Authenticated to"));
     if authenticated && accepted.iter().any(|key| key.contains(&info.fingerprint)) {
-        println!("✓ Logged in to {alias} with the new key");
-        return Ok(true);
+        return Ok((true, format!("✓ Logged in to {alias} with the new key")));
     }
     if authenticated {
         let other = accepted.last().copied().unwrap_or("not the new key");
-        println!(
-            "✗ {alias} accepted another key, not the new one ({}); the new key is not installed \
-             there yet",
-            other.trim()
-        );
-        return Ok(false);
+        return Ok((
+            false,
+            format!(
+                "✗ {alias} accepted another key, not the new one ({}); the new key is not \
+                 installed there yet",
+                other.trim()
+            ),
+        ));
     }
     let reason = log
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty() && !line.starts_with("debug"))
         .unwrap_or("no details");
-    println!("✗ Could not log in to {alias} with the new key: {reason}");
-    Ok(false)
+    Ok((
+        false,
+        format!("✗ Could not log in to {alias} with the new key: {reason}"),
+    ))
 }

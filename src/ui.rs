@@ -10,11 +10,13 @@ use crate::error::Exit;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     env,
     fs::File,
     io::{self, BufRead, IsTerminal, Write},
     os::fd::FromRawFd,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroizing;
@@ -22,6 +24,35 @@ use zeroize::Zeroizing;
 pub const MAX_PASSPHRASE: usize = 4096;
 
 static NO_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// Answers kw's hidden prompts while a full-screen interface (the editor)
+/// owns the terminal: a passphrase is then asked inside it, never on the
+/// terminal underneath. Registered for the thread that runs the interface;
+/// every vault operation it starts runs on that thread.
+pub trait Prompter {
+    /// A hidden answer to `prompt` (it may be empty); an error when the
+    /// person cancels.
+    fn hidden(&self, prompt: &str) -> anyhow::Result<Zeroizing<String>>;
+    /// The identity in the passphrase-protected age key file `path`,
+    /// decrypted (its `AGE-SECRET-KEY-…` lines), for fnox to open the vault
+    /// with instead of the file.
+    fn age_identity(&self, path: &Path) -> anyhow::Result<Zeroizing<String>>;
+}
+
+thread_local! {
+    static PROMPTER: RefCell<Option<Rc<dyn Prompter>>> = const { RefCell::new(None) };
+}
+
+/// Routes hidden prompts on this thread to `prompter` (None: the terminal
+/// again).
+pub fn set_prompter(prompter: Option<Rc<dyn Prompter>>) {
+    PROMPTER.with(|slot| *slot.borrow_mut() = prompter);
+}
+
+/// The prompter of this thread, while a full-screen interface runs.
+pub fn prompter() -> Option<Rc<dyn Prompter>> {
+    PROMPTER.with(|slot| slot.borrow().clone())
+}
 
 fn env_flag(name: &str) -> bool {
     env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
@@ -34,6 +65,7 @@ pub fn no_input() -> bool {
 }
 
 /// One option of a selection prompt.
+#[derive(Clone)]
 pub struct Choice {
     pub value: String,
     pub detail: String,
@@ -58,7 +90,9 @@ impl Ui {
         if no_input_flag {
             NO_INPUT.store(true, Ordering::Relaxed);
         }
-        let interactive = !no_input() && io::stdin().is_terminal() && io::stdout().is_terminal();
+        // Inside the editor its prompter answers (only hidden prompts reach it).
+        let interactive = prompter().is_some()
+            || (!no_input() && io::stdin().is_terminal() && io::stdout().is_terminal());
         Self { interactive, json }
     }
 
@@ -88,6 +122,11 @@ impl Ui {
     }
 
     fn ask(&self, prompt: &str) -> Result<String> {
+        // The editor owns the terminal: it asks its own questions, and only
+        // hidden prompts may reach it from below.
+        if prompter().is_some() {
+            bail!("kw cannot ask {:?} inside the editor", prompt.trim());
+        }
         let mut err = io::stderr().lock();
         write!(err, "{prompt}")?;
         err.flush()?;
@@ -304,6 +343,13 @@ impl Ui {
     /// A hidden prompt on the terminal. Without one, fails naming the flags
     /// that supply the secret instead.
     pub fn hidden(&self, prompt: &str, flags: &str) -> Result<Zeroizing<String>> {
+        if let Some(prompter) = prompter() {
+            let value = prompter.hidden(prompt)?;
+            if value.len() > MAX_PASSPHRASE {
+                bail!(Exit::input("hidden input is too large"));
+            }
+            return Ok(value);
+        }
         if !self.interactive {
             bail!(Exit::input(format!(
                 "{} needed; pass {flags} (no prompts without a terminal)",

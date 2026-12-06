@@ -10,6 +10,7 @@ use super::{
     gpg::{agent_ready, offer_unlock},
     visible,
 };
+use crate::config;
 use crate::{
     Paths, agent,
     error::Exit,
@@ -132,7 +133,7 @@ pub fn run(p: &Paths, ui: &Ui, command: GitCommand) -> Result<()> {
 
 /// Where git settings go.
 #[derive(Clone, Debug)]
-enum Scope {
+pub(crate) enum Scope {
     Global,
     Repo(PathBuf),
 }
@@ -152,14 +153,14 @@ fn output_text(bytes: Vec<u8>) -> String {
 }
 
 impl Scope {
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Global => "global",
             Self::Repo(_) => "repository",
         }
     }
 
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             Self::Global => "all repositories (git config --global)".into(),
             Self::Repo(dir) => format!("this repository only ({})", dir.display()),
@@ -297,7 +298,7 @@ fn is_keyward(candidate: &Path) -> bool {
 
 /// What `[keyward]` in a git config file says setup set.
 #[derive(Default)]
-struct Managed {
+pub(crate) struct Managed {
     set: BTreeMap<String, String>,
     was: BTreeMap<String, String>,
     signers: Vec<String>,
@@ -402,14 +403,14 @@ fn drop_signers(scope: &Scope, lines: &[String]) -> Result<()> {
 
 /// How commits are signed.
 #[derive(Clone)]
-enum Sign {
+pub(crate) enum Sign {
     None,
     Gpg(Box<gpg::Info>),
     Ssh(KeyInfo),
 }
 
 /// The SSH key for github.com.
-enum Auth {
+pub(crate) enum Auth {
     Keep,
     Key(KeyInfo),
     /// A new key, stored in the vault when the plan is applied.
@@ -418,13 +419,13 @@ enum Auth {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum UploadKind {
+pub(crate) enum UploadKind {
     Gpg,
     SshSigning,
     SshAuthentication,
 }
 
-struct Upload {
+pub(crate) struct Upload {
     kind: UploadKind,
     label: String,
     /// Armored certificate or OpenSSH public key line.
@@ -432,7 +433,7 @@ struct Upload {
 }
 
 impl Upload {
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self.kind {
             UploadKind::Gpg => format!("GPG key {}", self.label),
             UploadKind::SshSigning => format!("SSH signing key {}", self.label),
@@ -443,13 +444,13 @@ impl Upload {
 
 /// The keys on the GitHub account, through gh (read only).
 #[derive(Default)]
-struct GithubKeys {
+pub(crate) struct GithubKeys {
     gpg: Vec<String>,
     signing: Vec<String>,
     authentication: Vec<String>,
 }
 
-fn gh_available() -> bool {
+pub(crate) fn gh_available() -> bool {
     Command::new("gh")
         .arg("--version")
         .stdin(Stdio::null())
@@ -489,7 +490,7 @@ fn ssh_key_text(line: &str) -> String {
         .join(" ")
 }
 
-fn github_keys() -> Result<GithubKeys> {
+pub(crate) fn github_keys() -> Result<GithubKeys> {
     let strings = |items: Vec<serde_json::Value>, field: &str| -> Vec<String> {
         items
             .iter()
@@ -526,7 +527,7 @@ fn github_keys() -> Result<GithubKeys> {
 }
 
 impl GithubKeys {
-    fn has(&self, upload: &Upload) -> bool {
+    pub(crate) fn has(&self, upload: &Upload) -> bool {
         match upload.kind {
             UploadKind::Gpg => gpg::parse(upload.key.as_bytes()).is_ok_and(|cert| {
                 self.gpg
@@ -593,12 +594,12 @@ pub(crate) fn upload_gpg(label: &str, armored: &str) -> Result<String> {
 
 /// The result of a check after setup.
 #[derive(Serialize)]
-struct Check {
-    ok: bool,
+pub(crate) struct Check {
+    pub(crate) ok: bool,
     /// It could not run: the agent is locked or not running, or does not
     /// hold the key (exit code 3).
-    skipped: bool,
-    message: String,
+    pub(crate) skipped: bool,
+    pub(crate) message: String,
 }
 
 impl Check {
@@ -629,8 +630,11 @@ impl Check {
 
 /// What `kw git setup` did, for `--json`.
 #[derive(Serialize)]
-struct Setup {
+pub(crate) struct Setup {
     scope: &'static str,
+    /// "all repositories (git config --global)", for people.
+    #[serde(skip)]
+    scope_text: String,
     repository: Option<PathBuf>,
     set: BTreeMap<String, String>,
     /// Settings an earlier setup made that this one no longer needs.
@@ -642,11 +646,11 @@ struct Setup {
     allowed_signers: Option<PathBuf>,
     email_matches: Option<bool>,
     uploaded: Vec<UploadKind>,
-    test_signature: Option<Check>,
-    github_check: Option<Check>,
+    pub(crate) test_signature: Option<Check>,
+    pub(crate) github_check: Option<Check>,
 }
 
-fn sign_choices(gpg_keys: &[gpg::Info], ssh_keys: &[KeyInfo]) -> Vec<Choice> {
+pub(crate) fn sign_choices(gpg_keys: &[gpg::Info], ssh_keys: &[KeyInfo]) -> Vec<Choice> {
     let mut choices: Vec<_> = gpg_keys
         .iter()
         .filter(|k| k.storage != "public" && k.signing_capable)
@@ -667,7 +671,7 @@ fn sign_choices(gpg_keys: &[gpg::Info], ssh_keys: &[KeyInfo]) -> Vec<Choice> {
     choices
 }
 
-fn find_sign(spec: &str, gpg_keys: &[gpg::Info], ssh: &vault::Vault) -> Result<Sign> {
+pub(crate) fn find_sign(spec: &str, gpg_keys: &[gpg::Info], ssh_keys: &[KeyInfo]) -> Result<Sign> {
     if spec == "none" {
         return Ok(Sign::None);
     }
@@ -693,11 +697,21 @@ fn find_sign(spec: &str, gpg_keys: &[gpg::Info], ssh: &vault::Vault) -> Result<S
         return Ok(Sign::Gpg(Box::new(key.clone())));
     }
     if let Some(name) = spec.strip_prefix("ssh:") {
-        return Ok(Sign::Ssh(ssh.key(name)?));
+        return Ok(Sign::Ssh(ssh_key(ssh_keys, name)?));
     }
     bail!(Exit::input(format!(
         "invalid --sign {spec:?}: use gpg:LABEL, ssh:KEY or none"
     )))
+}
+
+/// An SSH key of the vault by label or SHA256 fingerprint.
+fn ssh_key(keys: &[KeyInfo], name: &str) -> Result<KeyInfo> {
+    keys.iter()
+        .find(|k| k.label == name || (name.starts_with("SHA256:") && k.fingerprint == name))
+        .cloned()
+        .ok_or_else(|| {
+            Exit::not_found(format!("no SSH key with label or fingerprint {name}")).into()
+        })
 }
 
 fn emails(user_ids: &[String]) -> Vec<String> {
@@ -710,6 +724,53 @@ fn emails(user_ids: &[String]) -> Vec<String> {
                 .map(str::to_ascii_lowercase)
         })
         .collect()
+}
+
+/// The SSH keys linked to github.com.
+pub(crate) fn github_linked(ssh_keys: &[KeyInfo]) -> Vec<KeyInfo> {
+    ssh_keys
+        .iter()
+        .filter(|k| k.hosts.iter().any(|h| h.eq_ignore_ascii_case(GITHUB)))
+        .cloned()
+        .collect()
+}
+
+/// The labels a new key for GitHub is offered under, first free one first.
+pub(crate) fn github_label(ssh_keys: &[KeyInfo]) -> Option<&'static str> {
+    ["github", "github-ssh", "github-auth"]
+        .into_iter()
+        .find(|l| !ssh_keys.iter().any(|k| k.label == *l))
+}
+
+/// A new Ed25519 key for GitHub under `label`, made in memory.
+pub(crate) fn new_github_key(ssh_keys: &[KeyInfo], label: &str) -> Result<Auth> {
+    vault::check_label(label, "key")?;
+    ensure!(
+        !ssh_keys.iter().any(|k| k.label == label),
+        Exit::input(format!("key label {label} already exists"))
+    );
+    let key =
+        ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+            .context("could not generate an SSH key")?;
+    Ok(Auth::New(label.to_owned(), Box::new(key)))
+}
+
+/// The SSH key for GitHub by label or fingerprint.
+pub(crate) fn github_key(ssh_keys: &[KeyInfo], name: &str) -> Result<Auth> {
+    Ok(Auth::Key(ssh_key(ssh_keys, name)?))
+}
+
+/// Where setup applies: --global, --repo, else (inside a repository, in a
+/// terminal) the person's choice, else all repositories.
+pub(crate) fn scopes() -> Vec<(Choice, Scope)> {
+    let mut scopes = vec![(Choice::new("global", "All repositories"), Scope::Global)];
+    if let Some(root) = repo_root() {
+        scopes.push((
+            Choice::new("repo", format!("This repository only ({})", root.display())),
+            Scope::Repo(root),
+        ));
+    }
+    scopes
 }
 
 pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
@@ -726,13 +787,11 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
             root.clone()
                 .ok_or_else(|| Exit::input("--repo needs to run inside a git repository"))?,
         )
-    } else if let Some(root) = &root {
-        let all = Choice::new("global", "All repositories");
-        let here = Choice::new("repo", format!("This repository only ({})", root.display()));
-        match ui.prompt_select("Apply to", false, &[all, here])?.as_str() {
-            "repo" => Scope::Repo(root.clone()),
-            _ => Scope::Global,
-        }
+    } else if root.is_some() {
+        let (choices, mut scopes): (Vec<_>, Vec<_>) = scopes().into_iter().unzip();
+        let chosen = ui.prompt_select("Apply to", false, &choices)?;
+        let index = choices.iter().position(|c| c.value == chosen).unwrap_or(0);
+        scopes.swap_remove(index)
     } else {
         eprintln!("Not in a git repository: the settings apply to all repositories.");
         Scope::Global
@@ -740,16 +799,16 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
     let vault = vault::load(p)?;
     let gpg_keys = gpg::list(p)?;
     let ssh_keys = vault.keys();
-    let defines_github = vault.defines(GITHUB);
+    drop(vault);
     let sign = match &args.sign {
-        Some(spec) => find_sign(spec, &gpg_keys, &vault)?,
+        Some(spec) => find_sign(spec, &gpg_keys, &ssh_keys)?,
         None => {
             let spec = ui.prompt_select(
                 "Sign commits with",
                 false,
                 &sign_choices(&gpg_keys, &ssh_keys),
             )?;
-            find_sign(&spec, &gpg_keys, &vault)?
+            find_sign(&spec, &gpg_keys, &ssh_keys)?
         }
     };
     let tags = match sign {
@@ -757,13 +816,9 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         _ if args.sign_tags => true,
         _ => ui.offer("Sign tags too?")?,
     };
-    let linked: Vec<_> = ssh_keys
-        .iter()
-        .filter(|k| k.hosts.iter().any(|h| h.eq_ignore_ascii_case(GITHUB)))
-        .cloned()
-        .collect();
+    let linked = github_linked(&ssh_keys);
     let auth = match &args.auth {
-        Some(name) => Auth::Key(vault.key(name)?),
+        Some(name) => github_key(&ssh_keys, name)?,
         None if ui.interactive() => {
             let mut choices: Vec<_> = ssh_keys
                 .iter()
@@ -787,31 +842,133 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
             {
                 "keep" => Auth::Keep,
                 "new" => {
-                    let taken: Vec<_> = ssh_keys.iter().map(|k| k.label.as_str()).collect();
-                    let default = ["github", "github-ssh", "github-auth"]
-                        .into_iter()
-                        .find(|l| !taken.contains(l));
-                    let label = ui.prompt_text("Label for the new SSH key", default)?;
-                    vault::check_label(&label, "key")?;
-                    ensure!(
-                        !taken.contains(&label.as_str()),
-                        Exit::input(format!("key label {label} already exists"))
-                    );
-                    let key = ssh_key::PrivateKey::random(
-                        &mut ssh_key::rand_core::OsRng,
-                        ssh_key::Algorithm::Ed25519,
-                    )
-                    .context("could not generate an SSH key")?;
-                    Auth::New(label, Box::new(key))
+                    let label =
+                        ui.prompt_text("Label for the new SSH key", github_label(&ssh_keys))?;
+                    new_github_key(&ssh_keys, &label)?
                 }
-                choice => Auth::Key(vault.key(choice.trim_start_matches("key:"))?),
+                choice => github_key(&ssh_keys, choice.trim_start_matches("key:"))?,
             }
         }
         None => Auth::Keep,
     };
-    drop(vault);
+    let plan = plan_setup(p, scope, sign, tags, auth, &ssh_keys)?;
+    // The decrypted vault stayed cached for the reads above (one prompt for a
+    // protected identity); vault changes below decrypt again.
+    vault::forget();
 
-    // What to set.
+    // Show the plan.
+    if !ui.json() || ui.interactive() {
+        let mut err = std::io::stderr().lock();
+        for line in plan.describe() {
+            writeln!(err, "{line}")?;
+        }
+    }
+    // Warnings and notes reach stderr also with --json.
+    for warning in plan.warnings() {
+        eprintln!("{warning}");
+    }
+
+    // Uploads to GitHub.
+    let gh = gh_available();
+    if args.upload {
+        ensure!(
+            gh,
+            Exit::input("--upload needs the GitHub CLI (gh) on PATH")
+        );
+    }
+    let on_github = if gh && (args.upload || ui.interactive()) && !plan.uploads.is_empty() {
+        match github_keys() {
+            Ok(keys) => Some(keys),
+            Err(e) => {
+                eprintln!("Note: could not read your GitHub keys with gh ({e:#}).");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut wanted = Vec::new();
+    for (index, item) in plan.uploads.iter().enumerate() {
+        if on_github.as_ref().is_some_and(|keys| keys.has(item)) {
+            eprintln!("GitHub already has the {}.", item.describe());
+            continue;
+        }
+        if args.upload
+            || (gh && ui.offer(&format!("Add the {} to GitHub with gh?", item.describe()))?)
+        {
+            wanted.push(index);
+        }
+    }
+
+    // Confirm.
+    if !args.yes.yes {
+        if !ui.interactive() {
+            bail!(Exit::input(
+                "refusing to change git settings without confirmation; pass --yes"
+            ));
+        }
+        if !ui.offer("Apply?")? {
+            bail!(Exit::failed("cancelled; nothing was changed"));
+        }
+    }
+    let result = apply_setup(
+        p,
+        plan,
+        &wanted,
+        &mut |note| eprintln!("{note}"),
+        &mut |e| offer_unlock(p, ui, e),
+    )?;
+    ui.emit(&result, |out| {
+        for line in result.lines() {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
+    })?;
+    if let Some(check) = result.test_signature.filter(|c| !c.ok && !c.skipped) {
+        bail!(Exit::failed(format!(
+            "git settings applied, but the test signature failed: {}",
+            check.message
+        )));
+    }
+    Ok(())
+}
+
+/// What `kw git setup` will do, worked out from the choices without
+/// changing anything: the git settings, the allowed-signers line, the vault
+/// change for the GitHub key, and the public keys GitHub may need.
+pub(crate) struct SetupPlan {
+    pub(crate) scope: Scope,
+    sign: Sign,
+    auth: Auth,
+    program: String,
+    sets: Vec<(String, String)>,
+    /// Settings an earlier setup made that this one no longer needs.
+    reset: Vec<String>,
+    before: Managed,
+    signer_line: Option<String>,
+    email: Option<String>,
+    email_matches: Option<bool>,
+    notes: Vec<String>,
+    pub(crate) uploads: Vec<Upload>,
+    unlink: Vec<String>,
+    link_changes: bool,
+    defines_github: bool,
+}
+
+/// Works out what setup does for these choices (`ssh_keys`: the vault's).
+pub(crate) fn plan_setup(
+    p: &Paths,
+    scope: Scope,
+    sign: Sign,
+    tags: bool,
+    auth: Auth,
+    ssh_keys: &[KeyInfo],
+) -> Result<SetupPlan> {
+    let tags = tags && !matches!(sign, Sign::None);
+    let linked = github_linked(ssh_keys);
+    let defines_github = config::aliases(&vault::load(p)?.config)
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(GITHUB));
     let (program, program_note) = kw_program()?;
     let program = program.to_string_lossy().into_owned();
     let mut sets: Vec<(String, String)> = Vec::new();
@@ -927,12 +1084,6 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
             key: key.public_key().to_openssh()?,
         }),
     }
-
-    // The decrypted vault stayed cached for the reads above (one prompt for a
-    // protected identity); vault changes below decrypt again.
-    vault::forget();
-
-    // Show the plan.
     let before = managed(&scope)?;
     let reset: Vec<String> = before
         .set
@@ -940,106 +1091,121 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         .filter(|k| !sets.iter().any(|(s, _)| s == *k))
         .cloned()
         .collect();
-    if !ui.json() || ui.interactive() {
-        let mut err = std::io::stderr().lock();
-        writeln!(err, "kw git setup will change, for {}:", scope.describe())?;
-        for (key, value) in &sets {
-            writeln!(err, "  {key} = {}", visible(value))?;
+    Ok(SetupPlan {
+        scope,
+        sign,
+        auth,
+        program,
+        sets,
+        reset,
+        before,
+        signer_line,
+        email,
+        email_matches,
+        notes,
+        uploads,
+        unlink,
+        link_changes,
+        defines_github,
+    })
+}
+
+impl SetupPlan {
+    /// "kw git setup will change, for …:" and each change, as setup shows
+    /// it before asking.
+    pub(crate) fn describe(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "kw git setup will change, for {}:",
+            self.scope.describe()
+        )];
+        for (key, value) in &self.sets {
+            lines.push(format!("  {key} = {}", visible(value)));
         }
-        for key in &reset {
-            writeln!(err, "  {key}: back to its value before kw git setup")?;
+        for key in &self.reset {
+            lines.push(format!("  {key}: back to its value before kw git setup"));
         }
-        if let Some(line) = &signer_line {
-            writeln!(err, "  allowed signers: {}", visible(line))?;
+        if let Some(line) = &self.signer_line {
+            lines.push(format!("  allowed signers: {}", visible(line)));
         }
-        match &auth {
+        match &self.auth {
             Auth::Keep => {}
-            Auth::Key(key) => writeln!(err, "  vault: SSH key {} for {GITHUB}", key.label)?,
-            Auth::New(label, _) => {
-                writeln!(err, "  vault: a new Ed25519 SSH key {label} for {GITHUB}")?
-            }
+            Auth::Key(key) => lines.push(format!("  vault: SSH key {} for {GITHUB}", key.label)),
+            Auth::New(label, _) => lines.push(format!(
+                "  vault: a new Ed25519 SSH key {label} for {GITHUB}"
+            )),
         }
-        if link_changes && !defines_github {
-            writeln!(
-                err,
+        if self.link_changes && !self.defines_github {
+            lines.push(format!(
                 "  vault: a Host {GITHUB} entry (HostName {GITHUB}, User git)"
-            )?;
+            ));
         }
-        for label in &unlink {
-            writeln!(err, "  vault: unlink SSH key {label} from {GITHUB}")?;
+        for label in &self.unlink {
+            lines.push(format!("  vault: unlink SSH key {label} from {GITHUB}"));
         }
-        if let (Sign::Gpg(key), Some(email), Some(true)) = (&sign, &email, email_matches) {
-            writeln!(
-                err,
+        if let (Sign::Gpg(key), Some(email), Some(true)) =
+            (&self.sign, &self.email, self.email_matches)
+        {
+            lines.push(format!(
                 "Email: git user.email {} is a user ID of {}; GitHub can show Verified.",
                 visible(email),
                 key.label
-            )?;
-        }
-    }
-    // Warnings and notes reach stderr also with --json.
-    match (&sign, &email, email_matches) {
-        (Sign::Gpg(key), Some(email), Some(false)) => eprintln!(
-            "Warning: git user.email {} is not a user ID of {} ({}); GitHub will not show \
-             Verified.",
-            visible(email),
-            key.label,
-            visible(&key.user_ids.join(", "))
-        ),
-        (Sign::Gpg(_), None, _) => eprintln!(
-            "Warning: git user.email is not set; GitHub shows Verified only for a commit email \
-             that is a user ID of the key."
-        ),
-        _ => {}
-    }
-    for note in &notes {
-        eprintln!("Note: {note}");
-    }
-
-    // Uploads to GitHub.
-    let gh = gh_available();
-    if args.upload {
-        ensure!(
-            gh,
-            Exit::input("--upload needs the GitHub CLI (gh) on PATH")
-        );
-    }
-    let on_github = if gh && (args.upload || ui.interactive()) && !uploads.is_empty() {
-        match github_keys() {
-            Ok(keys) => Some(keys),
-            Err(e) => {
-                eprintln!("Note: could not read your GitHub keys with gh ({e:#}).");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let mut wanted = Vec::new();
-    for item in uploads {
-        if on_github.as_ref().is_some_and(|keys| keys.has(&item)) {
-            eprintln!("GitHub already has the {}.", item.describe());
-            continue;
-        }
-        if args.upload
-            || (gh && ui.offer(&format!("Add the {} to GitHub with gh?", item.describe()))?)
-        {
-            wanted.push(item);
-        }
-    }
-
-    // Confirm.
-    if !args.yes.yes {
-        if !ui.interactive() {
-            bail!(Exit::input(
-                "refusing to change git settings without confirmation; pass --yes"
             ));
         }
-        if !ui.offer("Apply?")? {
-            bail!(Exit::failed("cancelled; nothing was changed"));
-        }
+        lines
     }
 
+    /// The warnings and notes setup prints (also with --json).
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match (&self.sign, &self.email, self.email_matches) {
+            (Sign::Gpg(key), Some(email), Some(false)) => warnings.push(format!(
+                "Warning: git user.email {} is not a user ID of {} ({}); GitHub will not show \
+                 Verified.",
+                visible(email),
+                key.label,
+                visible(&key.user_ids.join(", "))
+            )),
+            (Sign::Gpg(_), None, _) => warnings.push(
+                "Warning: git user.email is not set; GitHub shows Verified only for a commit \
+                 email that is a user ID of the key."
+                    .into(),
+            ),
+            _ => {}
+        }
+        for note in &self.notes {
+            warnings.push(format!("Note: {note}"));
+        }
+        warnings
+    }
+}
+
+/// Applies a plan: the vault (the GitHub key), git config, the allowed
+/// signers, the uploads `wanted` (indexes into `plan.uploads`); then checks
+/// that signing works. `note` gets what setup says on the way; a test
+/// signature with the agent locked asks `offer_unlock` first.
+pub(crate) fn apply_setup(
+    p: &Paths,
+    plan: SetupPlan,
+    wanted: &[usize],
+    note: &mut dyn FnMut(String),
+    offer_unlock: &mut dyn FnMut(&anyhow::Error) -> Result<bool>,
+) -> Result<Setup> {
+    let SetupPlan {
+        scope,
+        sign,
+        auth,
+        program,
+        sets,
+        reset,
+        before,
+        signer_line,
+        email,
+        email_matches,
+        uploads,
+        unlink,
+        link_changes,
+        ..
+    } = plan;
     // Apply: the vault, git config, allowed signers, uploads. The new key,
     // the Host entry and the links are one vault change, which an unlocked
     // agent gets at once.
@@ -1119,13 +1285,13 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
     };
     drop_signers(&scope, &stale)?;
     let mut uploaded = Vec::new();
-    for item in &wanted {
+    for item in wanted.iter().filter_map(|i| uploads.get(*i)) {
         match upload(item) {
             Ok(()) => {
-                eprintln!("Added the {} to GitHub.", item.describe());
+                note(format!("Added the {} to GitHub.", item.describe()));
                 uploaded.push(item.kind);
             }
-            Err(e) => eprintln!("Warning: {e:#}"),
+            Err(e) => note(format!("Warning: {e:#}")),
         }
     }
 
@@ -1134,25 +1300,31 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         Sign::None => None,
         sign => {
             let verify_as = signer_line.as_ref().and(email.as_deref());
-            Some(test_signature(p, ui, &program, sign, verify_as))
+            Some(test_signature(p, offer_unlock, &program, sign, verify_as))
         }
     };
     if let (Some(key), Some(refreshed)) = (&github_key, &refreshed) {
-        crate::cli::pubkey::agent_warning(refreshed);
+        if let agent::Refreshed::Failed(reason) = refreshed {
+            note(format!(
+                "warning: the agent did not take the change ({reason}); run `kw agent unlock` \
+                 to load it"
+            ));
+        }
         match refreshed {
             agent::Refreshed::Updated(_) => {
-                eprintln!("The agent has SSH key {} for {GITHUB}.", key.label)
+                note(format!("The agent has SSH key {} for {GITHUB}.", key.label))
             }
             agent::Refreshed::Failed(_) => {}
-            _ => eprintln!(
+            _ => note(format!(
                 "Note: the agent uses SSH key {} for {GITHUB} after the next kw agent unlock.",
                 key.label
-            ),
+            )),
         }
     }
     let github_check = github_key.as_ref().map(|_| ssh_github());
-    let result = Setup {
+    Ok(Setup {
         scope: scope.name(),
+        scope_text: scope.describe(),
         repository: match &scope {
             Scope::Repo(dir) => Some(dir.clone()),
             Scope::Global => None,
@@ -1180,40 +1352,43 @@ pub(crate) fn setup(p: &Paths, ui: &Ui, args: SetupArgs) -> Result<()> {
         uploaded,
         test_signature,
         github_check,
-    };
-    ui.emit(&result, |out| {
-        writeln!(out, "Git settings applied for {}.", scope.describe())?;
-        if let Some(check) = &result.test_signature {
+    })
+}
+
+impl Setup {
+    /// What setup reports when it is done.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("Git settings applied for {}.", self.scope_text)];
+        if let Some(check) = &self.test_signature {
             let word = match (check.ok, check.skipped) {
                 (true, _) => "good: ",
                 (false, true) => "",
                 (false, false) => "FAILED: ",
             };
-            writeln!(out, "Test signature: {word}{}", check.message)?;
+            lines.push(format!("Test signature: {word}{}", check.message));
         }
-        if let Some(check) = &result.github_check {
+        if let Some(check) = &self.github_check {
             let word = if check.ok { "ok" } else { "FAILED" };
-            writeln!(out, "ssh -T git@{GITHUB}: {word}: {}", check.message)?;
+            lines.push(format!("ssh -T git@{GITHUB}: {word}: {}", check.message));
         }
-        Ok(())
-    })?;
-    if let Some(check) = result.test_signature.filter(|c| !c.ok && !c.skipped) {
-        bail!(Exit::failed(format!(
-            "git settings applied, but the test signature failed: {}",
-            check.message
-        )));
+        lines
     }
-    Ok(())
 }
 
 /// Signs and verifies a test message the way git does. Skipped (not failed)
 /// when the agent cannot sign yet: locked, stopped, or without the key.
-fn test_signature(p: &Paths, ui: &Ui, program: &str, sign: &Sign, email: Option<&str>) -> Check {
+fn test_signature(
+    p: &Paths,
+    offer_unlock: &mut dyn FnMut(&anyhow::Error) -> Result<bool>,
+    program: &str,
+    sign: &Sign,
+    email: Option<&str>,
+) -> Check {
     if let Err(e) = agent_ready(p) {
         if crate::error::code(&e) != crate::error::Code::Locked {
             return Check::failed(format!("{e:#}"));
         }
-        match offer_unlock(p, ui, &e) {
+        match offer_unlock(&e) {
             Ok(true) => {}
             Ok(false) => return Check::skipped(format!("{e:#}")),
             Err(e) => return Check::failed(format!("{e:#}")),
@@ -1415,7 +1590,7 @@ struct AgentState {
 }
 
 #[derive(Serialize)]
-struct Status {
+pub(crate) struct Status {
     agent: AgentState,
     global: Signing,
     repository: Option<Repository>,
@@ -1544,6 +1719,18 @@ fn signing(get: &dyn Fn(&str) -> Option<String>, managed: bool, cx: &Facts) -> S
 }
 
 fn status(p: &Paths, ui: &Ui) -> Result<()> {
+    let shown = report(p)?;
+    ui.emit(&shown, |out| {
+        for line in shown.lines() {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
+    })
+}
+
+/// What `kw git status` reports: how git signs, globally and in the
+/// repository around the current directory, and the SSH key for GitHub.
+pub(crate) fn report(p: &Paths) -> Result<Status> {
     let agent_status = agent::status(p)?;
     let identities = if agent_status.running && !agent_status.locked {
         compat::agent_identities(&agent::socket(p))?
@@ -1603,7 +1790,7 @@ fn status(p: &Paths, ui: &Ui) -> Result<()> {
                     .map(|g| g.authentication.contains(&ssh_key_text(&k.public_key))),
             }
         });
-    let shown = Status {
+    Ok(Status {
         agent: AgentState {
             running: agent_status.running,
             locked: agent_status.locked,
@@ -1611,20 +1798,25 @@ fn status(p: &Paths, ui: &Ui) -> Result<()> {
         global,
         repository,
         github,
-    };
-    ui.emit(&shown, |out| {
-        let agent = match (shown.agent.running, shown.agent.locked) {
+    })
+}
+
+impl Status {
+    /// `kw git status` for people.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let agent = match (self.agent.running, self.agent.locked) {
             (false, _) => "not running",
             (true, true) => "locked",
             (true, false) => "unlocked",
         };
-        writeln!(out, "Agent:       {agent}")?;
-        describe(out, "Global:     ", &shown.global)?;
-        if let Some(repo) = &shown.repository {
-            writeln!(out, "Repository:  {}", repo.path.display())?;
-            describe(out, "  signs:    ", &repo.signing)?;
+        let _ = writeln!(out, "Agent:       {agent}");
+        let _ = describe(&mut out, "Global:     ", &self.global);
+        if let Some(repo) = &self.repository {
+            let _ = writeln!(out, "Repository:  {}", repo.path.display());
+            let _ = describe(&mut out, "  signs:    ", &repo.signing);
         }
-        match &shown.github {
+        let _ = match &self.github {
             Some(key) => writeln!(
                 out,
                 "GitHub:      SSH key {} ({}) for {GITHUB}; agent: {}; on GitHub: {}",
@@ -1634,8 +1826,17 @@ fn status(p: &Paths, ui: &Ui) -> Result<()> {
                 yes_no(key.on_github)
             ),
             None => writeln!(out, "GitHub:      no vault SSH key is linked to {GITHUB}"),
-        }
-    })
+        };
+        String::from_utf8_lossy(&out)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whether `kw git setup` made the settings of either scope.
+    pub(crate) fn managed(&self) -> bool {
+        self.global.managed || self.repository.as_ref().is_some_and(|r| r.signing.managed)
+    }
 }
 
 fn yes_no(value: Option<bool>) -> &'static str {
@@ -1702,19 +1903,53 @@ fn reset(ui: &Ui, global: bool, repo: bool, yes: Yes) -> Result<()> {
         Scope::Repo(root.ok_or_else(|| Exit::input("--repo needs to run inside a git repository"))?)
     } else {
         match &root {
-            Some(root) => {
-                let all = Choice::new("global", "All repositories");
-                let here =
-                    Choice::new("repo", format!("This repository only ({})", root.display()));
-                match ui.prompt_select("Reset", false, &[all, here])?.as_str() {
-                    "repo" => Scope::Repo(root.clone()),
-                    _ => Scope::Global,
-                }
+            Some(_) => {
+                let (choices, mut scopes): (Vec<_>, Vec<_>) = scopes().into_iter().unzip();
+                let chosen = ui.prompt_select("Reset", false, &choices)?;
+                let index = choices.iter().position(|c| c.value == chosen).unwrap_or(0);
+                scopes.swap_remove(index)
             }
             None => Scope::Global,
         }
     };
-    let before = managed(&scope)?;
+    let result = reset_in(&scope, |action| ui.confirm(yes.yes, action))?;
+    ui.emit(&result, |out| {
+        for line in result.lines() {
+            writeln!(out, "{line}")?;
+        }
+        Ok(())
+    })
+}
+
+/// What `kw git reset` did.
+#[derive(Serialize)]
+pub(crate) struct Reset {
+    scope: &'static str,
+    removed: Vec<String>,
+    restored: Vec<String>,
+    kept: Vec<String>,
+}
+
+impl Reset {
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for key in &self.removed {
+            lines.push(format!("Removed {key}"));
+        }
+        for key in &self.restored {
+            lines.push(format!("Restored {key} to its value before kw git setup"));
+        }
+        for key in &self.kept {
+            lines.push(format!("Kept {key}: it changed after kw git setup"));
+        }
+        lines
+    }
+}
+
+/// Removes the settings `kw git setup` made in `scope`, after `confirm`
+/// accepts what it says ("remove the settings kw git setup made for …").
+pub(crate) fn reset_in(scope: &Scope, confirm: impl FnOnce(&str) -> Result<()>) -> Result<Reset> {
+    let before = managed(scope)?;
     ensure!(
         !before.set.is_empty() || !before.signers.is_empty(),
         Exit::not_found(format!(
@@ -1722,19 +1957,16 @@ fn reset(ui: &Ui, global: bool, repo: bool, yes: Yes) -> Result<()> {
             scope.describe()
         ))
     );
-    ui.confirm(
-        yes.yes,
-        &format!(
-            "remove the settings kw git setup made for {} ({})",
-            scope.describe(),
-            before.set.keys().cloned().collect::<Vec<_>>().join(", ")
-        ),
-    )?;
+    confirm(&format!(
+        "remove the settings kw git setup made for {} ({})",
+        scope.describe(),
+        before.set.keys().cloned().collect::<Vec<_>>().join(", ")
+    ))?;
     let mut removed = Vec::new();
     let mut restored = Vec::new();
     let mut kept = Vec::new();
     for (key, value) in &before.set {
-        match undo(&scope, key, value, before.was.get(key))? {
+        match undo(scope, key, value, before.was.get(key))? {
             Undo::Removed => removed.push(key.clone()),
             Undo::Restored => restored.push(key.clone()),
             Undo::Kept => kept.push(key.clone()),
@@ -1745,31 +1977,12 @@ fn reset(ui: &Ui, global: bool, repo: bool, yes: Yes) -> Result<()> {
     scope.unset("keyward.signer")?;
     // An empty [keyward] section may stay behind; remove it if it is.
     let _ = scope.run(&["--remove-section", "keyward"], &[128, 1, 3]);
-    drop_signers(&scope, &before.signers)?;
-    #[derive(Serialize)]
-    struct Reset {
-        scope: &'static str,
-        removed: Vec<String>,
-        restored: Vec<String>,
-        kept: Vec<String>,
-    }
-    let result = Reset {
+    drop_signers(scope, &before.signers)?;
+    Ok(Reset {
         scope: scope.name(),
         removed,
         restored,
         kept,
-    };
-    ui.emit(&result, |out| {
-        for key in &result.removed {
-            writeln!(out, "Removed {key}")?;
-        }
-        for key in &result.restored {
-            writeln!(out, "Restored {key} to its value before kw git setup")?;
-        }
-        for key in &result.kept {
-            writeln!(out, "Kept {key}: it changed after kw git setup")?;
-        }
-        Ok(())
     })
 }
 

@@ -83,7 +83,7 @@ the remote for local use. Git operations are explicit.
 
 ```sh
 kw host import ./my-openssh-config
-kw                                   # the configuration editor
+kw                                   # the editor: hosts, keys, GPG, Git, vault
 kw key import work ~/.ssh/my_key
 kw host link my-alias --key work
 kw settings include                  # preview the required Include
@@ -130,7 +130,7 @@ passphrase; management commands that reopen the vault can prompt again.
 
 ## Commands
 
-`kw` alone opens the configuration editor. Everything else is
+`kw` alone opens [the editor](#the-editor). Everything else is
 `kw NOUN VERB`; `kw NOUN --help` and `kw NOUN VERB --help` describe
 every argument and flag.
 
@@ -398,19 +398,69 @@ simultaneous hard kills, `kw agent status`, `lock`, `stop` or the next `start`
 cleans stale runtime files. For noninteractive SSH authentication in scripts
 use OpenSSH's normal `-o BatchMode=yes`; signing never prompts.
 
+## The editor
+
+`kw` without a command opens the editor in the terminal: five tabs (1-5 or
+Tab), a list on the left and the selected item's details on the right (one
+pane at a time below 80 columns; → and ← switch). The top bar shows the
+agent (● unlocked, ● locked, ○ off), the vault's revision, how many changes
+are not pushed yet (↑N) and the remote's version (✓ in step, ↓ newer), as
+`kw vault status` reports them. Every action saves to the vault at once,
+through the same code as the command its help line names, with the same
+checks, questions and messages; an unlocked agent has the change right
+away. `u` undoes the last change made in the editor, step by step: the
+vault before it comes back as a new revision. Undoing a step that made a
+key names the key it deletes and defaults to no; once a key went to
+GitHub or a server (`g`, ssh-copy-id, git setup), undo stops before the
+step that made it, and a vault changed in between (a pull, an import,
+another kw) ends undo. `?` lists the tab's keys, `/` filters the list,
+`m` shows every message in full and `w` the warnings (what a command
+prints on stderr; those not cleared with `W` are printed again on exit).
+
+* **Hosts:** the configuration's entries with their target and key; `+`
+  and `~` mark entries added or changed since the last push or pull. `n`
+  adds a host as `kw host add` does: a form with a live preview of the
+  block, the jump host and the key (a new Ed25519 key named after the host,
+  recommended; a new RSA 4096 key; an existing key; a key file; or none).
+  Ctrl-S saves; a new key's public key then shows with `c` copy, `i`
+  ssh-copy-id and, for github.com, `g` add to GitHub. ⏎ edits the host as
+  `kw host edit` does (clearing a field removes that setting; a new alias
+  renames the host, and its key links and ProxyJump lines follow), `r` the
+  entry's text, `R` the whole configuration, `k` chooses the host's key,
+  `d` removes the host (asking about a key no other host uses), `J`/`K`
+  reorder (⏎ saves the order).
+* **Keys:** SSH keys, their hosts and whether the agent holds them. `n`
+  new, `c` copy the public key, `g` add it to GitHub (`gh ssh-key add`),
+  `r` rotate (then `t` test login, `f` retire the old key), `d` remove (a
+  linked key names its hosts first), `i` import a private key file.
+* **GPG:** OpenPGP keys, their subkeys and ★ (the subkey that signs). `n`
+  new (the questions of `kw gpg new`), `a` add a signing subkey, `*` make
+  a subkey ★ (→ chooses one), `s` this machine's default key, `r` revoke,
+  `d` remove, `g` add to GitHub.
+* **Git:** `kw git status`; `s` sets up signing as `kw git setup` does (a
+  form, then the changes to apply), `r` resets it.
+* **Vault:** `kw vault status`, checked against the remote on the first
+  visit and with `f` or F5; `P` push and `p` pull with the summaries
+  and confirmations of `kw vault push` and `pull` (a conflict offers
+  Yours, Theirs or Edit), `e` an encrypted export, `x` a plaintext one,
+  `i` import.
+
+Passphrases (of a protected age identity or an OpenPGP key) are asked
+inside the editor, once per action. `U` starts and unlocks the agent and
+`L` locks it; at start the editor offers to unlock an agent that is not
+unlocked. Programs that need the terminal (ssh-copy-id, a test login) run
+in it with the editor set aside; Enter returns to it.
+
 ## Edit and selectively export
 
-`kw` (without a command) opens the editor, which works on the original source. Comments, line endings and even
+The editor works on the original source. Comments, line endings and even
 non-UTF-8 bytes survive import/export; the text editor represents non-UTF-8
-bytes with private-use characters. Use ↑/↓ to pick a block,
-`e` for common fields, `r` for raw block text, `R` for the whole document,
-`n`/`d` to add/remove and `J`/`K` to reorder. Ctrl-S (or F2) stages the form
-or raw edit; use it again in the block list to save. Reordering changes
-evaluation order. To export from the TUI, select blocks with Space and
-press `p` to preview. Saving keeps key links valid, as `kw host edit` does:
-a block edit that replaces one alias on its Host line with a new one moves
-that alias's key links to the new alias, and links to aliases the saved
-configuration no longer names go. An unlocked agent has the change at once.
+bytes with private-use characters. Reordering changes evaluation order. To
+export from the editor, select entries with Space in the Hosts tab and
+press `p` to preview and install. Saving keeps key links valid, as
+`kw host edit` does: an edit that replaces one alias on its Host line with
+a new one moves that alias's key links to the new alias, and links to
+aliases the saved configuration no longer names go.
 
 ```sh
 kw host export > backup.conf                 # complete plaintext source

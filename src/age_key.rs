@@ -133,51 +133,82 @@ fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+/// What `unlock` and `recipient` say about a passphrase that does not open
+/// the key file.
+pub const WRONG_PASSPHRASE: &str = "wrong passphrase for the age key";
+
+/// The contents of the identity file `path`, decrypted with `passphrase`
+/// when it is protected (asked only then).
+fn plaintext(
+    path: &Path,
+    passphrase: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let bytes = read(path)?;
+    if !encrypted(&bytes) {
+        return Ok(bytes);
+    }
+    let passphrase = passphrase()?;
+    let decryptor = age::Decryptor::new(age::armor::ArmoredReader::new(&bytes[..]))
+        .map_err(|_| Exit::input(format!("{} is not a valid age file", path.display())))?;
+    ensure!(
+        decryptor.is_scrypt(),
+        Exit::input(format!(
+            "{} is encrypted to another key, not with a passphrase",
+            path.display()
+        ))
+    );
+    let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_string()));
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|_| Exit::input(WRONG_PASSPHRASE))?;
+    let mut text = Zeroizing::new(Vec::with_capacity(MAX_IDENTITY as usize + 1));
+    (&mut reader)
+        .take(MAX_IDENTITY + 1)
+        .read_to_end(&mut text)
+        .context("decrypt the age key")?;
+    Ok(text)
+}
+
+/// The native identities (`AGE-SECRET-KEY-…` lines) of the key file `path`,
+/// decrypted with `passphrase` if it is protected: what fnox takes as
+/// FNOX_AGE_KEY when the editor asked for the passphrase itself. Nothing is
+/// written anywhere.
+pub fn unlock(
+    path: &Path,
+    passphrase: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<Zeroizing<String>> {
+    let text = plaintext(path, passphrase)?;
+    let text = std::str::from_utf8(&text)
+        .map_err(|_| Exit::input(format!("{} is not an age key file", path.display())))?;
+    let mut identities = Zeroizing::new(String::new());
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("AGE-SECRET-KEY-") && line.parse::<x25519::Identity>().is_ok() {
+            identities.push_str(line);
+            identities.push('\n');
+        }
+    }
+    ensure!(
+        !identities.is_empty(),
+        Exit::input(format!(
+            "no native age identity (AGE-SECRET-KEY-…) in {}",
+            path.display()
+        ))
+    );
+    Ok(identities)
+}
+
 /// The public recipient of the identity in `path`: a plaintext identity
 /// file, or one encrypted with a passphrase (asked for with `passphrase`).
 pub fn recipient(
     path: &Path,
     passphrase: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<x25519::Recipient> {
-    let bytes = read(path)?;
-    let text = if encrypted(&bytes) {
-        let passphrase = passphrase()?;
-        let decryptor = age::Decryptor::new(age::armor::ArmoredReader::new(&bytes[..]))
-            .map_err(|_| Exit::input(format!("{} is not a valid age file", path.display())))?;
-        ensure!(
-            decryptor.is_scrypt(),
-            Exit::input(format!(
-                "{} is encrypted to another key, not with a passphrase",
-                path.display()
-            ))
-        );
-        let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_string()));
-        let mut reader = decryptor
-            .decrypt(std::iter::once(&identity as &dyn age::Identity))
-            .map_err(|_| Exit::input("wrong passphrase for the age key"))?;
-        let mut text = Zeroizing::new(Vec::with_capacity(MAX_IDENTITY as usize + 1));
-        (&mut reader)
-            .take(MAX_IDENTITY + 1)
-            .read_to_end(&mut text)
-            .context("decrypt the age key")?;
-        text
-    } else {
-        bytes
-    };
-    let text = std::str::from_utf8(&text)
-        .map_err(|_| Exit::input(format!("{} is not an age key file", path.display())))?;
-    text.lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("AGE-SECRET-KEY-"))
+    let identities = unlock(path, passphrase)?;
+    identities
+        .lines()
         .find_map(|line| line.parse::<x25519::Identity>().ok())
         .map(|identity| identity.to_public())
-        .ok_or_else(|| {
-            Exit::input(format!(
-                "no native age identity (AGE-SECRET-KEY-…) in {}",
-                path.display()
-            ))
-            .into()
-        })
+        .context("no native age identity")
 }
 
 #[cfg(test)]
@@ -209,5 +240,20 @@ mod tests {
         fs::write(&plain, identity.to_string().expose_secret()).unwrap();
         let read = recipient(&plain, || panic!("no passphrase for a plaintext key")).unwrap();
         assert_eq!(read.to_string(), identity.to_public().to_string());
+
+        // The identity itself, for fnox: only its AGE-SECRET-KEY lines.
+        let unlocked = unlock(&path, || Ok(Zeroizing::new("fixture phrase".into()))).unwrap();
+        assert!(unlocked.starts_with("AGE-SECRET-KEY-") && unlocked.lines().count() == 1);
+        let parsed: x25519::Identity = unlocked.trim().parse().unwrap();
+        assert_eq!(parsed.to_public().to_string(), key.recipient().to_string());
+        let err = unlock(&path, || Ok(Zeroizing::new("wrong".into()))).unwrap_err();
+        assert!(format!("{err:#}").contains(WRONG_PASSPHRASE));
+        let text = format!("# comment\n{}\n", identity.to_string().expose_secret());
+        fs::write(&plain, text).unwrap();
+        let unlocked = unlock(&plain, || panic!("no passphrase for a plaintext key")).unwrap();
+        assert_eq!(
+            unlocked.as_str(),
+            format!("{}\n", identity.to_string().expose_secret())
+        );
     }
 }

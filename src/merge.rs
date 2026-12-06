@@ -207,6 +207,16 @@ fn blocks(config: &str) -> Vec<Block<'_>> {
     blocks
 }
 
+/// The kind and name of each entry of a configuration in source order, as
+/// change lists name them: the global preamble ("global"), then each Host
+/// and Match block. The editor matches unpushed changes to its rows by them.
+pub(crate) fn entry_names(config: &str) -> Vec<(&'static str, String)> {
+    blocks(config)
+        .into_iter()
+        .map(|block| (block.kind, block.name))
+        .collect()
+}
+
 fn first_line(text: &str) -> &str {
     text.split_inclusive('\n').next().unwrap_or("")
 }
@@ -1214,5 +1224,30 @@ mod tests {
         let (_, open) = merge(base, "Host b\nHost a\nHost c\n", "Host a\nHost c\nHost b\n");
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].kind, "order");
+    }
+
+    #[test]
+    fn entry_names_follow_the_entries_of_host_list() {
+        let config = "User me\nHost a\nHost a\nMatch all\nHost b c\n";
+        let names = entry_names(config);
+        let entries = crate::config::entries(config, &[]);
+        assert_eq!(names.len(), entries.len());
+        assert_eq!(
+            names,
+            [
+                ("global", "preamble".to_owned()),
+                ("host", "a".to_owned()),
+                ("host", "a (2)".to_owned()),
+                ("match", "all".to_owned()),
+                ("host", "b c".to_owned())
+            ]
+        );
+        // A change list names a changed entry the same way.
+        let changes = config_changes(
+            config,
+            &config.replace("Host b c\n", "Host b c\n  Port 2\n"),
+        );
+        assert_eq!(changes[0].kind, "host");
+        assert_eq!(changes[0].name, "b c");
     }
 }

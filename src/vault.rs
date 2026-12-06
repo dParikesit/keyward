@@ -401,7 +401,19 @@ fn open_with_identity(
         meta.is_file() && meta.len() <= 64 * 1024,
         "invalid age identity file"
     );
-    let vaults = Fnox::new()?.open_vaults(&envelopes, &identity)?;
+    // Inside the editor, fnox cannot prompt on the terminal: the editor asks
+    // for a protected identity's passphrase and fnox gets the identity.
+    let unlocked = match crate::ui::prompter() {
+        Some(prompter) if crate::age_key::is_protected(&identity)? => {
+            Some(prompter.age_identity(&identity)?)
+        }
+        _ => None,
+    };
+    let vaults = Fnox::new()?.open_vaults(
+        &envelopes,
+        &identity,
+        unlocked.as_ref().map(|key| key.as_str()),
+    )?;
     envelopes
         .into_iter()
         .zip(vaults)
@@ -481,7 +493,7 @@ fn seal(snapshot: &Snapshot) -> Result<String> {
     .context("could not initialize isolated fnox config")?;
     let output = Fnox::run(
         isolated
-            .command(&config, None)
+            .command(&config, None, None)
             .args(["set", "KEYWARD_VAULT", "--provider", "age"]),
         Some(&record),
         4096,
@@ -513,7 +525,10 @@ impl Fnox {
         Ok(Self { directory })
     }
 
-    fn command(&self, config: &Path, identity: Option<&Path>) -> Command {
+    /// fnox on `config`, decrypting with the key file `identity`, or with
+    /// `unlocked` (the identity itself, which the editor decrypted after
+    /// asking for its passphrase).
+    fn command(&self, config: &Path, identity: Option<&Path>, unlocked: Option<&str>) -> Command {
         let mut command =
             Command::new(env::var_os("KEYWARD_FNOX_BIN").unwrap_or_else(|| "fnox".into()));
         command
@@ -536,12 +551,16 @@ impl Fnox {
                 command.env(name, value);
             }
         }
-        if let Some(identity) = identity {
+        if let Some(unlocked) = unlocked {
+            // Only for this run; fnox needs no prompt.
+            command.env("FNOX_AGE_KEY", unlocked);
+        } else if let Some(identity) = identity {
             command.env("FNOX_AGE_KEY_FILE", identity);
         }
         // fnox may ask for a protected identity's passphrase on the terminal,
         // unless the user ruled prompts out (--no-input, KEYWARD_NO_INPUT, CI).
         if identity.is_some()
+            && unlocked.is_none()
             && !crate::ui::no_input()
             && io::stdin().is_terminal()
             && io::stderr().is_terminal()
@@ -561,6 +580,7 @@ impl Fnox {
         &self,
         envelopes: &[(Envelope, x25519::Recipient)],
         identity: &Path,
+        unlocked: Option<&str>,
     ) -> Result<Vec<Vault>> {
         // Anyone can encrypt a record to us while naming *their* recipient in
         // both the manifest and its payload. Before trusting that recipient for
@@ -622,7 +642,7 @@ impl Fnox {
         // fnox for a terminal prompt; its plaintext stdout is a separate pipe.
         let path = self.directory.path().join(FILE);
         fs::write(&path, config)?;
-        let mut command = self.command(&path, Some(identity));
+        let mut command = self.command(&path, Some(identity), unlocked);
         command.args(["export", "--format", "json", "--if-missing", "error"]);
         command.args(&names).args(checks.values());
         let output = Self::run(
@@ -966,18 +986,97 @@ fn save<T>(
     keys: &[&PrivateKey],
     f: impl FnOnce(&mut Vault, &mut Vec<crate::gpg::Changed>) -> Result<T>,
 ) -> Result<(T, Refreshed)> {
+    save_from(p, None, keys, f)
+}
+
+/// `save`, of the working vault only if its ciphertext still has the digest
+/// `expect` (when given): nothing changed it since.
+fn save_from<T>(
+    p: &Paths,
+    expect: Option<[u8; 32]>,
+    keys: &[&PrivateKey],
+    f: impl FnOnce(&mut Vault, &mut Vec<crate::gpg::Changed>) -> Result<T>,
+) -> Result<(T, Refreshed)> {
     let _lock = p.lock_repo()?;
     let path = working(p)?;
-    let (_, mut snapshot) = snapshot_file(&path)?;
+    let (before, mut snapshot) = snapshot_file(&path)?;
     forget();
+    if let Some(expect) = expect {
+        ensure!(
+            digest(&before) == expect,
+            Exit::conflict("the vault changed since; there is nothing to undo")
+        );
+    }
     let mut changed = Vec::new();
     let out = f(&mut snapshot.vault, &mut changed)?;
     snapshot.vault.schema();
     snapshot.vault.revision = snapshot.vault.next_revision()?;
     let sealed = seal(&snapshot)?;
     atomic_write(&path, sealed.as_bytes(), true)?;
-    let refreshed = follow(p, &snapshot.vault, digest(sealed.as_bytes()), keys, changed);
+    let after = digest(sealed.as_bytes());
+    SAVES.with(|saves| {
+        if let Some(saves) = saves.borrow_mut().as_mut() {
+            saves.push(Saved {
+                before: before.to_vec(),
+                after,
+            });
+        }
+    });
+    let refreshed = follow(p, &snapshot.vault, after, keys, changed);
     Ok((out, refreshed))
+}
+
+/// One save, as the editor records it to undo it: the encrypted vault
+/// before (ciphertext only; nothing secret), and the digest of the one it
+/// wrote.
+pub(crate) struct Saved {
+    pub(crate) before: Vec<u8>,
+    pub(crate) after: [u8; 32],
+}
+
+thread_local! {
+    static SAVES: std::cell::RefCell<Option<Vec<Saved>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Starts recording the saves of this thread (the editor's undo); `take_saves`
+/// returns them and stops.
+pub(crate) fn record_saves() {
+    SAVES.with(|saves| *saves.borrow_mut() = Some(Vec::new()));
+}
+
+pub(crate) fn take_saves() -> Vec<Saved> {
+    SAVES.with(|saves| saves.borrow_mut().take().unwrap_or_default())
+}
+
+/// Puts back the entries of an earlier version (the editor's undo): its SSH
+/// configuration, SSH keys and OpenPGP keys, from `before`, the ciphertext
+/// of that version, as the next revision (sync keys and the age recipient
+/// stay). Refuses (exit code 4) unless the working vault is still the one
+/// with digest `after`. An unlocked agent follows, like after every save.
+pub(crate) fn restore(p: &Paths, before: &[u8], after: [u8; 32]) -> Result<Refreshed> {
+    let old = open_all(&[before])?.remove(0);
+    let ((), refreshed) = save_from(p, Some(after), &[], |vault, changed| {
+        ensure!(
+            vault.recipient == old.recipient,
+            Exit::conflict("the vault was re-encrypted since; there is nothing to undo")
+        );
+        let labels: BTreeSet<String> = vault.gpg.keys().chain(old.gpg.keys()).cloned().collect();
+        for label in labels {
+            let same = match (vault.gpg.get(&label), old.gpg.get(&label)) {
+                (Some(now), Some(then)) => now.same(then),
+                _ => false,
+            };
+            if !same {
+                changed.push(crate::gpg::Changed::new(&label, None));
+            }
+        }
+        vault.config.clone_from(&old.config);
+        vault.keys.clone_from(&old.keys);
+        vault.gpg.clone_from(&old.gpg);
+        vault.legacy_providers.clone_from(&old.legacy_providers);
+        Ok(())
+    })?;
+    Ok(refreshed)
 }
 
 /// Brings an unlocked agent and this machine's OpenPGP certificate cache up
@@ -1482,19 +1581,12 @@ impl Vault {
 
     /// Whether the SSH configuration names `alias` on a Host line.
     pub fn defines(&self, alias: &str) -> bool {
-        crate::config::aliases(&self.config)
-            .iter()
-            .any(|defined| defined.eq_ignore_ascii_case(alias))
+        Known::defines(self, alias)
     }
 
     /// Fails with exit code 5 unless the configuration defines every alias.
     pub(crate) fn check_defined(&self, hosts: &[String]) -> Result<()> {
-        if let Some(host) = hosts.iter().find(|host| !self.defines(host)) {
-            bail!(Exit::not_found(format!(
-                "no Host line names {host}; add it first with `kw host add {host}`"
-            )));
-        }
-        Ok(())
+        Known::check_defined(self, hosts)
     }
 
     /// Adds a key under a new label, linked to `hosts` (which must be defined).
@@ -1584,22 +1676,6 @@ impl Vault {
             });
         }
         dropped
-    }
-
-    /// After the configuration was replaced by an editor (it was `before`):
-    /// links follow the hosts `renamed` (old alias, new alias, in the order
-    /// they were made), and links to aliases the configuration no longer
-    /// defines go, so every link still names a Host line. Links an older
-    /// vault left dangling stay.
-    pub(crate) fn follow_config(&mut self, before: &str, renamed: &[(String, String)]) {
-        for (old, new) in renamed {
-            self.rename_links(old, new);
-        }
-        // A rename target the draft dropped again (renamed then removed).
-        for (_, new) in renamed {
-            self.drop_links(new);
-        }
-        self.drop_removed_links(before);
     }
 
     /// Drops links to an alias the configuration no longer defines. Returns
@@ -1758,6 +1834,47 @@ impl Vault {
     }
 }
 
+/// What the checks before a change look at: the vault's SSH configuration
+/// and its SSH key labels. The vault itself, or the editor's public view of
+/// it (which holds no secret), so both check alike.
+pub(crate) trait Known {
+    fn config_text(&self) -> &str;
+    fn has_key(&self, label: &str) -> bool;
+    /// The label of the SSH key with this fingerprint, if there is one.
+    fn key_labelled(&self, fingerprint: &str) -> Option<String>;
+
+    /// Whether the SSH configuration names `alias` on a Host line.
+    fn defines(&self, alias: &str) -> bool {
+        crate::config::aliases(self.config_text())
+            .iter()
+            .any(|defined| defined.eq_ignore_ascii_case(alias))
+    }
+
+    /// Fails with exit code 5 unless the configuration defines every alias.
+    fn check_defined(&self, hosts: &[String]) -> Result<()> {
+        if let Some(host) = hosts.iter().find(|host| !self.defines(host)) {
+            bail!(Exit::not_found(format!(
+                "no Host line names {host}; add it first with `kw host add {host}`"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Known for Vault {
+    fn config_text(&self) -> &str {
+        &self.config
+    }
+
+    fn has_key(&self, label: &str) -> bool {
+        self.keys.contains_key(label)
+    }
+
+    fn key_labelled(&self, fingerprint: &str) -> Option<String> {
+        self.key_by_fingerprint(fingerprint).map(|key| key.label)
+    }
+}
+
 /// Where a key's private half is, as `vault export --plaintext` shows it.
 pub(crate) enum PrivateView<'a> {
     /// Encrypted in the vault: the OpenSSH private key.
@@ -1892,8 +2009,8 @@ pub(crate) fn suggest_label(source: &str) -> Option<String> {
 }
 
 /// `base` (a valid label), or base-2, base-3… if a key or `taken` has it.
-pub(crate) fn free_label(vault: &Vault, base: &str, taken: &[String]) -> String {
-    let used = |label: &str| vault.has_label(label) || taken.iter().any(|t| t == label);
+pub(crate) fn free_label(vault: &impl Known, base: &str, taken: &[String]) -> String {
+    let used = |label: &str| vault.has_key(label) || taken.iter().any(|t| t == label);
     if !used(base) {
         return base.to_owned();
     }
@@ -2815,7 +2932,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_renames_and_removals_keep_links_valid() {
+    fn renames_and_removals_keep_links_valid() {
         use ssh_key::rand_core::OsRng;
         let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
         let mut snapshot = example(x25519::Identity::generate().to_public());
@@ -2832,12 +2949,10 @@ mod tests {
         .unwrap();
         v.insert_key("b", &random(), Storage::Age, None, &["db".into()])
             .unwrap();
-        // web became www, db became tmp and then went, gone went.
+        // web became www (a rename moves its links), db and gone went.
         v.config = "Host www\n".into();
-        v.follow_config(
-            &before,
-            &[("web".into(), "www".into()), ("db".into(), "tmp".into())],
-        );
+        v.rename_links("web", "www");
+        v.drop_removed_links(&before);
         assert_eq!(v.keys["a"].hosts, ["www"]);
         assert!(v.keys["b"].hosts.is_empty());
     }

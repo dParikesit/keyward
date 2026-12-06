@@ -302,7 +302,7 @@ fn proceed(ui: &Ui, yes: bool, question: &str, action: &str) -> Result<()> {
 }
 
 /// `text` with a capital first letter, to start a sentence.
-fn capital(text: &str) -> String {
+pub(crate) fn capital(text: &str) -> String {
     let mut chars = text.chars();
     chars
         .next()
@@ -311,7 +311,7 @@ fn capital(text: &str) -> String {
 }
 
 /// Changes as indented lines, at most `max` of them.
-fn change_lines(changes: &[Change], max: usize) -> String {
+pub(crate) fn change_lines(changes: &[Change], max: usize) -> String {
     let mut text = String::new();
     for change in changes.iter().take(max) {
         text.push_str(&format!("  {change}\n"));
@@ -891,7 +891,7 @@ fn clone(p: &Paths, ui: &Ui, url: Option<String>, age_key_file: Option<PathBuf>)
 // ---------------------------------------------------------------------------
 // status
 
-fn show_status(out: &mut dyn Write, status: &sync::Status) -> io::Result<()> {
+pub(crate) fn show_status(out: &mut dyn Write, status: &sync::Status) -> io::Result<()> {
     writeln!(
         out,
         "Vault:   v{} in {}",
@@ -965,34 +965,87 @@ fn show_status(out: &mut dyn Write, status: &sync::Status) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // push and pull
 
+/// The warnings `vault push` shows about a plan before it asks: the remote
+/// loses older history, was rolled back, or holds another vault.
+pub(crate) fn push_warnings(plan: &sync::PushPlan) -> Vec<String> {
+    let name = sync::remote_name(&plan.url);
+    let mut warnings = Vec::new();
+    if plan.history {
+        warnings.push(format!(
+            "⚠ {} keeps only the latest version from now on: this push replaces the older \
+             history of {} with a single commit. Older versions may stay reachable by their \
+             commit hash on {name} and in existing clones.",
+            capital(name),
+            visible(&plan.url)
+        ));
+    }
+    if let (Some(seen), Some(old)) = (plan.rollback, plan.replaces) {
+        warnings.push(format!(
+            "⚠ {} holds v{old}, older than v{seen}, which this machine has seen: it was rolled \
+             back. This push restores a newer version; changes made on top of the rolled-back \
+             one are not merged (they show below as removed or changed).",
+            capital(name)
+        ));
+    }
+    if plan.foreign {
+        warnings.push(format!(
+            "⚠ {} holds a vault without this vault's sync key: it was not saved with this \
+             vault's age key (a forgery, or another vault). This push replaces it.",
+            capital(name)
+        ));
+    }
+    warnings
+}
+
+/// What `vault push` asks about: "Replace GitHub v13 with v14:" and the
+/// changes.
+pub(crate) fn push_summary(plan: &sync::PushPlan) -> String {
+    let name = sync::remote_name(&plan.url);
+    let summary = match plan.replaces {
+        Some(old) => format!("Replace {name} v{old} with v{}:", plan.revision),
+        None => format!(
+            "Publish v{} to {name} (it holds no vault yet):",
+            plan.revision
+        ),
+    };
+    let mut text = format!("{summary}\n");
+    text.push_str(&change_lines(&plan.changes, 30));
+    if plan.changes.is_empty() {
+        text.push_str("  (no changes to the entries)\n");
+    }
+    text
+}
+
+/// What `vault push` reports when it is done (`asked`: the changes were
+/// shown before, so they are not repeated).
+pub(crate) fn pushed_lines(pushed: &sync::Pushed, name: &str, asked: bool) -> String {
+    if !pushed.pushed {
+        return format!(
+            "{} already holds v{}; nothing to push\n",
+            capital(name),
+            pushed.revision
+        );
+    }
+    let mut text = match pushed.replaced {
+        Some(old) => format!(
+            "✓ Pushed v{} to {name}, replacing v{old}\n",
+            pushed.revision
+        ),
+        None => format!("✓ Pushed v{} to {name}\n", pushed.revision),
+    };
+    if !asked {
+        text.push_str(&change_lines(&pushed.changes, 30));
+    }
+    text
+}
+
 fn push(p: &Paths, ui: &Ui, yes: bool, replace_unverified: bool) -> Result<()> {
     // Asking shows the changes; the result then need not repeat them.
     let mut asked = false;
     let pushed = sync::push(p, |plan| {
         let name = sync::remote_name(&plan.url);
-        if plan.history {
-            eprintln!(
-                "⚠ {} keeps only the latest version from now on: this push replaces the \
-                 older history of {} with a single commit. Older versions may stay reachable \
-                 by their commit hash on {name} and in existing clones.",
-                capital(name),
-                visible(&plan.url)
-            );
-        }
-        if let (Some(seen), Some(old)) = (plan.rollback, plan.replaces) {
-            eprintln!(
-                "⚠ {} holds v{old}, older than v{seen}, which this machine has seen: it was \
-                 rolled back. This push restores a newer version; changes made on top of the \
-                 rolled-back one are not merged (they show below as removed or changed).",
-                capital(name)
-            );
-        }
-        if plan.foreign {
-            eprintln!(
-                "⚠ {} holds a vault without this vault's sync key: it was not saved with this \
-                 vault's age key (a forgery, or another vault). This push replaces it.",
-                capital(name)
-            );
+        for warning in push_warnings(plan) {
+            eprintln!("{warning}");
         }
         // Replacing a version that is not this vault's takes more than --yes.
         let foreign = plan.foreign && !replace_unverified;
@@ -1004,25 +1057,10 @@ fn push(p: &Paths, ui: &Ui, yes: bool, replace_unverified: bool) -> Result<()> {
         }
         asked = (!yes || foreign) && ui.interactive();
         if asked {
-            let summary = match plan.replaces {
-                Some(old) => format!("Replace {name} v{old} with v{}:", plan.revision),
-                None => format!(
-                    "Publish v{} to {name} (it holds no vault yet):",
-                    plan.revision
-                ),
-            };
-            let mut text = format!("{summary}\n");
-            text.push_str(&change_lines(&plan.changes, 30));
-            if plan.changes.is_empty() {
-                text.push_str("  (no changes to the entries)\n");
-            }
-            eprint!("{text}");
+            eprint!("{}", push_summary(plan));
         }
         if foreign {
-            ui.confirm(
-                false,
-                &format!("replace the vault on {name}, which lacks this vault's sync key"),
-            )
+            ui.confirm(false, &foreign_action(name))
         } else {
             proceed(ui, yes, "Push?", &format!("replace the vault on {name}"))
         }
@@ -1033,27 +1071,14 @@ fn push(p: &Paths, ui: &Ui, yes: bool, replace_unverified: bool) -> Result<()> {
     let url = sync::origin(p)?.unwrap_or_default();
     let name = sync::remote_name(&url);
     ui.emit(&pushed, |out| {
-        if !pushed.pushed {
-            return writeln!(
-                out,
-                "{} already holds v{}; nothing to push",
-                capital(name),
-                pushed.revision
-            );
-        }
-        match pushed.replaced {
-            Some(old) => writeln!(
-                out,
-                "✓ Pushed v{} to {name}, replacing v{old}",
-                pushed.revision
-            )?,
-            None => writeln!(out, "✓ Pushed v{} to {name}", pushed.revision)?,
-        }
-        if asked {
-            return Ok(());
-        }
-        write!(out, "{}", change_lines(&pushed.changes, 30))
+        write!(out, "{}", pushed_lines(&pushed, name, asked))
     })
+}
+
+/// What `vault push` asks before replacing a remote vault without this
+/// vault's sync key.
+pub(crate) fn foreign_action(name: &str) -> String {
+    format!("replace the vault on {name}, which lacks this vault's sync key")
 }
 
 /// Opens both versions of a configuration entry in the editor.
@@ -1124,33 +1149,38 @@ fn pull(p: &Paths, ui: &Ui, prefer: Option<Prefer>, identity: Option<&Path>) -> 
     }
     let url = sync::origin(p)?.unwrap_or_default();
     let name = sync::remote_name(&url);
-    ui.emit(&pulled, |out| match pulled.result {
-        "merged" => {
-            writeln!(
-                out,
-                "✓ Merged as v{}. Run `kw vault push` to publish it.",
-                pulled.revision
-            )?;
-            write!(out, "{}", change_lines(&pulled.changes, 30))?;
-            super::pubkey::report_agent(ui, out, &pulled.agent, None)
+    ui.emit(&pulled, |out| {
+        write!(out, "{}", pulled_lines(&pulled, name))?;
+        if matches!(pulled.result, "merged" | "updated") {
+            super::pubkey::report_agent(ui, out, &pulled.agent, None)?;
         }
-        "updated" => {
-            writeln!(out, "✓ Updated to v{} from {name}", pulled.revision)?;
-            write!(out, "{}", change_lines(&pulled.changes, 30))?;
-            super::pubkey::report_agent(ui, out, &pulled.agent, None)
-        }
-        _ if pulled.unpushed => writeln!(
-            out,
+        Ok(())
+    })
+}
+
+/// What `vault pull` reports when it is done (without the agent's line).
+pub(crate) fn pulled_lines(pulled: &sync::Pulled, name: &str) -> String {
+    match pulled.result {
+        "merged" => format!(
+            "✓ Merged as v{}. Run `kw vault push` to publish it.\n{}",
+            pulled.revision,
+            change_lines(&pulled.changes, 30)
+        ),
+        "updated" => format!(
+            "✓ Updated to v{} from {name}\n{}",
+            pulled.revision,
+            change_lines(&pulled.changes, 30)
+        ),
+        _ if pulled.unpushed => format!(
             "Already up to date with {name} (v{}); your changes (v{}) are not pushed yet: run \
-             `kw vault push`",
+             `kw vault push`\n",
             pulled.remote_revision, pulled.revision
         ),
-        _ => writeln!(
-            out,
-            "Already up to date with {name} (v{})",
+        _ => format!(
+            "Already up to date with {name} (v{})\n",
             pulled.remote_revision
         ),
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,7 +1203,7 @@ fn export_encrypted(p: &Paths, ui: &Ui, file: Option<PathBuf>) -> Result<()> {
 }
 
 /// A plaintext export goes to a new file outside the vault's repository.
-fn plaintext_target(p: &Paths, file: &Path) -> Result<PathBuf> {
+pub(crate) fn plaintext_target(p: &Paths, file: &Path) -> Result<PathBuf> {
     let target = std::path::absolute(file)?;
     let parent = target
         .parent()
@@ -1265,30 +1295,38 @@ fn export_plaintext(
     })
 }
 
+/// What `vault import` asks before it replaces the vault.
+pub(crate) const IMPORT_ACTION: &str = "replace the current vault with this backup";
+
+/// How a backup differs from the current vault, as `vault import` shows it.
+pub(crate) fn import_summary(info: &vault::Imported) -> String {
+    let mut text = match (&info.unreadable, info.replaced) {
+        (Some(why), _) => {
+            format!("The current vault could not be opened ({why}); it cannot be compared.\n")
+        }
+        (None, Some(current)) if info.changes.is_empty() => format!(
+            "The backup (v{}) has the same entries as the current vault (v{current}).\n",
+            info.revision
+        ),
+        (None, Some(current)) => format!(
+            "The backup (v{}) differs from the current vault (v{current}):\n",
+            info.revision
+        ),
+        (None, None) => String::new(),
+    };
+    if info.unreadable.is_none() {
+        text.push_str(&change_lines(&info.changes, 50));
+    }
+    text
+}
+
 fn import(p: &Paths, ui: &Ui, file: Option<PathBuf>, yes: bool) -> Result<()> {
     let file = ui.path(file, "<FILE>", "Encrypted vault file", None)?;
     let imported = vault::import(p, &file, |info| {
         if ui.interactive() && !yes {
-            let mut text = match (&info.unreadable, info.replaced) {
-                (Some(why), _) => format!(
-                    "The current vault could not be opened ({why}); it cannot be compared.\n"
-                ),
-                (None, Some(current)) if info.changes.is_empty() => format!(
-                    "The backup (v{}) has the same entries as the current vault (v{current}).\n",
-                    info.revision
-                ),
-                (None, Some(current)) => format!(
-                    "The backup (v{}) differs from the current vault (v{current}):\n",
-                    info.revision
-                ),
-                (None, None) => String::new(),
-            };
-            if info.unreadable.is_none() {
-                text.push_str(&change_lines(&info.changes, 50));
-            }
-            eprint!("{text}");
+            eprint!("{}", import_summary(info));
         }
-        ui.confirm(yes, "replace the current vault with this backup")
+        ui.confirm(yes, IMPORT_ACTION)
     })?;
     #[derive(Serialize)]
     struct Imported<'a> {

@@ -278,7 +278,7 @@ fn line(out: &mut dyn Write, key: &Info) -> std::io::Result<()> {
     )
 }
 
-fn subkey_line(out: &mut dyn Write, sub: &gpg::Subkey) -> std::io::Result<()> {
+pub(crate) fn subkey_line(out: &mut dyn Write, sub: &gpg::Subkey) -> std::io::Result<()> {
     let mut notes = vec![if sub.signing { "signing" } else { "other use" }];
     if sub.revoked {
         notes.push("revoked");
@@ -516,13 +516,7 @@ pub fn run(p: &Paths, ui: &Ui, command: GpgCommand) -> Result<()> {
             let label = choose(p, ui, label, "<LABEL>", "OpenPGP key to revoke", false)?;
             let mut ask = asker(ui, &passphrase, "OpenPGP primary key passphrase: ");
             let revoked = gpg::revoke(p, &label, &mut ask, |key| {
-                ui.confirm(
-                    yes.yes,
-                    &format!(
-                        "revoke OpenPGP key {} ({}) for good; this cannot be undone",
-                        key.label, key.fingerprint
-                    ),
-                )
+                ui.confirm(yes.yes, &revoke_action(key))
             })?;
             #[derive(Serialize)]
             struct Revoked<'a> {
@@ -607,7 +601,7 @@ struct New {
     input: PassphraseArgs,
 }
 
-fn git_config(key: &str) -> Option<String> {
+pub(crate) fn git_config(key: &str) -> Option<String> {
     let out = Command::new("git")
         .args(["config", "--get", key])
         .output()
@@ -617,7 +611,7 @@ fn git_config(key: &str) -> Option<String> {
 }
 
 /// A label suggested by an email address: its local part.
-fn label_from(email: &str, taken: &[String]) -> Option<String> {
+pub(crate) fn label_from(email: &str, taken: &[String]) -> Option<String> {
     let local = email.split('@').next()?;
     let label: String = local
         .chars()
@@ -707,24 +701,53 @@ fn new(p: &Paths, ui: &Ui, args: New) -> Result<()> {
         },
     )?;
     drop(passphrase);
-    ui.emit(&info, |out| {
-        writeln!(out, "Created OpenPGP key {}", info.label)?;
-        writeln!(out, "  Primary:   {} (certifies only)", info.fingerprint)?;
-        if let Some(signer) = &info.signing_key {
-            writeln!(out, "  ★ Signing: {signer}")?;
-        }
-        writeln!(out, "  User ID:   {}", visible(&info.user_ids.join(", ")))?;
-        writeln!(out, "  Expiry:    {}", info.expiry_text())?;
-        writeln!(
-            out,
-            "  A revocation certificate is kept in the vault (kw gpg revoke {}).",
-            info.label
-        )
-    })?;
+    ui.emit(&info, |out| write!(out, "{}", created(&info)))?;
     if interactive && !ui.json() {
         next_steps(p, ui, &info)?;
     }
     Ok(())
+}
+
+/// What `kw gpg new` reports.
+pub(crate) fn created(info: &Info) -> String {
+    let mut text = format!("Created OpenPGP key {}\n", info.label);
+    text.push_str(&format!(
+        "  Primary:   {} (certifies only)\n",
+        info.fingerprint
+    ));
+    if let Some(signer) = &info.signing_key {
+        text.push_str(&format!("  ★ Signing: {signer}\n"));
+    }
+    text.push_str(&format!(
+        "  User ID:   {}\n",
+        visible(&info.user_ids.join(", "))
+    ));
+    text.push_str(&format!("  Expiry:    {}\n", info.expiry_text()));
+    text.push_str(&format!(
+        "  A revocation certificate is kept in the vault (kw gpg revoke {}).\n",
+        info.label
+    ));
+    text
+}
+
+/// What `kw gpg subkey …` asks before revoking a subkey.
+pub(crate) fn subkey_revoke_action(label: &str, fingerprint: &str, compromised: bool) -> String {
+    if compromised {
+        format!(
+            "revoke subkey {fingerprint} of {label} as compromised; git will reject every \
+             signature it made"
+        )
+    } else {
+        format!("revoke subkey {fingerprint} of {label}")
+    }
+}
+
+/// What `kw gpg revoke` asks first.
+pub(crate) fn revoke_action(key: &Info) -> String {
+    format!(
+        "revoke OpenPGP key {} ({}) for good; this cannot be undone",
+        key.label, key.fingerprint
+    )
 }
 
 fn new_passphrase(ui: &Ui) -> Result<Zeroizing<String>> {
@@ -855,15 +878,7 @@ fn subkey(p: &Paths, ui: &Ui, command: SubkeyCommand) -> Result<()> {
             let subkey = pick_subkey(p, ui, &label, subkey, false)?;
             let mut ask = asker(ui, &passphrase, "OpenPGP primary key passphrase: ");
             let key = gpg::subkey_revoke(p, &label, &subkey, compromised, &mut ask, |fp| {
-                let action = if compromised {
-                    format!(
-                        "revoke subkey {fp} of {label} as compromised; git will reject every \
-                         signature it made"
-                    )
-                } else {
-                    format!("revoke subkey {fp} of {label}")
-                };
-                ui.confirm(yes.yes, &action)
+                ui.confirm(yes.yes, &subkey_revoke_action(&label, fp, compromised))
             })?;
             ui.emit(&key, |out| {
                 summary(out, &format!("Revoked subkey {subkey} of {label}"), &key)

@@ -100,24 +100,34 @@ pub(crate) fn ssh_copy_id(host: &Host, refreshed: &Refreshed) -> Option<Vec<OsSt
     Some(args)
 }
 
-enum Step {
+/// Something to do with a public key.
+pub(crate) enum Step {
     Copy(PathBuf, &'static [&'static str]),
     CopyId(Vec<OsString>),
     GitHub(PathBuf),
 }
 
-/// In a terminal (and without --json), offers what to do with the public
-/// key until the user picks Done: copy it, install it with ssh-copy-id
-/// (`copy_id` from `ssh_copy_id`), add it to GitHub (`github`).
-pub(crate) fn next_steps(
-    ui: &Ui,
-    key: &KeyInfo,
-    copy_id: Option<Vec<OsString>>,
-    github: bool,
-) -> Result<()> {
-    if !ui.interactive() || ui.json() {
-        return Ok(());
+impl Step {
+    /// What it says when it worked.
+    pub(crate) fn done(&self) -> &'static str {
+        match self {
+            Step::Copy(..) => "Public key copied to the clipboard",
+            Step::CopyId(_) => "Public key installed with ssh-copy-id",
+            Step::GitHub(_) => "Public key added to GitHub",
+        }
     }
+
+    /// Whether it may ask something on the terminal (ssh-copy-id logs in
+    /// to the server, which can ask for a password).
+    pub(crate) fn needs_terminal(&self) -> bool {
+        matches!(self, Step::CopyId(_))
+    }
+}
+
+/// What can be done with a public key here: copy it (a clipboard program
+/// is installed), install it with ssh-copy-id (`copy_id` from
+/// `ssh_copy_id`), add it to GitHub (`github`, and gh is installed).
+pub(crate) fn steps(copy_id: Option<Vec<OsString>>, github: bool) -> Vec<(Choice, Step)> {
     let mut steps = Vec::new();
     if let Some((path, args)) = clipboard() {
         let name = path
@@ -145,6 +155,22 @@ pub(crate) fn next_steps(
             Step::GitHub(gh),
         ));
     }
+    steps
+}
+
+/// In a terminal (and without --json), offers what to do with the public
+/// key until the user picks Done: copy it, install it with ssh-copy-id
+/// (`copy_id` from `ssh_copy_id`), add it to GitHub (`github`).
+pub(crate) fn next_steps(
+    ui: &Ui,
+    key: &KeyInfo,
+    copy_id: Option<Vec<OsString>>,
+    github: bool,
+) -> Result<()> {
+    if !ui.interactive() || ui.json() {
+        return Ok(());
+    }
+    let mut steps = steps(copy_id, github);
     while !steps.is_empty() {
         let mut choices: Vec<_> = steps
             .iter()
@@ -156,15 +182,8 @@ pub(crate) fn next_steps(
             break;
         }
         let (choice, step) = steps.remove(pick);
-        match run(&step, key) {
-            Ok(()) => println!(
-                "✓ {}",
-                match step {
-                    Step::Copy(..) => "Public key copied to the clipboard",
-                    Step::CopyId(_) => "Public key installed with ssh-copy-id",
-                    Step::GitHub(_) => "Public key added to GitHub",
-                }
-            ),
+        match run(&step, key, true) {
+            Ok(()) => println!("✓ {}", step.done()),
             Err(e) => eprintln!("warning: {}: {e:#}", choice.value),
         }
     }
@@ -187,21 +206,44 @@ fn public_file(key: &KeyInfo) -> Result<(tempfile::TempDir, PathBuf)> {
     Ok((dir, path))
 }
 
-fn status(command: &mut Command, what: &str) -> Result<()> {
-    let status = command
-        .status()
+/// Runs `command`: on the terminal (`terminal`), else with its output
+/// collected, so that a full-screen interface stays intact; what it said
+/// goes into the error.
+fn status(command: &mut Command, what: &str, terminal: bool) -> Result<()> {
+    if terminal {
+        let status = command
+            .status()
+            .with_context(|| format!("could not run {what}"))?;
+        ensure!(status.success(), "{what} failed ({status})");
+        return Ok(());
+    }
+    let out = command
+        .stdin(Stdio::null())
+        .output()
         .with_context(|| format!("could not run {what}"))?;
-    ensure!(status.success(), "{what} failed ({status})");
+    ensure!(
+        out.status.success(),
+        "{what} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(())
 }
 
-fn run(step: &Step, key: &KeyInfo) -> Result<()> {
+/// Does `step` for `key`. With `terminal`, the program may use the terminal
+/// (as the CLI runs it); without, its output is collected.
+pub(crate) fn run(step: &Step, key: &KeyInfo, terminal: bool) -> Result<()> {
     match step {
         Step::Copy(path, args) => {
             let mut child = Command::new(path)
                 .args(*args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
+                .stderr(if terminal {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                })
                 .spawn()
                 .with_context(|| format!("could not run {}", path.display()))?;
             child
@@ -221,6 +263,7 @@ fn run(step: &Step, key: &KeyInfo) -> Result<()> {
                     .arg(&file)
                     .args(args),
                 "ssh-copy-id",
+                terminal,
             )
         }
         Step::GitHub(gh) => {
@@ -231,6 +274,7 @@ fn run(step: &Step, key: &KeyInfo) -> Result<()> {
                     .arg(&file)
                     .args(["--title", &key.label]),
                 "gh ssh-key add",
+                terminal,
             )
         }
     }

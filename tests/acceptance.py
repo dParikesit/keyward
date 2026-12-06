@@ -196,7 +196,7 @@ def agent_packet(sock, request):
 
 
 def edit_alias(env):
-    """Drive the actual Ratatui form through a PTY; do not use an $EDITOR file."""
+    """Drive the actual Ratatui editor through a PTY; do not use an $EDITOR file."""
     pid, term = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
@@ -204,9 +204,20 @@ def edit_alias(env):
     display = bytearray()
     sent = False
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            if not select.select([term], [], [], .2)[0]:
+            if not select.select([term], [], [], .3)[0]:
+                if not sent and b"quit" in display:
+                    # Drawn and waiting. An offer to unlock the agent closes
+                    # with Esc, sent alone so that it is not read as Alt.
+                    if b"unlock it now" in display:
+                        os.write(term, b"\x1b")
+                        time.sleep(.5)
+                    # Filter to the host and keep the filter; open its edit
+                    # form; replace the alias; save; quit.
+                    os.write(term, b"/keyward-example-hidden\r\r\x15keyward-example-hidden-edited"
+                                   b"\x13q")
+                    sent = True
                 continue
             try:
                 chunk = os.read(term, 16384)
@@ -217,10 +228,6 @@ def edit_alias(env):
             if not chunk:
                 break
             display += chunk
-            if not sent and b"Navigate" in display:
-                # Down past the preamble; edit the Host field. Stage, save, quit.
-                os.write(term, b"\x1b[Be-edited\x13\x13q")
-                sent = True
         else:
             raise AssertionError("TUI did not finish the edit")
         assert sent and os.waitpid(pid, 0)[1] == 0, "TUI failed to save"

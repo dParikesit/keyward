@@ -280,6 +280,12 @@ fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 /// The alias's own Host block (the first, if several), with its settings.
 pub fn host(config: &str, alias: &str, keys: &[KeyInfo]) -> Option<Host> {
     let (index, block) = own_blocks(config, alias).into_iter().next()?;
+    Some(host_of(config, index, &block, keys))
+}
+
+/// A block's own text: without the comment lines at its end that describe
+/// the next block, and without blank lines at its end.
+fn own_text<'a>(config: &'a str, block: &Block) -> &'a str {
     let text = block.text(config);
     let own = &text[..attached_comments(text)];
     let blank_end: usize = own
@@ -288,9 +294,14 @@ pub fn host(config: &str, alias: &str, keys: &[KeyInfo]) -> Option<Host> {
         .take_while(|line| blank_line(line))
         .map(str::len)
         .sum();
-    let own = &own[..own.len() - blank_end];
-    let name = patterns(config, &block)[0].to_owned();
-    Some(Host {
+    &own[..own.len() - blank_end]
+}
+
+/// The host a Host block with one pattern defines (entry `index`).
+fn host_of(config: &str, index: usize, block: &Block, keys: &[KeyInfo]) -> Host {
+    let own = own_text(config, block);
+    let name = patterns(config, block)[0].to_owned();
+    Host {
         hostname: value(own, "HostName").map(str::to_owned),
         user: value(own, "User").map(str::to_owned),
         port: value(own, "Port").and_then(|p| p.parse().ok()),
@@ -303,7 +314,111 @@ pub fn host(config: &str, alias: &str, keys: &[KeyInfo]) -> Option<Host> {
             .collect(),
         text: String::from_utf8_lossy(&crate::source::to_bytes(own)).into_owned(),
         name,
-    })
+    }
+}
+
+/// One entry of the configuration as the editor lists it.
+pub(crate) struct View {
+    /// Its index among the entries (`host list` numbers from 1).
+    pub(crate) index: usize,
+    /// global, host or match.
+    pub(crate) kind: &'static str,
+    /// The arguments of its Host or Match line, as written (visible).
+    pub(crate) header: String,
+    /// The Host patterns; empty for the others.
+    pub(crate) patterns: Vec<String>,
+    /// Its own text: without the comment lines at its end that describe the
+    /// next entry, and the blank lines before them.
+    pub(crate) text: String,
+    /// What a raw edit replaces: its text up to the comment lines that
+    /// describe the next entry (as `host edit --raw` opens it).
+    pub(crate) raw: String,
+    /// The comment lines directly above it, which describe it.
+    pub(crate) comment: Vec<String>,
+    /// Its settings after the header, as (keyword, value), visible.
+    pub(crate) options: Vec<(String, String)>,
+    /// For a Host line with one literal alias: that host.
+    pub(crate) host: Option<Host>,
+}
+
+/// Every entry of the configuration, in source order.
+pub(crate) fn views(config: &str, keys: &[KeyInfo]) -> Vec<View> {
+    let blocks = blocks(config);
+    let mut views = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let own = own_text(config, block);
+        let comment = match index.checked_sub(1) {
+            Some(previous) => {
+                let text = blocks[previous].text(config);
+                text[attached_comments(text)..]
+                    .lines()
+                    .map(|line| visible(line.trim_end_matches('\r')))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let skip = usize::from(block.kind != Kind::Global);
+        let options = own
+            .split_inclusive('\n')
+            .skip(skip)
+            .filter_map(|line| {
+                let d = directive(line)?;
+                Some((visible(&d.name), visible(&line[d.value])))
+            })
+            .collect();
+        let patterns: Vec<String> = patterns(config, block)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let host = (block.kind == Kind::Host && patterns.len() == 1 && literal(&patterns[0]))
+            .then(|| host_of(config, index, block, keys));
+        views.push(View {
+            index,
+            kind: match block.kind {
+                Kind::Global => "global",
+                Kind::Host => "host",
+                Kind::Match => "match",
+            },
+            header: visible(block.header_arg(config)),
+            patterns,
+            text: own.to_owned(),
+            raw: {
+                let text = block.text(config);
+                text[..attached_comments(text)].to_owned()
+            },
+            comment,
+            options,
+            host,
+        });
+    }
+    views
+}
+
+/// Removes entry `index` of any kind (the editor's delete of an entry that
+/// is not a host of its own); comment lines at its end, which describe the
+/// next entry, stay.
+pub(crate) fn remove_entry(config: &mut String, index: usize) -> Result<()> {
+    let block = blocks(config)
+        .get(index)
+        .cloned()
+        .context("the entry is no longer present")?;
+    let text = block.text(config);
+    let mut end = block.range.end;
+    for line in text.split_inclusive('\n').rev() {
+        if !line.trim_start_matches(separator).starts_with('#') {
+            break;
+        }
+        end -= line.len();
+    }
+    config.replace_range(block.range.start..end, "");
+    let eol = eol_of(config);
+    while config.ends_with(&format!("{eol}{eol}")) {
+        config.truncate(config.len() - eol.len());
+    }
+    if config.trim_matches(separator).is_empty() {
+        config.clear();
+    }
+    Ok(())
 }
 
 /// Where the comment lines that end a block, directly above the next one,
@@ -617,6 +732,34 @@ pub fn replace_raw(config: &mut String, index: usize, raw: &str) -> Result<()> {
             "the edited text must be exactly one entry, starting with its Host (or Match) line"
         )
     );
+    put_entry(config, &block, raw);
+    Ok(())
+}
+
+/// Replaces entry `index` of any kind with edited text (the editor's raw
+/// edit): the global preamble with settings only, any other entry as
+/// `replace_raw` does. Comments attached to the next entry stay.
+pub(crate) fn replace_entry(config: &mut String, index: usize, raw: &str) -> Result<()> {
+    let block = blocks(config)
+        .get(index)
+        .cloned()
+        .context("the entry is no longer present")?;
+    if block.kind != Kind::Global {
+        return replace_raw(config, index, raw);
+    }
+    ensure!(
+        blocks(raw).iter().all(|b| b.kind == Kind::Global),
+        Exit::input(
+            "the global settings cannot contain Host or Match lines; add a host with n, or \
+             edit the whole configuration with R"
+        )
+    );
+    put_entry(config, &block, raw);
+    Ok(())
+}
+
+/// Puts `raw` in place of `block`'s own text.
+fn put_entry(config: &mut String, block: &Block, raw: &str) {
     let text = block.text(config);
     let own_end = attached_comments(text);
     let mut raw = raw.to_owned();
@@ -625,7 +768,6 @@ pub fn replace_raw(config: &mut String, index: usize, raw: &str) -> Result<()> {
     }
     let start = block.range.start;
     config.replace_range(start..start + own_end, &raw);
-    Ok(())
 }
 
 /// The host part of each hop of a ProxyJump value, as byte ranges.
@@ -1743,5 +1885,56 @@ mod tests {
         let mut config = "Host a\n  HostName x\n  # my NAS\nHost nas\n".to_owned();
         remove_host(&mut config, "a").unwrap();
         assert_eq!(config, "  # my NAS\nHost nas\n");
+    }
+
+    #[test]
+    fn the_editor_sees_each_entry_with_the_comment_above_it() {
+        let config = "# top\nUser me\n\n# Work jump host\nHost bastion\n    HostName b.example\n    \
+                      Port 2222\n\n# Defaults\nHost *\n    ServerAliveInterval 30\n";
+        let views = views(config, &[]);
+        assert_eq!(views.len(), 3);
+        let global = &views[0];
+        assert_eq!(global.kind, "global");
+        assert_eq!(global.options, [("User".to_owned(), "me".to_owned())]);
+        // "# Work jump host" describes bastion, not the preamble.
+        assert!(!global.text.contains("Work"));
+        let bastion = &views[1];
+        assert_eq!(bastion.comment, ["# Work jump host"]);
+        assert_eq!(bastion.host.as_ref().unwrap().port, Some(2222));
+        assert_eq!(
+            bastion.options,
+            [
+                ("HostName".to_owned(), "b.example".to_owned()),
+                ("Port".to_owned(), "2222".to_owned())
+            ]
+        );
+        // What a raw edit replaces keeps the blank line, not "# Defaults".
+        assert!(bastion.raw.ends_with("Port 2222\n\n"));
+        let wildcard = &views[2];
+        assert_eq!(wildcard.comment, ["# Defaults"]);
+        assert!(wildcard.host.is_none());
+        assert_eq!(wildcard.patterns, ["*"]);
+    }
+
+    #[test]
+    fn removing_or_replacing_an_entry_keeps_the_comment_of_the_next() {
+        let config = "User me\nHost a\n    Port 1\n# about b\nHost b\n    Port 2\n";
+        let mut removed = config.to_owned();
+        remove_entry(&mut removed, 1).unwrap();
+        assert_eq!(removed, "User me\n# about b\nHost b\n    Port 2\n");
+        let mut replaced = config.to_owned();
+        replace_entry(&mut replaced, 1, "Host a\n    Port 3\n").unwrap();
+        assert_eq!(
+            replaced,
+            "User me\nHost a\n    Port 3\n# about b\nHost b\n    Port 2\n"
+        );
+        // The preamble takes settings only.
+        let mut global = config.to_owned();
+        assert!(replace_entry(&mut global, 0, "User you\nHost x\n").is_err());
+        replace_entry(&mut global, 0, "User you\n").unwrap();
+        assert!(global.starts_with("User you\nHost a\n"));
+        // Any other entry stays one Host or Match block.
+        assert!(replace_entry(&mut global, 1, "Host a\nHost c\n").is_err());
+        assert!(replace_entry(&mut global, 1, "Port 4\n").is_err());
     }
 }

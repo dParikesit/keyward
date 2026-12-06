@@ -3,27 +3,20 @@
 //! start new blocks; comments and unknown options travel with the block that
 //! contains them. We never run `ssh -G` (which can run `Match exec`).
 
-use crate::{
-    Paths,
-    error::Exit,
-    integration,
-    vault::{self, KeyInfo},
-};
+use crate::{error::Exit, integration, vault::KeyInfo};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use std::{
     borrow::Cow,
     collections::BTreeSet,
     fs::{self, DirBuilder, Metadata, OpenOptions, Permissions},
-    io::{self, ErrorKind, Read, Write},
+    io::{ErrorKind, Read, Write},
     ops::Range,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
-mod editor;
 pub mod hosts;
-pub use editor::tui;
 
 /// One numbered entry of the configuration, as `host list` shows it.
 #[derive(Debug, Serialize)]
@@ -344,7 +337,7 @@ fn append_block(doc: &mut String, block: &str, eol: &str) {
     }
 }
 
-fn move_block(config: &str, from: usize, to: usize) -> Option<String> {
+pub(crate) fn move_block(config: &str, from: usize, to: usize) -> Option<String> {
     let mut blocks = blocks(config);
     if from == to || blocks.get(from)?.kind == Kind::Global || blocks.get(to)?.kind == Kind::Global
     {
@@ -357,135 +350,6 @@ fn move_block(config: &str, from: usize, to: usize) -> Option<String> {
         append_block(&mut doc, block.text(config), line_ending(config));
     }
     Some(doc)
-}
-
-fn replace_block(config: &mut String, index: usize, mut raw: String) -> Result<()> {
-    let current = blocks(config);
-    let block = current.get(index).context("block is no longer present")?;
-    let replacement = blocks(&raw);
-    if block.kind == Kind::Global {
-        ensure!(
-            replacement.iter().all(|b| b.kind == Kind::Global),
-            "edit the full config to add Host or Match blocks to the preamble"
-        );
-    } else {
-        ensure!(
-            replacement.len() == 1 && replacement[0].kind != Kind::Global,
-            "an entry must start with Host or Match and contain exactly one block; use full raw to change the structure"
-        );
-    }
-    if block.range.end < config.len() && !raw.is_empty() && !raw.ends_with('\n') {
-        raw.push_str(line_ending(block.text(config)));
-    }
-    config.replace_range(block.range.clone(), &raw);
-    Ok(())
-}
-
-const FIELDS: [&str; 5] = ["Host", "HostName", "User", "Port", "IdentityFile"];
-
-fn form_values(block: &str) -> [String; FIELDS.len()] {
-    FIELDS.map(|field| {
-        block
-            .split_inclusive('\n')
-            .find(|line| keyword(line).eq_ignore_ascii_case(field))
-            .and_then(|line| directive(line).map(|d| line[d.value].to_owned()))
-            .unwrap_or_default()
-    })
-}
-
-fn apply_form(block: &str, values: [&str; FIELDS.len()], fallback_eol: &str) -> Result<String> {
-    let old = form_values(block);
-    let mut changes = [false; FIELDS.len()];
-    let mut value = values;
-    for (i, field) in FIELDS.into_iter().enumerate() {
-        if value[i] == old[i] {
-            continue;
-        }
-        value[i] = value[i].trim_matches([' ', '\t']);
-        changes[i] = value[i] != old[i];
-        let valid = |v: &str| {
-            !v.is_empty()
-                && !v.starts_with('=')
-                && !v
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || "'\"#\\".contains(c))
-        };
-        if i == 0 {
-            ensure!(
-                !value[i].is_empty()
-                    && value[i]
-                        .split([' ', '\t'])
-                        .filter(|v| !v.is_empty())
-                        .all(valid),
-                "enter one or more simple Host patterns separated by spaces; use raw for quoting"
-            );
-        } else if !value[i].is_empty() {
-            if field == "Port" {
-                ensure!(
-                    value[i].bytes().all(|c| c.is_ascii_digit())
-                        && value[i].parse::<u16>().is_ok_and(|n| n > 0),
-                    "Port must be between 1 and 65535"
-                );
-            } else {
-                ensure!(
-                    valid(value[i]),
-                    "{field} must be a single unquoted value; use raw for quoting"
-                );
-            }
-        }
-    }
-
-    let mut updated = String::with_capacity(block.len());
-    for line in block.split_inclusive('\n') {
-        if let Some((i, d)) = directive(line).and_then(|d| {
-            FIELDS
-                .iter()
-                .position(|key| d.name.eq_ignore_ascii_case(key))
-                .filter(|&i| changes[i])
-                .map(|i| (i, d))
-        }) {
-            if value[i].is_empty() {
-                // Keep indentation, inline comment, and line ending.
-                updated.push_str(&line[..d.key.start]);
-            } else {
-                updated.push_str(&line[..d.value.start]);
-                if d.value.start == d.key.end && d.value.is_empty() {
-                    updated.push(' ');
-                }
-                updated.push_str(value[i]);
-                if d.value.is_empty() && line[d.value.end..].starts_with('#') {
-                    updated.push(' ');
-                }
-            }
-            updated.push_str(&line[d.value.end..]);
-            changes[i] = false;
-        } else {
-            updated.push_str(line);
-        }
-    }
-
-    let header = first_line(&updated);
-    let at = header.len();
-    let terminated = header.ends_with('\n');
-    let eol = if terminated {
-        line_ending(header)
-    } else {
-        fallback_eol
-    };
-    let mut extra = String::new();
-    for (i, field) in FIELDS.into_iter().enumerate().skip(1) {
-        if changes[i] && !value[i].is_empty() {
-            if !terminated {
-                extra.push_str(eol);
-            }
-            extra.push_str(&format!("    {field} {}", value[i]));
-            if terminated {
-                extra.push_str(eol);
-            }
-        }
-    }
-    updated.insert_str(at, &extra);
-    Ok(updated)
 }
 
 pub(crate) const MANAGED_HEADER: &str =
@@ -745,58 +609,6 @@ mod tests {
     }
 
     #[test]
-    fn form_changes_only_first_argument_and_keeps_unmodified_syntax() {
-        let original = "Host = \"test\" # hosts\r\n\
-                        \tHostName\t=  example.org  # inline\r\n\
-                        \tUser 'a # b'\r\n\
-                        \tIdentityFile ~/.ssh/key#1\r\n\
-                        \tIdentityFile ~/.ssh/key2\r\n\
-                        \tUser duplicate\r\n\
-                        \tSomethingUnknown x";
-        let old = form_values(original);
-        assert_eq!(old[2], "'a # b'");
-        assert_eq!(old[4], "~/.ssh/key#1");
-        assert_eq!(
-            apply_form(original, old.each_ref().map(String::as_str), "\n").unwrap(),
-            original
-        );
-        let edited = apply_form(
-            original,
-            [
-                "\"test\"",
-                "new.example.org",
-                "'a # b'",
-                "2200",
-                "~/.ssh/other",
-            ],
-            "\n",
-        )
-        .unwrap();
-        assert_eq!(
-            edited,
-            original
-                .replace("  example.org", "  new.example.org")
-                .replace("~/.ssh/key#1", "~/.ssh/other")
-                .replace("# hosts\r\n", "# hosts\r\n    Port 2200\r\n")
-        );
-        assert!(apply_form(original, ["test", "", "x\nHost *", "", ""], "\n").is_err());
-        assert!(apply_form(original, ["test", "", "", "65536", ""], "\n").is_err());
-    }
-
-    #[test]
-    fn form_preserves_comments_when_clearing_and_can_fill_empty_args() {
-        let original = "Host test\r\n\tHostName # empty\r\n\tUser old # keep\r\nPort= \t\r\n";
-        assert_eq!(
-            apply_form(original, ["test", "example.org", "", "2222", ""], "\n").unwrap(),
-            "Host test\r\n\tHostName example.org # empty\r\n\t # keep\r\nPort=2222 \t\r\n"
-        );
-        assert_eq!(
-            apply_form("Host test", ["test", "example.org", "me", "", ""], "\r\n").unwrap(),
-            "Host test\r\n    HostName example.org\r\n    User me"
-        );
-    }
-
-    #[test]
     fn recognizes_escaped_spaces_before_an_inline_comment() {
         let line = "IdentityFile ~/a\\  # inline\n";
         assert_eq!(&line[directive(line).unwrap().value], "~/a\\ ");
@@ -814,18 +626,6 @@ mod tests {
             move_block(config, 2, 1).unwrap(),
             "User defaults\r\nHost *\r\n\tPort 24\r\nHost work\r\n\tPort 23\r\nMatch all"
         );
-    }
-
-    #[test]
-    fn raw_entry_changes_do_not_spill_into_adjacent_entries() {
-        let original = "User defaults\r\nHost a\r\nHost b\r\nHost c";
-        let mut config = original.to_owned();
-        assert!(replace_block(&mut config, 1, "Host x\nHost y".into()).is_err());
-        assert!(replace_block(&mut config, 1, "# comment\nHost x".into()).is_err());
-        assert!(replace_block(&mut config, 0, "Match all".into()).is_err());
-        assert_eq!(config, original);
-        replace_block(&mut config, 2, "Host bee".into()).unwrap();
-        assert_eq!(config, "User defaults\r\nHost a\r\nHost bee\r\nHost c");
     }
 
     #[test]
