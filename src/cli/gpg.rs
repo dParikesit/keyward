@@ -244,8 +244,14 @@ pub fn run(p: &Paths, ui: &Ui, command: GpgCommand) -> Result<()> {
         } => {
             let label = ui.require(label, "<LABEL>")?;
             if file.is_none() && fnox_secret.is_none() {
-                ui.require(None::<()>, "<FILE> or --fnox-secret <SECRET>")?;
+                let arg = if refresh {
+                    "<FILE>"
+                } else {
+                    "<FILE> or --fnox-secret <SECRET>"
+                };
+                ui.require(None::<()>, arg)?;
             }
+            crate::vault::require(p)?;
             let label = match label {
                 Some(label) => label,
                 None if refresh => choose(p, ui, None, "<LABEL>", "Key to refresh", false)?,
@@ -301,6 +307,7 @@ pub fn run(p: &Paths, ui: &Ui, command: GpgCommand) -> Result<()> {
         } => {
             let key = ui.require(key, "--key <LABEL>")?;
             let file = ui.require(file, "<FILE>")?;
+            crate::vault::require(p)?;
             let key = choose(p, ui, key, "--key <LABEL>", "Signing key", true)?;
             let file = ui.path(file, "<FILE>", "File to sign", None)?;
             sign(p, ui, &key, armor, output, &file, &passphrase)

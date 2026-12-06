@@ -32,7 +32,7 @@ const PASSPHRASE_ATTEMPTS: usize = 3;
 // Stdin or pipe input kept in memory up to this size, then in a deleted file.
 const SPOOL: usize = 8 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     pub(crate) fingerprint: String,
@@ -40,7 +40,7 @@ pub(crate) struct Record {
     source: Source,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
 enum Source {
     Public,
@@ -213,6 +213,7 @@ fn record(p: &Paths, label: &str) -> Result<Record> {
 /// The label's record, and the revision of the vault ciphertext it came from.
 fn pinned(p: &Paths, label: &str) -> Result<(Record, [u8; 32])> {
     let (mut vault, revision) = vault::load_revision(p)?;
+    vault::forget();
     let record = vault.gpg.remove(label).ok_or_else(|| unknown(label))?;
     Ok((record, revision))
 }

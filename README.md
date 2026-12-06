@@ -152,8 +152,8 @@ turn prompts off even then. Without prompts:
   configuration, `vault import` over an existing vault,
   `key import --replace`, `key rm` and `gpg rm`. Without it the command fails
   with exit code 2 and changes nothing;
-* a key passphrase comes from `--passphrase-stdin` or `--passphrase-fd N`
-  (for example `--passphrase-fd 3 3<passphrase-file`). A passphrase-protected
+* a key passphrase is the first line of piped stdin (`--passphrase-stdin`)
+  or of a descriptor (`--passphrase-fd 3 3<passphrase-file`). A passphrase-protected
   age identity is fnox's prompt: it appears whenever stdin and stderr are a
   terminal, except with `--no-input`, `SSHP_NO_INPUT` or `CI`;
 * a locked or stopped agent fails with exit code 3, where a terminal session

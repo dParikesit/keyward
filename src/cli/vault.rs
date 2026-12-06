@@ -89,11 +89,15 @@ struct Commit {
 pub fn run(p: &Paths, ui: &Ui, command: VaultCommand) -> Result<()> {
     match command {
         VaultCommand::Init { recipient, remote } => {
+            // Only read the identity to suggest an answer when asking.
+            let suggested = (recipient.is_none() && ui.interactive())
+                .then(default_recipient)
+                .flatten();
             let recipient = ui.text(
                 recipient,
                 "--recipient <AGE_RECIPIENT>",
                 "Public age recipient (age1…)",
-                default_recipient().as_deref(),
+                suggested.as_deref(),
             )?;
             vault::parse_recipient(&recipient)?;
             vault::init(p, &recipient)?;

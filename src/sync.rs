@@ -863,7 +863,7 @@ pub fn push(p: &Paths) -> Result<String> {
     // Normal Git upload still enforces the fast-forward check if the remote
     // advances after our fetch. A failed transfer leaves the valid local
     // commit available for a later retry.
-    repo.checked(&[
+    let pushed = repo.output(&[
         "push",
         "--no-follow-tags",
         "--recurse-submodules=no",
@@ -871,6 +871,15 @@ pub fn push(p: &Paths) -> Result<String> {
         "origin",
         &format!("{commit}:{}", head.branch),
     ])?;
+    // Rejected as a non-fast-forward: the remote moved since our fetch.
+    let stderr = String::from_utf8_lossy(&pushed.stderr).trim().to_owned();
+    if !pushed.status.success() && stderr.contains("[rejected]") {
+        return Err(anyhow::Error::new(Exit::conflict(
+            "the remote changed during the push; pull, then push again",
+        ))
+        .context(format!("git push failed: {stderr}")));
+    }
+    checked(pushed, "push")?;
     repo.track(&head.branch, &commit)?;
     Ok(commit)
 }

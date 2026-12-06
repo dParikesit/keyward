@@ -75,6 +75,7 @@ struct AgeSecret {
     env: Option<bool>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Secret(pub(crate) Zeroizing<String>);
 
 impl Secret {
@@ -95,7 +96,7 @@ impl<'de> Deserialize<'de> for Secret {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vault {
     version: u32,
@@ -151,7 +152,7 @@ where
     deserializer.deserialize_map(Unique(std::marker::PhantomData))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Key {
     public: String,
@@ -160,7 +161,7 @@ struct Key {
     source: Source,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
 enum Source {
     Age { pem: Secret },
@@ -179,7 +180,9 @@ pub(crate) fn bounded_read(
     max: usize,
     label: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let mut data = Zeroizing::new(Vec::new());
+    // Pre-size small reads (keys, certificates) so no smaller copy of the
+    // secret is left behind in freed memory by a reallocation.
+    let mut data = Zeroizing::new(Vec::with_capacity(max.min(1 << 20) + 1));
     reader
         .take(max as u64 + 1)
         .read_to_end(&mut data)
@@ -265,30 +268,38 @@ fn validate_age_header(ciphertext: &[u8]) -> Result<()> {
     bail!("invalid vault age header")
 }
 
-/// The plaintext record of the last vault this process decrypted, by digest
-/// of its ciphertext. A command that reads the vault (say, to offer choices)
-/// and then edits the same ciphertext decrypts it once, so a protected
-/// identity asks for its passphrase once.
-static OPENED: Mutex<Option<Opened>> = Mutex::new(None);
-type Opened = ([u8; 32], Zeroizing<Vec<u8>>);
+/// The last vault this process decrypted, by digest of its ciphertext. A
+/// command that reads the vault (say, to offer choices) and then edits or
+/// signs from the same ciphertext decrypts it once, so a protected identity
+/// asks for its passphrase once. Edits, signing, unlock and the editor drop
+/// it with `forget` as soon as they have what they need.
+static OPENED: Mutex<Option<([u8; 32], Vault)>> = Mutex::new(None);
 
 fn open_snapshot(bytes: &[u8]) -> Result<Snapshot> {
     let revision = digest(bytes);
-    if let Some((opened, record)) = &*OPENED.lock().unwrap()
+    if let Some((opened, vault)) = &*OPENED.lock().unwrap()
         && *opened == revision
     {
         let (_, recipient) = parse_envelope(bytes, false)?;
-        let vault: Vault = serde_json::from_slice(record)
-            .map_err(|_| anyhow!("invalid encrypted vault schema"))?;
-        return Ok(Snapshot { recipient, vault });
+        return Ok(Snapshot {
+            recipient,
+            vault: vault.clone(),
+        });
     }
     let snapshot = open_snapshot_with_identity(bytes, crate::settings::identity_path)?;
-    let record = Zeroizing::new(
-        serde_json::to_vec(&snapshot.vault)
-            .map_err(|_| anyhow!("could not encode vault record"))?,
-    );
-    *OPENED.lock().unwrap() = Some((revision, record));
+    *OPENED.lock().unwrap() = Some((revision, snapshot.vault.clone()));
     Ok(snapshot)
+}
+
+/// Drops the decrypted vault kept for a following edit (its secrets are
+/// zeroized).
+pub(crate) fn forget() {
+    OPENED.lock().unwrap().take();
+}
+
+/// Fails with exit code 5 unless the working vault exists.
+pub fn require(p: &Paths) -> Result<()> {
+    working(p).map(drop)
 }
 
 fn open_snapshot_with_identity(
@@ -646,6 +657,7 @@ pub(crate) fn mutate(p: &Paths, f: impl FnOnce(&mut Vault) -> Result<()>) -> Res
     let _lock = p.lock_repo()?;
     let path = working(p)?;
     let (_, mut snapshot) = snapshot_file(&path)?;
+    forget();
     f(&mut snapshot.vault)?;
     snapshot.vault.version = if snapshot.vault.gpg.is_empty() {
         SSH_VERSION
@@ -1063,6 +1075,7 @@ pub fn unlock_material(p: &Paths) -> Result<(String, Vec<Identity>, BTreeMap<Str
     let Vault {
         config, keys, gpg, ..
     } = load(p)?;
+    forget();
     let keys = keys
         .into_iter()
         .map(|(name, key)| {

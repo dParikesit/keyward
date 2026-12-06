@@ -52,7 +52,7 @@ the vault pins for the label; the label and its linked hosts stay."
         #[arg(conflicts_with = "fnox_secret")]
         file: Option<PathBuf>,
         /// Name of a secret in your local fnox config holding the private key
-        #[arg(long, value_name = "SECRET")]
+        #[arg(long, value_name = "SECRET", conflicts_with_all = ["passphrase_stdin", "passphrase_fd"])]
         fnox_secret: Option<String>,
         /// Move an existing label to this storage; the key must match and hosts stay linked
         #[arg(long)]
@@ -198,6 +198,8 @@ fn import(
     if let Some(name) = &name {
         vault::check_label(name, "key")?;
     }
+    // Before any prompt or passphrase: there must be a vault to import into.
+    vault::require(p)?;
     let (file, fnox_secret) = match (file, fnox_secret) {
         (None, None) => {
             let choice = ui.prompt_select(

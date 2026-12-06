@@ -94,9 +94,33 @@ pub(crate) struct Yes {
 
 /// Runs `sshp` and returns its exit code.
 pub fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return usage(err),
+    };
     let ui = Ui::new(cli.global.no_input, cli.global.json);
     finish(run(cli.command, &ui), ui.json())
+}
+
+/// Help and version print as usual. Other parse errors exit 2, as JSON on
+/// stderr when --json appears among the arguments.
+fn usage(err: clap::Error) -> ExitCode {
+    use clap::error::ErrorKind;
+    let json = std::env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json");
+    if !json
+        || matches!(
+            err.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        err.exit();
+    }
+    let text = err.render().to_string();
+    let message = text.trim().trim_start_matches("error: ");
+    finish(Err(Exit::input(message).into()), true)
 }
 
 /// Reports an error on stderr (as JSON with `json`) and maps it to its exit code.

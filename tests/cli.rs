@@ -256,6 +256,16 @@ fn removed_command_names_are_unknown() {
     ] {
         env.fails(old, 2, "unrecognized subcommand");
     }
+    // With --json, usage errors are JSON too.
+    for args in [
+        &["config", "list", "--json"][..],
+        &["--json", "key", "list", "--bogus"],
+    ] {
+        let out = env.fails(args, 2, "\"kind\":\"input\"");
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["error"]["code"], 2);
+        assert!(out.stdout.is_empty());
+    }
 }
 
 #[test]
@@ -596,12 +606,6 @@ fn signing_with_a_locked_or_stopped_agent_exits_3() {
         3,
         "agent is not running",
     );
-    struct Running<'a>(&'a Env);
-    impl Drop for Running<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.run(&["agent", "stop"]);
-        }
-    }
     env.ok(&["agent", "start"]);
     let _running = Running(&env);
     let status = env.json(&["agent", "status"]);
@@ -615,6 +619,16 @@ fn signing_with_a_locked_or_stopped_agent_exits_3() {
 /// Runs sshp on a new pseudo-terminal, answering each prompt in `script`
 /// once it appears. Returns the exit code and everything the terminal showed.
 fn terminal(env: &Env, args: &[&str], script: &[(&str, &str)]) -> (i32, String) {
+    on_terminal(env, args, script, true)
+}
+
+/// Like `terminal`; without `stdin_tty` only stdout and stderr are the terminal.
+fn on_terminal(
+    env: &Env,
+    args: &[&str],
+    script: &[(&str, &str)],
+    stdin_tty: bool,
+) -> (i32, String) {
     let (mut master, mut slave) = (0, 0);
     let opened = unsafe {
         libc::openpty(
@@ -629,14 +643,16 @@ fn terminal(env: &Env, args: &[&str], script: &[(&str, &str)]) -> (i32, String) 
     let master = unsafe { OwnedFd::from_raw_fd(master) };
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
     let mut cmd = env.command(args);
-    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave.try_clone().unwrap()))
+    if stdin_tty {
+        cmd.stdin(Stdio::from(slave.try_clone().unwrap()));
+    }
+    cmd.stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave));
     // A session of its own with the terminal as its controlling terminal,
     // so /dev/tty (hidden prompts) is this terminal too.
     unsafe {
         cmd.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(1, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -677,7 +693,7 @@ fn terminal(env: &Env, args: &[&str], script: &[(&str, &str)]) -> (i32, String) 
         {
             // A hidden prompt turns echo off just after showing itself; like
             // a person, don't type ahead of it.
-            if prompt.contains("passphrase") {
+            if prompt.to_lowercase().contains("passphrase") {
                 std::thread::sleep(Duration::from_millis(500));
             }
             let line = format!("{answer}\n");
@@ -756,11 +772,152 @@ fn a_terminal_is_asked_for_missing_arguments_and_confirmations() {
         &[("Start and unlock it now? [Y/n]", "n")],
     );
     assert_eq!(status, 3, "{shown}");
-    // --no-input on a terminal: nothing is asked.
+    // --no-input on a terminal, or input from a pipe: nothing is asked.
     let (status, shown) = terminal(&env, &["key", "rm", "--no-input"], &[]);
     assert_eq!(status, 2, "{shown}");
     assert!(
         shown.contains("<KEY>") && !shown.contains("Number"),
         "{shown}"
     );
+    let (status, shown) = on_terminal(&env, &["key", "rm"], &[], false);
+    assert_eq!(status, 2, "{shown}");
+    assert!(
+        shown.contains("<KEY>") && !shown.contains("Number"),
+        "{shown}"
+    );
+}
+
+struct Running<'a>(&'a Env);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.run(&["agent", "stop"]);
+    }
+}
+
+#[test]
+fn a_terminal_can_start_and_unlock_the_agent_to_sign() {
+    let env = Env::new();
+    let (_, cert) = env.vault();
+    let _running = Running(&env);
+    let data = env.path("artifact");
+    fs::write(&data, b"artifact").unwrap();
+    let (status, shown) = terminal(
+        &env,
+        &["gpg", "sign", "--key", "release", text(&data)],
+        &[("Start and unlock it now? [Y/n]", "y")],
+    );
+    assert_eq!(status, 0, "{shown}");
+    assert!(shown.contains("agent unlocked (1 identities)"), "{shown}");
+    let public = env.path("release.pub");
+    let mut armored = Vec::new();
+    cert.armored().serialize(&mut armored).unwrap();
+    fs::write(&public, armored).unwrap();
+    let signature = env.path("artifact.sig");
+    let verified = env.json(&["gpg", "verify", "--cert", text(&public), text(&signature)]);
+    assert_eq!(verified["primary"], cert.fingerprint().to_hex().as_str());
+    let agent = env.json(&["agent", "status"]);
+    assert_eq!(agent["running"], true);
+    assert_eq!(agent["locked"], false);
+    assert_eq!(agent["identities"], 1);
+    assert_eq!(agent["auto_lock"], "900s idle");
+    let signer = &agent["signers"][0];
+    assert_eq!(fields(signer), ["label", "primary", "signing_key", "stale"]);
+    assert_eq!(signer["label"], "release");
+    assert_eq!(signer["primary"], cert.fingerprint().to_string().as_str());
+    assert_eq!(signer["stale"], false);
+    let locked = env.json(&["agent", "lock"]);
+    assert_eq!(locked["running"], true);
+    assert_eq!(locked["locked"], true);
+}
+
+#[test]
+fn passphrases_come_from_a_descriptor_or_the_first_line_of_stdin() {
+    let env = Env::new();
+    env.vault();
+    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let file = env.path("protected");
+    let encrypted = key.encrypt(&mut OsRng, "fd phrase").unwrap();
+    fs::write(&file, encrypted.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let secret = env.path("phrase");
+    fs::write(&secret, "fd phrase\nignored second line\n").unwrap();
+    let phrase = fs::File::open(&secret).unwrap();
+    let raw = phrase.as_raw_fd();
+    let mut cmd = env.command(&["key", "import", "a", text(&file), "--passphrase-fd", "3"]);
+    unsafe {
+        cmd.pre_exec(move || {
+            // dup2 onto itself would keep close-on-exec.
+            let moved = if raw == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(raw, 3)
+            };
+            if moved < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    drop(phrase);
+    env.fails(
+        &["key", "import", "b", text(&file), "--passphrase-fd", "9"],
+        2,
+        "--passphrase-fd 9 is not open",
+    );
+    env.ok(&["key", "rm", "a", "--yes"]);
+    let piped = |label: &str, input: &[u8]| {
+        let mut child = env
+            .command(&["key", "import", label, text(&file), "--passphrase-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = piped("a", b"fd phrase\nignored\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    env.ok(&["key", "rm", "a", "--yes"]);
+    // A wrong passphrase is invalid input; a fnox key takes no passphrase.
+    let out = piped("a", b"wrong\n");
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    env.fails(
+        &[
+            "key",
+            "import",
+            "d",
+            "--fnox-secret",
+            "S",
+            "--passphrase-stdin",
+        ],
+        2,
+        "cannot be used with",
+    );
+}
+
+#[test]
+fn no_input_keeps_fnox_from_asking_for_a_protected_identity() {
+    let env = Env::new();
+    env.vault();
+    let plain = fs::read_to_string(env.path("age.txt")).unwrap();
+    let passphrase = age::secrecy::SecretString::from("identity phrase".to_owned());
+    let mut protected = Vec::new();
+    let mut writer = age::Encryptor::with_user_passphrase(passphrase)
+        .wrap_output(&mut protected)
+        .unwrap();
+    writer.write_all(plain.as_bytes()).unwrap();
+    writer.finish().unwrap();
+    let wrapped = env.path("age.txt.age");
+    fs::write(&wrapped, protected).unwrap();
+    env.ok(&["settings", "set", "age-key-file", text(&wrapped)]);
+    let prompt = "Passphrase for age identity";
+    let (status, shown) = terminal(&env, &["key", "list", "--no-input"], &[]);
+    assert_ne!(status, 0, "{shown}");
+    assert!(!shown.contains(prompt), "{shown}");
+    let (status, shown) = terminal(&env, &["key", "list"], &[(prompt, "identity phrase")]);
+    assert_eq!(status, 0, "{shown}");
+    assert!(shown.contains("work"), "{shown}");
 }

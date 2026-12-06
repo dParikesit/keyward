@@ -12,7 +12,7 @@ use serde::Serialize;
 use std::{
     env,
     fs::File,
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Write},
     os::fd::FromRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -315,6 +315,12 @@ impl PassphraseArgs {
     /// The passphrase from stdin or the descriptor, if one was named.
     pub fn read(&self) -> Result<Option<Zeroizing<String>>> {
         if self.passphrase_stdin {
+            if io::stdin().is_terminal() {
+                bail!(Exit::input(
+                    "--passphrase-stdin needs piped input; in a terminal, leave it out for a \
+                     hidden prompt"
+                ));
+            }
             return read_secret(io::stdin().lock(), "--passphrase-stdin").map(Some);
         }
         let Some(fd) = self.passphrase_fd else {
@@ -330,16 +336,23 @@ impl PassphraseArgs {
         if dup < 0 {
             bail!(Exit::input(format!("--passphrase-fd {fd} is not open")));
         }
-        read_secret(unsafe { File::from_raw_fd(dup) }, "--passphrase-fd").map(Some)
+        // Keep the inherited descriptor (and what it can still read) away from
+        // fnox, Git and an agent this command may start.
+        if fd > 2 {
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        let file = io::BufReader::new(unsafe { File::from_raw_fd(dup) });
+        read_secret(file, "--passphrase-fd").map(Some)
     }
 }
 
-/// One line of secret input, without its line ending.
-pub fn read_secret(reader: impl Read, label: &str) -> Result<Zeroizing<String>> {
-    let mut bytes = Zeroizing::new(Vec::new());
+/// The first line of secret input, without its line ending.
+pub fn read_secret(reader: impl BufRead, label: &str) -> Result<Zeroizing<String>> {
+    // Sized up front: no reallocation leaves a copy behind in freed memory.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE + 3));
     reader
-        .take(MAX_PASSPHRASE as u64 + 3)
-        .read_to_end(&mut bytes)
+        .take(MAX_PASSPHRASE as u64 + 2)
+        .read_until(b'\n', &mut bytes)
         .with_context(|| format!("could not read the passphrase from {label}"))?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();

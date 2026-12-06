@@ -25,6 +25,8 @@ pub fn tui(p: &Paths) -> Result<()> {
         "the SSH config editor needs an interactive terminal"
     );
     let mut app = App::new(vault::load(p)?.config);
+    // The editor runs for long; keep no decrypted keys around meanwhile.
+    vault::forget();
     enable_raw_mode()?;
     let _restore = RestoreTerminal;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
