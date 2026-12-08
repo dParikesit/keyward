@@ -90,8 +90,14 @@ def main():
         (tools / "fnox").symlink_to(os.environ.get("KEYWARD_TEST_FNOX") or shutil.which("fnox"))
         age = os.environ.get("KEYWARD_TEST_AGE_KEYGEN", "age-keygen")
         identity = d / "age"
-        run(age, "-o", identity)
+        # A post-quantum vault key with KEYWARD_TEST_AGE_PQ=1 (age 1.3 or newer),
+        # else a classic one (explicit: age 1.4 makes post-quantum keys by default).
+        pq = os.environ.get("KEYWARD_TEST_AGE_PQ") == "1"
+        usage = run(age, "-h", code=None)
+        kind = ["-pq"] if pq else ["-pq=false"] if b"-pq" in usage.stdout + usage.stderr else []
+        run(age, *kind, "-o", identity)
         recipient = run(age, "-y", identity).stdout.decode().strip()
+        assert recipient.startswith("age1pq1") == pq, recipient
         env = client_env(d / "home", tools, d / "run")
         gnuhome = d / "gnupg"
         gnuhome.mkdir()
@@ -338,7 +344,8 @@ def main():
               "tamper/expiry/revocation rejection, signature file modes, lock during signing "
               "(protocol and CLI), key changes and imported vaults reach the agent without an "
               "unlock, CLI refuses signatures not from the certificate cached at unlock, fnox key "
-              "check, fresh Git restore")
+              "check, fresh Git restore"
+              + (" (post-quantum vault key)" if pq else " (classic vault key)"))
 
 
 if __name__ == "__main__":

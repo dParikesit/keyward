@@ -2,9 +2,13 @@
 """Loopback interoperability suite. Requires cargo build, fnox, age and OpenSSH.
 
 Run with a real fnox binary on PATH (or set KEYWARD_TEST_FNOX if using a shim).
+The vault's age key is classic (X25519); with KEYWARD_TEST_AGE_PQ=1 it is
+post-quantum (needs age 1.3 or newer and fnox 1.52.0 or newer), and the suite
+also checks that Go age reads what kw and fnox write.
 Does not write to your home, use your keys, or contact a hosted Git service.
 """
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import errno
@@ -14,6 +18,7 @@ import os
 import pathlib
 import pty
 import pwd
+import re
 import select
 import shlex
 import shutil
@@ -39,6 +44,72 @@ def run(*cmd, env=None, data=None, code=0):
         raise AssertionError(f"{cmd[:4]} returned {result.returncode}, expected {code}:\n"
                              + result.stderr.decode(errors="replace"))
     return result
+
+
+PQ = os.environ.get("KEYWARD_TEST_AGE_PQ") == "1"
+
+
+def new_identity(age_keygen, path):
+    """A plaintext age identity at `path`, of the kind KEYWARD_TEST_AGE_PQ asks for
+    (explicit either way: age 1.4 makes post-quantum keys by default); its recipient."""
+    usage = run(age_keygen, "-h", code=None)
+    knows_pq = b"-pq" in usage.stdout + usage.stderr
+    assert knows_pq or not PQ, "KEYWARD_TEST_AGE_PQ=1 needs age-keygen 1.3 or newer"
+    kind = ["-pq"] if PQ else ["-pq=false"] if knows_pq else []
+    run(age_keygen, *kind, "-o", path)
+    recipient = run(age_keygen, "-y", path).stdout.decode().strip()
+    assert recipient.startswith("age1pq1") == PQ, recipient
+    return recipient
+
+
+def record_ciphertext(vault_file):
+    """The age ciphertext of a vault.toml's record."""
+    value = re.search(r'^value = "([A-Za-z0-9+/=]+)"$', vault_file.read_text(), re.M)
+    return base64.b64decode(value.group(1))
+
+
+def stanzas(ciphertext):
+    """The recipient stanza tags of an age header, without grease."""
+    header = ciphertext[:ciphertext.index(b"\n--- ")].decode()
+    tags = [line[3:].split(" ")[0] for line in header.splitlines() if line.startswith("-> ")]
+    return [tag for tag in tags if not tag.endswith("-grease")]
+
+
+def go_age_interop(d, tools, age_keygen):
+    """kw's new key file and vault are standard age: Go age unwraps the key with its
+    passphrase and decrypts the post-quantum vault record with it; fnox, through
+    kw, reads a record Go age encrypted."""
+    env = client_env(d / "interop", tools, d / "r-interop")
+    key = d / "interop" / "key.age"
+    phrase = b"interop fixture passphrase"
+    out = run(CLI, "vault", "init", "--new-age-key", "--passphrase-stdin", "--age-key-file", key,
+              "--json", env=env, data=phrase + b"\n")
+    recipient = json.loads(out.stdout)["recipient"]
+    assert recipient.startswith("age1pq1"), recipient
+    age = P(shutil.which(str(age_keygen))).resolve().with_name("age")
+    unwrapped = d / "interop" / "unwrapped.txt"
+    answer_prompts([age, "-d", "-o", unwrapped, key], env, [b"enter passphrase"], phrase,
+                   expect_success=True)
+    assert "AGE-SECRET-KEY-PQ-1" in unwrapped.read_text()
+    assert run(age_keygen, "-y", unwrapped).stdout.decode().strip() == recipient
+    vault_file = P(env["KEYWARD_REPO"]) / "vault.toml"
+    ciphertext = record_ciphertext(vault_file)
+    assert stanzas(ciphertext) == ["mlkem768x25519"], stanzas(ciphertext)
+    sealed = d / "interop" / "record.age"
+    sealed.write_bytes(ciphertext)
+    plain = run(age, "-d", "-i", unwrapped, sealed).stdout
+    assert len(plain) % 65536 == 0, len(plain)
+    record = json.loads(plain)
+    assert record["recipient"] == recipient and record["revision"] == 1, record
+    # The other way: the same record, encrypted by Go age, opens with kw.
+    resealed = run(age, "-r", recipient, data=plain).stdout
+    assert stanzas(resealed) == ["mlkem768x25519"], stanzas(resealed)
+    text = vault_file.read_text().replace(base64.b64encode(ciphertext).decode(),
+                                          base64.b64encode(resealed).decode())
+    vault_file.write_text(text)
+    run(CLI, "settings", "set", "age-key-file", unwrapped, env=env)
+    status = json.loads(run(CLI, "vault", "status", "--offline", "--json", env=env).stdout)
+    assert status["revision"] == 1, status
 
 
 def keys(directory):
@@ -318,8 +389,9 @@ def main():
         (tools / "fnox").symlink_to(os.environ.get("KEYWARD_TEST_FNOX") or shutil.which("fnox"))
         identity = d / "age-id"
         age = os.environ.get("KEYWARD_TEST_AGE_KEYGEN", "age-keygen")
-        run(age, "-o", identity)
-        recipient = run(age, "-y", identity).stdout.decode().strip()
+        recipient = new_identity(age, identity)
+        if PQ:
+            go_age_interop(d, tools, age)
         keys(d)
         with contextlib.ExitStack() as cleanup:
             port = 22 if args.agent_only else cleanup.enter_context(sshd(d))
@@ -521,7 +593,9 @@ end }
                   "agent list/sign/lock/unlock/idle, passphrase-protected identity, encrypted Git restore"
                   ", named fnox secrets across providers, missing/changed keys and v1 relink"
                   + ("" if args.agent_only else ", assigned-only sshd login, quoting/status, Git/scp/sftp"
-                     ", key rotation against sshd"))
+                     ", key rotation against sshd")
+                  + (" (post-quantum vault key; Go age reads kw's key file and vault and "
+                     "kw reads Go age's)" if PQ else " (classic vault key)"))
 
 
 def rotate(d, env, client, alias):

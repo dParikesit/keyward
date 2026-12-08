@@ -35,7 +35,9 @@ mise use -g "github:dParikesit/keyward@${tag#v}"
 ```
 
 Runtime requirements: OpenSSH (client and agent), Git, and
-[fnox](https://fnox.jdx.dev) (tested with 1.50). Install `age` for `age-keygen`.
+[fnox](https://fnox.jdx.dev) 1.52.0 or newer for a vault with a post-quantum
+age key, which new keys are (tested with 1.52.0; a classic vault also works
+with older fnox, tested with 1.50). Install `age` for `age-keygen`.
 
 | Executable | Role |
 | --- | --- |
@@ -49,10 +51,11 @@ Use stock OpenSSH for SSH, Git, scp and sftp.
 Run `kw vault init` in a terminal. It asks:
 
 1. **Age key**: create a new one, or use an existing key file. A new key is
-   an X25519 age identity encrypted with a passphrase you choose, like
-   `age -p`, written with mode 0600 to `~/.config/keyward/age.txt.age`. Its
-   path is saved in settings. The vault always needs the key file and its
-   passphrase.
+   a post-quantum age identity (hybrid ML-KEM-768 + X25519, recipient
+   `age1pq1…`; see [Post-quantum age keys](#post-quantum-age-keys))
+   encrypted with a passphrase you choose, like `age -p`, written with mode
+   0600 to `~/.config/keyward/age.txt.age`. Its path is saved in settings.
+   The vault always needs the key file and its passphrase.
 2. **Sync to GitHub**: create a public repository `<you>/keyward-vault` with
    the [GitHub CLI](https://cli.github.com) (`gh`), use an existing Git URL,
    or not now. If Git asks for a password when you push over HTTPS, run
@@ -68,7 +71,7 @@ be shared. Without a terminal, every answer is a flag:
 ```sh
 kw vault init --new-age-key --passphrase-fd 3 --github keyward-vault --yes 3<passphrase-file
 kw vault init --age-key-file ~/.config/keyward/age.txt --remote <git-url>
-kw vault init --recipient age1… --remote <git-url>   # key set up separately
+kw vault init --recipient age1pq1… --remote <git-url>   # key set up separately
 ```
 
 `--new-age-key` takes the passphrase from `--passphrase-stdin` or
@@ -279,7 +282,7 @@ refuse `--json` with exit code 2.
 | `vault pull` | `{"result", "commit", "revision", "remote_revision", "changes": [Change], "unpushed", "agent"}` |
 | `vault export FILE` | `{"file"}`; with `--plaintext`: `{"file", "plaintext", "secrets_revealed"}` |
 | `vault import` | `{"repository", "file", "revision", "replaced", "changes": [Change], "agent"}` |
-| `vault rekey` | `{"recipient", "previous", "revision", "age_key_file", "created_age_key", "agent"}` |
+| `vault rekey` | `{"recipient", "previous", "post_quantum", "revision", "age_key_file", "previous_age_key_file", "created_age_key", "agent"}` (`previous_age_key_file` only when it differs) |
 | `agent start`, `stop`, `status`, `unlock`, `lock` | Agent status after the command |
 | `settings`, `settings set` | `{"file", "age_key_file", "age_key_file_saved", "agent_lock"}` |
 | `settings include` | `{"include", "file", "applied"}` |
@@ -619,7 +622,8 @@ for; KEY is a label or a full `SHA256:…` fingerprint. `key rm KEY` removes the
 record, not the source file or an existing external item.
 
 * **Stored encrypted in Git** (default): the age record includes the SSH key.
-  Restore with the ciphertext and its authorized native X25519 age identity.
+  Restore with the ciphertext and its authorized native age identity
+  (post-quantum, or classic X25519 for a vault that has not moved yet).
 * **External fnox secret**: the vault contains a logical secret name, public
   key, fingerprint and host associations. fnox owns the provider, item
   reference and authentication. Any provider (including an installed fnox
@@ -1073,6 +1077,52 @@ and the sync key to the encrypted record (vault schema v4, see
 keyward versions cannot open such a vault: upgrade every machine before you
 push from an upgraded one.
 
+### Post-quantum age keys
+
+A vault on a public repository can be copied today and kept until a quantum
+computer breaks X25519 ("harvest now, decrypt later"). New age keys are
+therefore post-quantum: `kw vault init` and `kw vault rekey` with a new key
+create a hybrid ML-KEM-768 + X25519 identity (`AGE-SECRET-KEY-PQ-1…`,
+recipient `age1pq1…`, about 2000 characters; messages shorten it, JSON keeps
+it whole), protected with a passphrase like before. The vault stays a
+standard age file: `age` 1.3 or newer reads it with the identity.
+
+**fnox 1.52.0 or newer** is needed on every machine that opens a vault with a
+post-quantum key: older fnox does not read `age1pq1…` keys. Before it opens,
+changes, pushes, pulls or clones such a vault, or creates such a key, kw
+checks the fnox it runs and stops with "fnox 1.52.0 or newer is required for
+post-quantum vaults (age1pq1… keys); found fnox 1.50.0. Upgrade fnox on this
+machine, then try again". A vault with a classic key (`age1…`) works as
+before, with any supported fnox.
+
+Vaults made with a classic X25519 key keep working unchanged: kw opens,
+changes, syncs and unlocks them. To move one to a post-quantum key, rekey it:
+
+```sh
+# 1. On every machine that shares the vault: fnox 1.52.0 or newer.
+fnox --version
+# 2. On one machine: re-encrypt to a new post-quantum key (asks twice for
+#    the new key's passphrase, then for the current key's, then y), publish.
+kw vault rekey --new-age-key
+kw vault push
+# 3. On every other machine: copy the new key file there, then
+kw vault pull --age-key-file ~/.config/keyward/age.txt.age
+```
+
+The new key file goes to the first free name of
+`~/.config/keyward/age.txt.age`, `age-2.txt.age`, … (`--age-key-file PATH`
+chooses another), and its path is saved in settings. An unlocked agent takes
+the re-encrypted vault and stays unlocked: the agent never reads the key
+file, and the next `kw agent unlock` asks for the new key's passphrase. Once
+every machine has pulled, delete the old key file: it opens only older
+copies. Keep a copy of the new key file and its passphrase outside the vault.
+
+Commits already pushed with a classic key stay encrypted to it, and GitHub
+may keep them reachable by hash even after the branch moves on: whoever
+holds that old key (or later breaks X25519) can read those old versions.
+Only versions pushed after the rekey are post-quantum. A vault that was
+never pushed with a classic key has no such copies.
+
 ### The agent follows the vault
 
 An unlocked agent holds a snapshot of the vault: its SSH keys, the
@@ -1132,6 +1182,14 @@ The encrypted record inside `vault.toml` has a schema version:
 | 2 | sshp, keyward | SSH configuration and keys, stored with age or as fnox secret names |
 | 3 | sshp, keyward 0.2.0 | OpenPGP keys |
 | 4 | keyward 0.3.0 | the revision counter and sync keys; SSH key comments and rotations in progress; the ★ subkey and the revocation certificate of OpenPGP keys |
+
+The age header of the record holds exactly one recipient stanza, of the kind
+the vault declares: `X25519` for a classic key, `mlkem768x25519` for a
+post-quantum one (plus the random grease stanzas age adds). Anything else (a
+second recipient, a mix of both, a passphrase, SSH or plugin recipients) is
+refused. The record is padded to a multiple of 64 KiB before encryption, so
+the size of `vault.toml` reveals neither how many hosts and keys it holds nor
+much beyond the key's kind.
 
 keyward 0.3.0 opens vaults of versions 1 to 4 as they are, also vaults that
 sshp saved (record `SSHP_VAULT`): reading never re-encrypts anything. Every
