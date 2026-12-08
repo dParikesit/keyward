@@ -10,7 +10,7 @@
 //! the vault runs in a pseudo-terminal and is answered like a person would.
 //!
 //! Needs git, OpenSSH (ssh-agent, ssh-add, ssh-keygen) and a real fnox
-//! binary (KEYWARD_TEST_FNOX when fnox on PATH is a shim). With
+//! binary, 1.52.0 or newer for post-quantum vault keys (KEYWARD_TEST_FNOX when fnox on PATH is a shim). With
 //! KEYWARD_TRANSCRIPTS=DIR, each terminal session is saved there; run
 //! with --nocapture to see the steps.
 

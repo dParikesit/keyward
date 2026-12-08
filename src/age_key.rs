@@ -4,8 +4,8 @@
 //! New keys are post-quantum (ML-KEM-768 + X25519, `age1pq1…`). Classic
 //! X25519 keys (`age1…`), which the age crate deprecates for new
 //! encryption, stay supported for the vaults that already use them: this
-//! module is the one place that names their types.
-#![allow(deprecated)]
+//! module is the one place that names their types, each use allowed where
+//! it is.
 
 use crate::error::Exit;
 use age::{
@@ -33,6 +33,7 @@ pub const CLASSIC_STANZA: &str = "X25519";
 
 /// A native age recipient: post-quantum, what new keys use, or classic
 /// X25519, which vaults made before keep until they are rekeyed.
+#[allow(deprecated)] // the classic recipient type
 #[derive(Clone, PartialEq, Eq)]
 pub enum Recipient {
     PostQuantum(pq::Recipient),
@@ -53,6 +54,12 @@ impl Recipient {
         }
     }
 
+    /// For messages: a post-quantum recipient is about 2000 characters,
+    /// so this keeps its start and end (see `short`).
+    pub fn short(&self) -> String {
+        short(&self.to_string())
+    }
+
     /// `plaintext` encrypted to this recipient (binary age format).
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         Ok(match self {
@@ -67,6 +74,7 @@ impl FromStr for Recipient {
 
     /// Parses a native recipient. The HRPs differ (age1pq vs age), so a
     /// string is at most one of the two.
+    #[allow(deprecated)] // classic recipients of existing vaults
     fn from_str(text: &str) -> Result<Self> {
         if let Ok(recipient) = text.parse::<pq::Recipient>() {
             return Ok(Self::PostQuantum(recipient));
@@ -88,7 +96,7 @@ impl fmt::Display for Recipient {
 
 impl fmt::Debug for Recipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&short(&self.to_string()))
+        fmt::Display::fmt(self, f)
     }
 }
 
@@ -286,7 +294,8 @@ pub fn unlock(
     let text = plaintext(path, passphrase)?;
     let text = std::str::from_utf8(&text)
         .map_err(|_| Exit::input(format!("{} is not an age key file", path.display())))?;
-    let mut identities = Zeroizing::new(String::new());
+    // Sized up front: no reallocation leaves a copy of an identity behind.
+    let mut identities = Zeroizing::new(String::with_capacity(text.len()));
     for line in text.lines().map(str::trim) {
         if native(line).is_some() {
             identities.push_str(line);
@@ -318,6 +327,7 @@ pub fn recipient(
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // classic keys: what existing vaults use
 mod tests {
     use super::*;
 
@@ -424,7 +434,8 @@ mod tests {
             shown.starts_with(&pq_text[..16]) && shown.ends_with(&pq_text[pq_text.len() - 8..])
         );
         assert_eq!(shown.chars().count(), 25);
-        assert_eq!(format!("{pq:?}"), shown);
+        assert_eq!(pq.short(), shown);
+        assert_eq!(format!("{pq:?}"), pq_text);
         // Both kinds of identity line, in one file, unlock; the first names
         // the recipient.
         let dir = tempfile::tempdir().unwrap();

@@ -477,8 +477,9 @@ fn key_matches(ui: &Ui, given: &PassphraseArgs, path: &Path, recipient: &str) ->
     ensure!(
         actual.to_string() == recipient,
         Exit::input(format!(
-            "{} is the age key of {actual:?}, not of {}",
+            "{} is the age key of {}, not of {}",
             path.display(),
+            actual.short(),
             short(recipient)
         ))
     );
@@ -1413,17 +1414,33 @@ fn rekey(
         ui.confirm(
             yes,
             &format!(
-                "re-encrypt the vault (v{}) for the {kind} {recipient:?}",
-                vault.revision()
+                "re-encrypt the vault (v{}) for the {kind} {}",
+                vault.revision(),
+                recipient.short()
             ),
         )?;
         key.create()
+    })
+    .map_err(|err| match &key {
+        // Created, but the vault was not re-encrypted to it: say so. (Once
+        // the vault is written, the key is in use whatever failed after.)
+        KeyChoice::New(_, path, _)
+            if path.exists() && vault::working_recipient(p).ok() != Some(recipient.to_string()) =>
+        {
+            err.context(format!(
+                "the new age key {} was created but is not in use; pass it with \
+                 --age-key-file to use it, or delete it",
+                path.display()
+            ))
+        }
+        _ => err,
     })?;
     vault::forget();
     settings::set_identity(p, key.path()).with_context(|| {
         format!(
-            "the vault is now encrypted to {recipient:?}; save its key with `kw settings set \
+            "the vault is now encrypted to {}; save its key with `kw settings set \
              age-key-file {}`",
+            recipient.short(),
             key.path().display()
         )
     })?;
@@ -1439,6 +1456,8 @@ fn rekey(
         #[serde(skip_serializing_if = "Option::is_none")]
         previous_age_key_file: Option<&'a Path>,
         created_age_key: bool,
+        /// Versions encrypted to the old classic key reached a remote.
+        classic_published: bool,
         agent: &'a agent::Refreshed,
     }
     // A rekey changes no entry; only a failure to follow it is worth saying.
@@ -1451,47 +1470,66 @@ fn rekey(
         age_key_file: key.path(),
         previous_age_key_file: previous_key.as_deref(),
         created_age_key: matches!(key, KeyChoice::New(..)),
+        classic_published: rekeyed.classic_published,
         agent: &rekeyed.agent,
     };
+    let after = After {
+        post_quantum: recipient.is_post_quantum(),
+        protected: age_key::is_protected(key.path()).unwrap_or(true),
+        key: key.path(),
+        previous: previous_key.as_deref(),
+        fnox_default: previous_key
+            .as_deref()
+            .is_some_and(|old| settings::default_identity().is_ok_and(|d| d == old)),
+    };
     ui.emit(&report, |out| {
-        write!(
-            out,
-            "{}",
-            rekeyed_lines(&rekeyed, kind, key.path(), previous_key.as_deref())
-        )
+        write!(out, "{}", rekeyed_lines(&rekeyed, kind, &after))
     })
 }
 
+/// What a rekey moved to, for `rekeyed_lines`.
+struct After<'a> {
+    post_quantum: bool,
+    /// The new key file is protected with a passphrase.
+    protected: bool,
+    key: &'a Path,
+    /// The key file that opened the vault before, if another one.
+    previous: Option<&'a Path>,
+    /// That file is fnox's own default identity, which may open more.
+    fnox_default: bool,
+}
+
 /// What `vault rekey` tells people once the vault is re-encrypted: what
-/// the agent did, and what every other machine and the old key file need.
-fn rekeyed_lines(
-    rekeyed: &sync::Rekeyed,
-    kind: &str,
-    key: &Path,
-    previous: Option<&Path>,
-) -> String {
+/// the agent did, what every other machine needs, the old key file, and
+/// what versions already published keep.
+fn rekeyed_lines(rekeyed: &sync::Rekeyed, kind: &str, after: &After<'_>) -> String {
     let mut text = format!(
         "✓ Re-encrypted the vault as v{} for the {kind} {} (key file {}). Run `kw vault push` \
          to publish it.\n",
         rekeyed.revision,
         short(&rekeyed.recipient),
-        key.display()
+        after.key.display()
     );
     // The agent never reads the key file: an unlocked one got the
     // re-encrypted vault from this command and stays unlocked.
+    let next_unlock = if after.protected {
+        "asks for the new key's passphrase"
+    } else {
+        "uses the new key file"
+    };
     match &rekeyed.agent {
-        agent::Refreshed::Updated(_) => text.push_str(
+        agent::Refreshed::Updated(_) => text.push_str(&format!(
             "✓ The agent stays unlocked: it holds the re-encrypted vault. The next `kw agent \
-             unlock` asks for the new key's passphrase.\n",
-        ),
-        agent::Refreshed::Locked => text.push_str(
-            "The agent is locked: `kw agent unlock` now asks for the new key's passphrase.\n",
-        ),
+             unlock` {next_unlock}.\n"
+        )),
+        agent::Refreshed::Locked => text.push_str(&format!(
+            "The agent is locked: `kw agent unlock` now {next_unlock}.\n"
+        )),
         // Not running: `kw agent unlock` uses the new key like any command;
         // failed: agent_warning said what to do.
         _ => {}
     }
-    let fnox = if kind.starts_with("post-quantum") {
+    let fnox = if after.post_quantum {
         let [major, minor, patch] = vault::PQ_FNOX;
         format!("fnox {major}.{minor}.{patch} or newer and ")
     } else {
@@ -1500,19 +1538,33 @@ fn rekeyed_lines(
     text.push_str(&format!(
         "Every other machine needs {fnox}a copy of {}: there, run `kw vault pull --age-key-file \
          PATH` after this push.\n",
-        key.display()
+        after.key.display()
     ));
-    match previous {
-        Some(previous) => text.push_str(&format!(
-            "Once every machine has pulled it, delete the old key file {}: it opens only older \
-             copies, which stay encrypted to it (including old versions GitHub may keep \
-             reachable by commit hash).\n",
+    let revision = rekeyed.revision;
+    match after.previous {
+        Some(previous) if after.fnox_default => text.push_str(&format!(
+            "The old key {} is fnox's default identity: keep it if fnox uses it for other \
+             secrets. For this vault it opens only copies from before v{revision} (backups, old \
+             commits).\n",
             previous.display()
         )),
-        None => text.push_str(
-            "The old key opens only older copies, which stay encrypted to it (including old \
-             versions GitHub may keep reachable by commit hash).\n",
-        ),
+        Some(previous) => text.push_str(&format!(
+            "Once every machine has pulled v{revision}, the old key file {} opens only copies \
+             from before it (backups, old commits GitHub may keep reachable by hash): delete it \
+             then, unless you keep those or something else uses it.\n",
+            previous.display()
+        )),
+        None => text.push_str(&format!(
+            "The old key opens only copies from before v{revision} (backups, old commits GitHub \
+             may keep reachable by hash).\n"
+        )),
+    }
+    if rekeyed.classic_published {
+        text.push_str(
+            "⚠ Versions already pushed stay encrypted to the old classic key. If someone may \
+             have copied them, rotate the SSH and OpenPGP keys they hold (kw key rotate, kw gpg \
+             subkey).\n",
+        );
     }
     text
 }

@@ -5,7 +5,8 @@
 //! agent and GnuPG all live in a temporary directory, and `gh` and `ssh` are
 //! stubs, so neither the real home nor a GitHub account is touched.
 //!
-//! Needs git, OpenSSH (ssh-agent, ssh-keygen), age and a real fnox binary:
+//! Needs git, OpenSSH (ssh-agent, ssh-keygen), age and a real fnox binary,
+//! 1.52.0 or newer (the vault key is post-quantum):
 //! set KEYWARD_TEST_FNOX when fnox on PATH is a shim that needs the real HOME.
 //! GnuPG is optional (the interoperability check is skipped without it).
 //! With KEYWARD_TRANSCRIPTS=DIR, each terminal session is saved there.

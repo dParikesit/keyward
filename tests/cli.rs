@@ -1,7 +1,8 @@
 #![cfg(unix)]
 //! The command-line contract: noun commands only, prompts only in a
 //! terminal, confirmation for destructive steps, `--json` schemas and exit
-//! codes. Needs fnox (like sync_git.rs) and OpenSSH's ssh-agent.
+//! codes. Needs fnox 1.52.0 or newer (its vault key is post-quantum; like
+//! sync_git.rs) and OpenSSH's ssh-agent.
 
 use age::secrecy::ExposeSecret;
 use sequoia_openpgp::{

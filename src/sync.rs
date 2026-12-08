@@ -1869,6 +1869,9 @@ pub struct Rekeyed {
     pub revision: u64,
     /// The recipient it was encrypted to before.
     pub previous: String,
+    /// A version encrypted to a classic key reached a remote before this
+    /// rekey to a post-quantum one: those copies stay classic.
+    pub classic_published: bool,
     /// What an unlocked agent did with the re-encrypted vault.
     pub agent: crate::agent::Refreshed,
 }
@@ -1937,10 +1940,14 @@ pub fn rekey(
     }
     vault::remember(sealed.as_bytes(), &mine);
     let agent = vault::follow(p, &mine, vault::digest(sealed.as_bytes()), &[], Vec::new());
+    let classic_published = recipient.is_post_quantum()
+        && vault::parse_recipient(&previous).is_ok_and(|r| !r.is_post_quantum())
+        && state.as_ref().is_some_and(|s| s.synced.is_some());
     Ok(Rekeyed {
         recipient: recipient.to_string(),
         revision: mine.revision(),
         previous,
+        classic_published,
         agent,
     })
 }

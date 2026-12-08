@@ -3,9 +3,9 @@
 //! rotate/rm`, each driven in a terminal (a pseudo-terminal) and with flags
 //! only. Every test has its own HOME, vault, runtime directory and PATH:
 //! clipboard, gh, ssh-copy-id and ssh are stubs that record what they get,
-//! so nothing reaches a real account or server. Needs fnox and OpenSSH's
-//! ssh-agent and ssh-add; set KEYWARD_TEST_FNOX if fnox is a shim that needs
-//! the real HOME. With KEYWARD_TRANSCRIPTS=DIR, each terminal session is
+//! so nothing reaches a real account or server. Needs fnox 1.52.0 or newer
+//! (post-quantum vault keys) and OpenSSH's ssh-agent and ssh-add; set
+//! KEYWARD_TEST_FNOX if fnox is a shim that needs the real HOME. With KEYWARD_TRANSCRIPTS=DIR, each terminal session is
 //! saved there.
 
 use age::secrecy::ExposeSecret;
@@ -1907,7 +1907,11 @@ fn an_unlocked_agent_stays_unlocked_when_the_vault_moves_to_a_post_quantum_key()
                 "✓ The agent stays unlocked: it holds the re-encrypted vault. The next `kw \
                  agent unlock` asks for the new key's passphrase."
             )
-            && shown.contains(&format!("delete the old key file {}", text(&classic))),
+            && shown.contains(&format!(
+                "Once every machine has pulled v3, the old key file {} opens only copies from \
+                 before it",
+                text(&classic)
+            )),
         "{shown}"
     );
     // The agent never saw either key file: it holds the re-encrypted

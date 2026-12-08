@@ -4,7 +4,8 @@
 //! pseudo-terminal. Every test has its own HOME, vault, runtime directory,
 //! git configuration and PATH: gh, pbcopy and ssh-copy-id are stubs that
 //! record what they get, and `https://github.com/tester/…` is a local bare
-//! repository. Needs Git and a real fnox (KEYWARD_TEST_FNOX for a shim).
+//! repository. Needs Git and a real fnox, 1.52.0 or newer for post-quantum
+//! vault keys (KEYWARD_TEST_FNOX for a shim).
 //! With KEYWARD_TUI_CAPTURES=DIR every screen a script snapshots is kept
 //! there, named after the test.
 

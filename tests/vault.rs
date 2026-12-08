@@ -3,8 +3,9 @@
 //! padding, push/pull/status, init, clone, plaintext export, import and
 //! rekey. Each runs in a pseudo-terminal (the interactive version) and
 //! without one (flags, --no-input, --json), in throwaway homes: HOME is
-//! never the real one. Needs Git and a real fnox executable (set
-//! KEYWARD_TEST_FNOX when fnox on PATH is a version-manager shim).
+//! never the real one. Needs Git and a real fnox executable, 1.52.0 or
+//! newer for post-quantum vault keys (set KEYWARD_TEST_FNOX when fnox on
+//! PATH is a version-manager shim).
 //!
 //! `https://github.com/tester/NAME` is a local bare repository (a Git
 //! `insteadOf`; every other remote URL leads nowhere), and `gh` is a stub
@@ -1787,6 +1788,10 @@ fn rekey_without_a_terminal_moves_the_vault_to_another_key() {
     assert_eq!(rekeyed["recipient"], recipient.as_str());
     assert_eq!(rekeyed["revision"], 3);
     assert_eq!(rekeyed["created_age_key"], false);
+    // Another classic key: not post-quantum; the key it replaces is named.
+    assert_eq!(rekeyed["post_quantum"], false);
+    assert_eq!(rekeyed["classic_published"], false);
+    assert_eq!(rekeyed["previous_age_key_file"], text(&old));
     assert!(a.ok(&["settings"]).contains(text(&new)));
     let status = a.json(&["vault", "status", "--offline"]);
     assert_eq!(
@@ -1830,6 +1835,10 @@ fn rekey_without_a_terminal_moves_the_vault_to_another_key() {
     assert!(out.status.success(), "{}", stderr(&out));
     let rekeyed: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rekeyed["created_age_key"], true);
+    // A new key is post-quantum; v4 under the classic key reached the remote.
+    assert_eq!(rekeyed["post_quantum"], true);
+    assert_eq!(rekeyed["classic_published"], true);
+    assert_eq!(rekeyed["previous_age_key_file"], text(&new));
     let key = PathBuf::from(rekeyed["age_key_file"].as_str().unwrap());
     assert_eq!(key, a.home.join(".config/keyward/age.txt.age"));
     let identity = identity_in(&key, Some(PHRASE));
@@ -2138,10 +2147,14 @@ fn a_classic_vault_moves_to_a_post_quantum_key_and_other_machines_follow() {
                 text(&new)
             ),
             &format!(
-                "Once every machine has pulled it, delete the old key file {}: it opens only \
-                 older copies",
+                "Once every machine has pulled v3, the old key file {} opens only copies from \
+                 before it (backups, old commits GitHub may keep reachable by hash): delete it \
+                 then, unless you keep those or something else uses it.",
                 text(&old)
             ),
+            "⚠ Versions already pushed stay encrypted to the old classic key. If someone may \
+             have copied them, rotate the SSH and OpenPGP keys they hold (kw key rotate, kw gpg \
+             subkey).",
         ],
     );
     assert!(!out.contains(&recipient), "{out}");
@@ -2298,10 +2311,20 @@ fn post_quantum_vaults_need_fnox_1_52_and_classic_ones_do_not() {
         &["host", "list"][..],
         &["host", "add", "late", "--hostname", "late.example"],
         &["vault", "push", "--yes"],
+        &["vault", "status"],
+        &["vault", "export", "--plaintext", "--yes"],
     ] {
         refused(&with_old(&a, args));
     }
     assert_eq!(a.vault_bytes(), rekeyed);
+    // The agent's unlock reads the vault like any command.
+    let out = with_old(&a, &["agent", "start"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    refused(&with_old(&a, &["agent", "unlock"]));
+    let status: Value =
+        serde_json::from_slice(&with_old(&a, &["agent", "status", "--json"]).stdout).unwrap();
+    assert_eq!(status["locked"], true, "{status}");
+    with_old(&a, &["agent", "stop"]);
     a.ok(&["vault", "push", "--yes"]);
     let b_pq = b.home.join("pq.txt");
     fs::copy(&a_pq, &b_pq).unwrap();
@@ -2324,4 +2347,59 @@ fn post_quantum_vaults_need_fnox_1_52_and_classic_ones_do_not() {
     b.ok(&["vault", "pull", "--age-key-file", text(&b_pq)]);
     d.ok(&["vault", "clone", URL, "--age-key-file", text(&d_pq)]);
     assert_eq!(b.config(), d.config());
+}
+
+#[test]
+fn a_rekey_that_fails_after_creating_the_key_says_the_key_is_unused() {
+    let world = World::new();
+    let a = world.machine("a");
+    a.vault();
+    // A fnox that decrypts but cannot encrypt: the rekey creates the new
+    // key once confirmed, then cannot write the vault to it.
+    let broken = world.path("bin/fnox-no-set");
+    fs::write(
+        &broken,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do [ \"$arg\" = set ] && exit 1; done\nexec '{}' \"$@\"\n",
+            fnox()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = a.vault_bytes();
+    let mut child = a
+        .command(&[
+            "vault",
+            "rekey",
+            "--new-age-key",
+            "--passphrase-stdin",
+            "--yes",
+        ])
+        .env("KEYWARD_FNOX_BIN", &broken)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{PHRASE}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let key = a.home.join(".config/keyward/age.txt.age");
+    assert!(
+        stderr(&out).contains(&format!(
+            "the new age key {} was created but is not in use; pass it with --age-key-file to \
+             use it, or delete it",
+            text(&key)
+        )),
+        "{}",
+        stderr(&out)
+    );
+    assert!(key.exists());
+    assert_eq!(a.vault_bytes(), before);
+    assert!(!a.ok(&["settings"]).contains(text(&key)));
 }

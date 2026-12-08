@@ -897,7 +897,9 @@ pub(crate) fn require_fnox_for(bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// The version of the fnox kw runs, asked once per process (and program).
+/// The version of the fnox kw runs. A version new enough (or one kw cannot
+/// read) is remembered for the process; an older one is asked again, so
+/// the editor sees an upgrade made while it runs.
 fn fnox_version() -> Result<Option<[u64; 3]>> {
     static SEEN: Mutex<Option<(std::ffi::OsString, Option<[u64; 3]>)>> = Mutex::new(None);
     let program = Fnox::program();
@@ -919,11 +921,15 @@ fn fnox_version() -> Result<Option<[u64; 3]>> {
         .success()
         .then(|| parse_fnox_version(&String::from_utf8_lossy(&output.stdout)))
         .flatten();
-    *SEEN.lock().unwrap() = Some((program, version));
+    if version.is_none_or(|version| version >= PQ_FNOX) {
+        *SEEN.lock().unwrap() = Some((program, version));
+    }
     Ok(version)
 }
 
-/// "fnox 1.52.0" (or "fnox v1.52.0-rc.1 …") as [1, 52, 0].
+/// "fnox 1.52.0" (or "fnox v1.52.0-rc.1 …") as [1, 52, 0]. A pre-release
+/// counts as its release: should one predate post-quantum support, fnox
+/// fails on the recipient, and `seal` checks what it wrote.
 fn parse_fnox_version(text: &str) -> Option<[u64; 3]> {
     let word = text
         .split_whitespace()
@@ -2894,6 +2900,19 @@ mod tests {
         let mut long = header(&["X25519"]);
         long.truncate(30);
         assert!(header_stanza(&long).is_err());
+        // A valid post-quantum stanza whose header ends past 4 KiB (pushed
+        // there by a long grease body): refused too.
+        let mut padded = String::from("age-encryption.org/v1\n-> big-grease\n");
+        for _ in 0..70 {
+            padded.push_str(&"A".repeat(64));
+            padded.push('\n');
+        }
+        padded.push_str("-> mlkem768x25519 YXJn\nYm9keQ\n--- bWFj\n");
+        assert!(padded.len() > 4096);
+        assert_eq!(
+            header_stanza(padded.as_bytes()).unwrap_err().to_string(),
+            "invalid vault age header"
+        );
 
         // Real headers, as age writes them: the post-quantum one (about 1.6
         // KB) and the classic one, each with its grease stanza.

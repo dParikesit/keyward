@@ -15,7 +15,9 @@ name = "kw-agent"
 path = "src/bin/kw-agent.rs"
 
 [dependencies]
-age = { version = "0.13", features = ["armor"] }
+# legacy: classic X25519 recipients, which vaults made before post-quantum
+# keys keep (on by default in 0.13; named so it stays on).
+age = { version = "0.13", features = ["armor", "legacy"] }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }

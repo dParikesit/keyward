@@ -282,7 +282,7 @@ refuse `--json` with exit code 2.
 | `vault pull` | `{"result", "commit", "revision", "remote_revision", "changes": [Change], "unpushed", "agent"}` |
 | `vault export FILE` | `{"file"}`; with `--plaintext`: `{"file", "plaintext", "secrets_revealed"}` |
 | `vault import` | `{"repository", "file", "revision", "replaced", "changes": [Change], "agent"}` |
-| `vault rekey` | `{"recipient", "previous", "post_quantum", "revision", "age_key_file", "previous_age_key_file", "created_age_key", "agent"}` (`previous_age_key_file` only when it differs) |
+| `vault rekey` | `{"recipient", "previous", "post_quantum", "revision", "age_key_file", "previous_age_key_file", "created_age_key", "classic_published", "agent"}` (`previous_age_key_file` only when it differs; `classic_published`: versions encrypted to the old classic key reached a remote) |
 | `agent start`, `stop`, `status`, `unlock`, `lock` | Agent status after the command |
 | `settings`, `settings set` | `{"file", "age_key_file", "age_key_file_saved", "agent_lock"}` |
 | `settings include` | `{"include", "file", "applied"}` |
@@ -1113,15 +1113,21 @@ The new key file goes to the first free name of
 `~/.config/keyward/age.txt.age`, `age-2.txt.age`, … (`--age-key-file PATH`
 chooses another), and its path is saved in settings. An unlocked agent takes
 the re-encrypted vault and stays unlocked: the agent never reads the key
-file, and the next `kw agent unlock` asks for the new key's passphrase. Once
-every machine has pulled, delete the old key file: it opens only older
-copies. Keep a copy of the new key file and its passphrase outside the vault.
+file, and the next `kw agent unlock` asks for the new key's passphrase.
+Keep a copy of the new key file and its passphrase outside the vault. Once
+every machine has pulled, the old key file opens only copies from before the
+rekey (backups, old commits): delete it then, unless you keep those copies
+or something else uses it (`$XDG_CONFIG_HOME/fnox/age.txt`, fnox's default
+identity, may also open your other fnox secrets).
 
 Commits already pushed with a classic key stay encrypted to it, and GitHub
 may keep them reachable by hash even after the branch moves on: whoever
-holds that old key (or later breaks X25519) can read those old versions.
-Only versions pushed after the rekey are post-quantum. A vault that was
-never pushed with a classic key has no such copies.
+copied them and later breaks X25519, or holds the old key, can read those
+versions, including the SSH and OpenPGP private keys they held. Only versions
+pushed after the rekey are post-quantum. If that matters to you, rotate those
+keys after the rekey (`kw key rotate`, `kw gpg subkey`); `kw vault rekey`
+reminds you when the vault had reached a remote with the classic key. A
+vault that was never pushed with a classic key has no such copies.
 
 ### The agent follows the vault
 
