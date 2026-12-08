@@ -199,7 +199,7 @@ impl Env {
 
     /// A vault whose configuration has a bastion, a wildcard and a Match.
     fn vault(&self) {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let id = self.path("age.txt");
         fs::write(&id, identity.to_string().expose_secret()).unwrap();
         self.ok(&["settings", "set", "age-key-file", text(&id)]);
@@ -1846,4 +1846,84 @@ fn a_change_updates_an_unlocked_agent_without_asking_for_the_passphrase_again() 
             .unwrap()
             .contains("Host db\n    IdentityAgent")
     );
+}
+
+#[test]
+fn an_unlocked_agent_stays_unlocked_when_the_vault_moves_to_a_post_quantum_key() {
+    let env = Env::new();
+    // A classic vault, as made before post-quantum keys (age deprecates
+    // classic keys for new ones).
+    #[allow(deprecated)]
+    let identity = age::x25519::Identity::generate();
+    let classic = env.path("classic.txt");
+    fs::write(&classic, identity.to_string().expose_secret()).unwrap();
+    env.ok(&["settings", "set", "age-key-file", text(&classic)]);
+    env.ok(&[
+        "vault",
+        "init",
+        "--recipient",
+        &identity.to_public().to_string(),
+    ]);
+    env.ok(&[
+        "host",
+        "add",
+        "web",
+        "--hostname",
+        "web.example",
+        "--new-key",
+        "ed25519",
+        "--no-input",
+    ]);
+    let _agent = env.agent();
+    let offered = env.offered();
+    assert_eq!(offered.lines().count(), 1, "{offered}");
+
+    // A new post-quantum key, protected with a passphrase from stdin.
+    let mut child = env
+        .command(&[
+            "vault",
+            "rekey",
+            "--new-age-key",
+            "--passphrase-stdin",
+            "--yes",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"new identity phrase\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        shown.contains("✓ Re-encrypted the vault as v3 for the post-quantum age key age1pq1")
+            && shown.contains(
+                "✓ The agent stays unlocked: it holds the re-encrypted vault. The next `kw \
+                 agent unlock` asks for the new key's passphrase."
+            )
+            && shown.contains(&format!("delete the old key file {}", text(&classic))),
+        "{shown}"
+    );
+    // The agent never saw either key file: it holds the re-encrypted
+    // vault, offers the same key, and nothing is stale.
+    assert_eq!(env.offered(), offered);
+    let status = env.json(&["agent", "status"]);
+    assert_eq!(status["identities"], 1, "{status}");
+    assert_eq!(status["locked"], false, "{status}");
+    // Locked, it unlocks with the new key's passphrase.
+    env.ok(&["agent", "lock"]);
+    let (status, shown) = terminal(
+        &env,
+        "20-unlock-after-rekey",
+        &["agent", "unlock"],
+        &[("Passphrase for age identity", "new identity phrase")],
+    );
+    assert_eq!(status, 0, "{shown}");
+    assert_eq!(env.offered(), offered);
 }

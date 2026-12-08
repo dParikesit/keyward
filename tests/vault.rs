@@ -217,6 +217,24 @@ impl Machine<'_> {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// Runs with `input` on stdin (a passphrase for --passphrase-stdin).
+    fn input(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     fn json(&self, args: &[&str]) -> Value {
         let mut args = args.to_vec();
         args.push("--json");
@@ -241,9 +259,20 @@ impl Machine<'_> {
         fs::read(self.repo.join("vault.toml")).unwrap()
     }
 
-    /// A plaintext age identity file; returns its path and recipient.
+    /// A plaintext classic (X25519) age identity file, as vaults made before
+    /// post-quantum keys use; returns its path and recipient.
     fn plain_key(&self, name: &str) -> (PathBuf, String) {
+        #[allow(deprecated)] // age deprecates classic keys for new ones
         let identity = age::x25519::Identity::generate();
+        let path = self.home.join(name);
+        fs::write(&path, identity.to_string().expose_secret()).unwrap();
+        (path, identity.to_public().to_string())
+    }
+
+    /// A plaintext post-quantum age identity file; returns its path and
+    /// recipient.
+    fn pq_key(&self, name: &str) -> (PathBuf, String) {
+        let identity = age::pq::Identity::generate();
         let path = self.home.join(name);
         fs::write(&path, identity.to_string().expose_secret()).unwrap();
         (path, identity.to_public().to_string())
@@ -302,16 +331,71 @@ impl Machine<'_> {
     }
 }
 
-/// The decrypted, padded JSON record of a vault file, with `identity`.
-fn record(vault: &[u8], identity: &age::x25519::Identity) -> Vec<u8> {
+/// An age identity from a key file: post-quantum, what new keys are, or
+/// classic.
+enum Key {
+    PostQuantum(age::pq::Identity),
+    Classic(age::x25519::Identity),
+}
+
+impl Key {
+    fn decrypt(&self, ciphertext: &[u8]) -> Vec<u8> {
+        match self {
+            Self::PostQuantum(identity) => age::decrypt(identity, ciphertext),
+            Self::Classic(identity) => age::decrypt(identity, ciphertext),
+        }
+        .unwrap()
+    }
+
+    /// Its public recipient.
+    fn recipient(&self) -> String {
+        match self {
+            Self::PostQuantum(identity) => identity.to_public().to_string(),
+            Self::Classic(identity) => identity.to_public().to_string(),
+        }
+    }
+
+    /// `plaintext` encrypted to its recipient: what anyone can do.
+    fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
+        match self {
+            Self::PostQuantum(identity) => age::encrypt(&identity.to_public(), plaintext),
+            #[allow(deprecated)] // classic recipients: what existing vaults use
+            Self::Classic(identity) => age::encrypt(&identity.to_public(), plaintext),
+        }
+        .unwrap()
+    }
+}
+
+/// The age ciphertext of a vault file's record.
+fn ciphertext(vault: &[u8]) -> Vec<u8> {
     let envelope: toml::Value = toml::from_str(std::str::from_utf8(vault).unwrap()).unwrap();
     let value = envelope["secrets"]["KEYWARD_VAULT"]["value"]
         .as_str()
         .unwrap();
-    age::decrypt(identity, &STANDARD.decode(value).unwrap()).unwrap()
+    STANDARD.decode(value).unwrap()
 }
 
-fn identity_in(path: &Path, passphrase: Option<&str>) -> age::x25519::Identity {
+/// The decrypted, padded JSON record of a vault file, with `identity`.
+fn record(vault: &[u8], identity: &Key) -> Vec<u8> {
+    identity.decrypt(&ciphertext(vault))
+}
+
+/// The tags of the recipient stanzas in a vault file's age header, without
+/// age's grease: ["X25519"] for a classic vault, ["mlkem768x25519"] for a
+/// post-quantum one.
+fn stanzas(vault: &[u8]) -> Vec<String> {
+    let ciphertext = ciphertext(vault);
+    let end = ciphertext.windows(4).position(|w| w == b"--- ").unwrap();
+    String::from_utf8(ciphertext[..end].to_vec())
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("-> "))
+        .map(|stanza| stanza.split(' ').next().unwrap().to_owned())
+        .filter(|tag| !tag.ends_with("-grease"))
+        .collect()
+}
+
+fn identity_in(path: &Path, passphrase: Option<&str>) -> Key {
     let bytes = fs::read(path).unwrap();
     let text = match passphrase {
         None => String::from_utf8(bytes).unwrap(),
@@ -320,11 +404,14 @@ fn identity_in(path: &Path, passphrase: Option<&str>) -> age::x25519::Identity {
             String::from_utf8(age::decrypt(&identity, &bytes).unwrap()).unwrap()
         }
     };
-    text.lines()
+    let line = text
+        .lines()
         .find(|l| l.starts_with("AGE-SECRET-KEY-"))
-        .unwrap()
-        .parse()
-        .unwrap()
+        .unwrap();
+    match line.strip_prefix("AGE-SECRET-KEY-PQ-") {
+        Some(_) => Key::PostQuantum(line.parse().unwrap()),
+        None => Key::Classic(line.parse().unwrap()),
+    }
 }
 
 /// Gives a child the descriptor of `file` as fd 3.
@@ -706,13 +793,13 @@ fn a_terminal_shows_the_refused_rollback_and_the_restoring_push() {
 
 /// A vault.toml like `genuine`, holding `record` encrypted to `recipient`:
 /// what anyone can make, since the recipient is public.
-fn forge(genuine: &[u8], recipient: &age::x25519::Recipient, record: &[u8]) -> Vec<u8> {
+fn forge(genuine: &[u8], recipient: &Key, record: &[u8]) -> Vec<u8> {
     let text = String::from_utf8(genuine.to_vec()).unwrap();
     let envelope: toml::Value = toml::from_str(&text).unwrap();
     let old = envelope["secrets"]["KEYWARD_VAULT"]["value"]
         .as_str()
         .unwrap();
-    let new = STANDARD.encode(age::encrypt(recipient, record).unwrap());
+    let new = STANDARD.encode(recipient.encrypt(record));
     text.replace(old, &new).into_bytes()
 }
 
@@ -746,7 +833,7 @@ fn a_forged_vault_on_the_remote_is_refused_and_a_push_replaces_it() {
     forged["sync_key"] = json!(STANDARD.encode([7u8; 32]));
     for fake in [&stripped, &forged] {
         let bytes = serde_json::to_vec(fake).unwrap();
-        publish(&world, &forge(&genuine, &identity.to_public(), &bytes));
+        publish(&world, &forge(&genuine, &identity, &bytes));
         let before = (b.vault_bytes(), fs::read(b.state()).unwrap());
         b.fails(&["vault", "pull"], 4, "without this vault's sync key");
         assert_eq!((b.vault_bytes(), fs::read(b.state()).unwrap()), before);
@@ -765,7 +852,7 @@ fn a_forged_vault_on_the_remote_is_refused_and_a_push_replaces_it() {
     // A machine that never knew the vault trusts the first version it sees,
     // here the forgery without a sync key.
     let bytes = serde_json::to_vec(&stripped).unwrap();
-    publish(&world, &forge(&genuine, &identity.to_public(), &bytes));
+    publish(&world, &forge(&genuine, &identity, &bytes));
     let c = world.machine("c");
     c.clone_with(&key);
     assert!(c.config().contains("ProxyCommand"));
@@ -924,9 +1011,20 @@ fn a_terminal_asks_which_version_to_keep_or_edits_it() {
 
 #[test]
 fn the_ciphertext_size_does_not_reveal_how_many_hosts_or_keys() {
+    padding_hides_the_contents(|m, name| m.plain_key(name), "X25519");
+}
+
+#[test]
+fn a_post_quantum_vault_is_padded_alike_despite_its_larger_header() {
+    padding_hides_the_contents(|m, name| m.pq_key(name), "mlkem768x25519");
+}
+
+/// Vaults encrypted to a key from `new_key` (whose age header holds one
+/// `stanza`) differ in size only by age's random grease, whatever they hold.
+fn padding_hides_the_contents(new_key: fn(&Machine<'_>, &str) -> (PathBuf, String), stanza: &str) {
     let world = World::new();
     let small = world.machine("small");
-    let (key, recipient) = small.plain_key("age.txt");
+    let (key, recipient) = new_key(&small, "age.txt");
     small.ok(&[
         "vault",
         "init",
@@ -948,6 +1046,10 @@ fn the_ciphertext_size_does_not_reveal_how_many_hosts_or_keys() {
     }
     let identity = identity_in(&key, None);
     let (a, b) = (small.vault_bytes(), large.vault_bytes());
+    assert_eq!(
+        (stanzas(&a), stanzas(&b)),
+        (vec![stanza.to_owned()], vec![stanza.to_owned()])
+    );
     let (ra, rb) = (record(&a, &identity), record(&b, &identity));
     assert_eq!(ra.len(), 65536);
     assert_eq!(rb.len(), 65536, "still the first step");
@@ -1219,7 +1321,7 @@ fn init_without_a_terminal_takes_every_answer_as_a_flag() {
     assert_eq!(created["remote"], "https://github.com/tester/mine");
     assert_eq!(created["revision"], 1);
     let identity = identity_in(&key, Some(PHRASE));
-    assert_eq!(created["recipient"], identity.to_public().to_string());
+    assert_eq!(created["recipient"], identity.recipient());
     assert!(stderr(&out).contains("⚠ Keep a copy of your age key file"));
     assert_eq!(record(&a.vault_bytes(), &identity).len(), 65536);
     assert!(world.path("gh/mine/HEAD").exists());
@@ -1731,7 +1833,7 @@ fn rekey_without_a_terminal_moves_the_vault_to_another_key() {
     let key = PathBuf::from(rekeyed["age_key_file"].as_str().unwrap());
     assert_eq!(key, a.home.join(".config/keyward/age.txt.age"));
     let identity = identity_in(&key, Some(PHRASE));
-    assert_eq!(rekeyed["recipient"], identity.to_public().to_string());
+    assert_eq!(rekeyed["recipient"], identity.recipient());
     assert_eq!(record(&a.vault_bytes(), &identity).len(), 65536);
 }
 
@@ -1817,7 +1919,7 @@ fn other_machines_follow_a_rekey() {
     forged["sync_key"] = old_record["sync_key"].clone();
     forged.as_object_mut().unwrap().remove("previous_sync_key");
     let bytes = serde_json::to_vec(&forged).unwrap();
-    publish(&world, &forge(&current, &new_identity.to_public(), &bytes));
+    publish(&world, &forge(&current, &new_identity, &bytes));
     b.fails(&["vault", "pull"], 4, "without this vault's sync key");
     assert!(b.config().contains("Host from-c"));
 }
@@ -1857,7 +1959,7 @@ fn two_rekeys_before_a_push_still_retire_the_old_sync_key() {
     forged.as_object_mut().unwrap().remove("previous_sync_key");
     forged["revision"] = json!(99);
     let bytes = serde_json::to_vec(&forged).unwrap();
-    publish(&world, &forge(&current, &identity.to_public(), &bytes));
+    publish(&world, &forge(&current, &identity, &bytes));
     b.fails(&["vault", "pull"], 4, "without this vault's sync key");
 }
 
@@ -1917,8 +2019,9 @@ fn rekey_in_a_terminal_creates_the_key_and_asks() {
         &[
             "New age key:",
             "After you push, every machine needs the new key file to open the vault.",
-            "Re-encrypt the vault (v2) for age1",
-            "✓ Re-encrypted the vault as v3 for age1",
+            "Re-encrypt the vault (v2) for the post-quantum age key age1pq1",
+            "✓ Re-encrypted the vault as v3 for the post-quantum age key age1pq1",
+            "Every other machine needs fnox 1.52.0 or newer and a copy of",
         ],
     );
     assert!(!shown.contains(PHRASE), "{shown}");
@@ -1934,4 +2037,291 @@ fn rekey_in_a_terminal_creates_the_key_and_asks() {
     );
     assert_eq!(status, 0, "{shown}");
     shows(&shown, &["Host bastion"]);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Post-quantum keys
+
+/// The abbreviated form kw shows of a post-quantum recipient.
+fn short(recipient: &str) -> String {
+    format!("{}…{}", &recipient[..16], &recipient[recipient.len() - 8..])
+}
+
+#[test]
+fn a_new_age_key_is_post_quantum_and_passphrase_protected() {
+    let world = World::new();
+    let a = world.machine("a");
+    let out = a.input(
+        &[
+            "vault",
+            "init",
+            "--new-age-key",
+            "--passphrase-stdin",
+            "--remote",
+            URL,
+            "--json",
+        ],
+        &format!("{PHRASE}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["created_age_key"], true);
+    let recipient = created["recipient"].as_str().unwrap();
+    assert!(
+        recipient.starts_with("age1pq1") && recipient.len() > 1900,
+        "{recipient}"
+    );
+    // Messages abbreviate it.
+    assert!(
+        stderr(&out).contains(&format!(
+            "Created the post-quantum age key {}",
+            text(&a.home.join(".config/keyward/age.txt.age"))
+        )) && stderr(&out).contains(&short(recipient))
+            && !stderr(&out).contains(recipient),
+        "{}",
+        stderr(&out)
+    );
+    // The key file: age's passphrase format (scrypt), as `age -p` writes,
+    // around a post-quantum identity.
+    let key = PathBuf::from(created["age_key_file"].as_str().unwrap());
+    assert_eq!(
+        fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let sealed = fs::read(&key).unwrap();
+    assert!(sealed.starts_with(b"age-encryption.org/v1\n-> scrypt "));
+    assert!(!String::from_utf8_lossy(&sealed).contains("AGE-SECRET-KEY"));
+    let identity = identity_in(&key, Some(PHRASE));
+    assert!(matches!(identity, Key::PostQuantum(_)));
+    assert_eq!(identity.recipient(), recipient);
+    // The vault: one mlkem768x25519 stanza, the record padded as before.
+    let vault = a.vault_bytes();
+    assert_eq!(stanzas(&vault), ["mlkem768x25519"]);
+    let toml: toml::Value = toml::from_str(std::str::from_utf8(&vault).unwrap()).unwrap();
+    assert_eq!(
+        toml["providers"]["age"]["recipients"][0].as_str(),
+        Some(recipient)
+    );
+    let opened: Value = serde_json::from_slice(&record(&vault, &identity)).unwrap();
+    assert_eq!(
+        (opened["recipient"].as_str(), &opened["revision"]),
+        (Some(recipient), &json!(1))
+    );
+    assert_eq!(record(&vault, &identity).len(), 65536);
+    assert!(a.ok(&["settings"]).contains(text(&key)));
+}
+
+#[test]
+fn a_classic_vault_moves_to_a_post_quantum_key_and_other_machines_follow() {
+    let world = World::new();
+    let a = world.machine("a");
+    let old = a.vault();
+    let b = world.machine("b");
+    b.clone_with(&old);
+    let before = a.vault_bytes();
+    assert_eq!(stanzas(&before), ["X25519"]);
+
+    let (new, recipient) = a.pq_key("pq.txt");
+    let out = a.ok(&["vault", "rekey", "--age-key-file", text(&new), "--yes"]);
+    shows(
+        &out,
+        &[
+            &format!(
+                "✓ Re-encrypted the vault as v3 for the post-quantum age key {} (key file {}). \
+                 Run `kw vault push` to publish it.",
+                short(&recipient),
+                text(&new)
+            ),
+            &format!(
+                "Every other machine needs fnox 1.52.0 or newer and a copy of {}: there, run \
+                 `kw vault pull --age-key-file PATH` after this push.",
+                text(&new)
+            ),
+            &format!(
+                "Once every machine has pulled it, delete the old key file {}: it opens only \
+                 older copies",
+                text(&old)
+            ),
+        ],
+    );
+    assert!(!out.contains(&recipient), "{out}");
+    let after = a.vault_bytes();
+    assert_eq!(stanzas(&after), ["mlkem768x25519"]);
+    let identity = identity_in(&new, None);
+    assert_eq!(record(&after, &identity).len(), 65536);
+    let state = fs::read_to_string(a.state()).unwrap();
+    assert!(
+        state.contains(&format!("recipient = \"{recipient}\"")),
+        "{state}"
+    );
+    // The change shows abbreviated; JSON keeps the whole recipient.
+    let status = a.json(&["vault", "status", "--offline"]);
+    assert_eq!(
+        status["unpushed"],
+        json!([{"change": "~", "kind": "recipient", "name": recipient, "fields": []}])
+    );
+    let shown = a.ok(&["vault", "status", "--offline"]);
+    assert!(
+        shown.contains(&format!("~ age key: encrypted to {}\n", short(&recipient))),
+        "{shown}"
+    );
+    assert!(a.ok(&["vault", "push", "--yes"]).contains("Pushed v3"));
+
+    // B still has the old key: told the remote was rekeyed, abbreviated.
+    let out = b.fails(&["vault", "pull"], 4, "it was rekeyed");
+    assert!(stderr(&out).contains(&short(&recipient)) && !stderr(&out).contains(&recipient));
+    // With a copy of the new key file it follows.
+    let b_new = b.home.join("pq.txt");
+    fs::copy(&new, &b_new).unwrap();
+    let pulled = b.json(&["vault", "pull", "--age-key-file", text(&b_new)]);
+    assert_eq!(pulled["result"], "updated");
+    assert_eq!(stanzas(&b.vault_bytes()), ["mlkem768x25519"]);
+    assert_eq!(b.config(), BASE);
+    // Sync goes on as before: a change on B reaches A, versions count up.
+    b.hosts(&format!("{BASE}Host from-b\n"));
+    assert!(b.ok(&["vault", "push", "--yes"]).contains("Pushed v4"));
+    assert!(a.ok(&["vault", "pull"]).contains("Updated to v4"));
+    assert!(a.config().contains("Host from-b"));
+    assert_eq!(
+        world.remote_log().len(),
+        1,
+        "the remote keeps only the latest version"
+    );
+    // A fresh clone validates the post-quantum latest version.
+    let c = world.machine("c");
+    c.clone_with(&new);
+    assert_eq!(c.json(&["vault", "status", "--offline"])["revision"], 4);
+    // Still padded: the record is one step whatever it holds.
+    assert_eq!(record(&c.vault_bytes(), &identity).len(), 65536);
+}
+
+/// A stand-in for fnox 1.50.0: it reports that version and does what the
+/// real fnox does, so only the version check tells them apart.
+fn old_fnox(world: &World) -> PathBuf {
+    let path = world.path("bin/fnox-1.50");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'fnox 1.50.0'; exit 0; fi\nexec '{}' \"$@\"\n",
+            fnox()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn post_quantum_vaults_need_fnox_1_52_and_classic_ones_do_not() {
+    let world = World::new();
+    let old = old_fnox(&world);
+    let with_old = |m: &Machine<'_>, args: &[&str]| -> Output {
+        m.command(args)
+            .env("KEYWARD_FNOX_BIN", &old)
+            .output()
+            .unwrap()
+    };
+    const NEEDED: &str = "fnox 1.52.0 or newer is required for post-quantum vaults (age1pq1… \
+                          keys); found fnox 1.50.0. Upgrade fnox on this machine, then try again";
+    let refused = |out: &Output| {
+        assert_eq!(code(out), 1, "{}", stderr(out));
+        assert!(stderr(out).contains(NEEDED), "{}", stderr(out));
+    };
+
+    // A classic vault reads, changes and syncs with the older fnox.
+    let a = world.machine("a");
+    let key = a.vault();
+    for args in [
+        &["host", "list"][..],
+        &["host", "add", "extra", "--hostname", "extra.example"],
+        &["vault", "push", "--yes"],
+        &["vault", "status"],
+    ] {
+        let out = with_old(&a, args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    }
+    let b = world.machine("b");
+    let copy = b.home.join("age.txt");
+    fs::copy(&key, &copy).unwrap();
+    let out = with_old(&b, &["vault", "clone", URL, "--age-key-file", text(&copy)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // A new key would be post-quantum: refused before its passphrase is
+    // asked or anything is written.
+    let c = world.machine("c");
+    let out = c
+        .command(&[
+            "vault",
+            "init",
+            "--new-age-key",
+            "--passphrase-stdin",
+            "--remote",
+            URL,
+        ])
+        .env("KEYWARD_FNOX_BIN", &old)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    refused(&out);
+    assert!(!c.home.join(".config/keyward").exists() && !c.repo.exists());
+    let (pq, recipient) = c.pq_key("pq.txt");
+    refused(&with_old(&c, &["vault", "init", "--recipient", &recipient]));
+    refused(&with_old(
+        &c,
+        &["vault", "init", "--age-key-file", text(&pq)],
+    ));
+    assert!(!c.repo.exists());
+    let before = a.vault_bytes();
+    refused(&with_old(
+        &a,
+        &[
+            "vault",
+            "rekey",
+            "--new-age-key",
+            "--passphrase-stdin",
+            "--yes",
+        ],
+    ));
+    let (a_pq, _) = a.pq_key("pq.txt");
+    refused(&with_old(
+        &a,
+        &["vault", "rekey", "--age-key-file", text(&a_pq), "--yes"],
+    ));
+    assert_eq!(a.vault_bytes(), before);
+    assert!(!a.home.join(".config/keyward/age.txt.age").exists());
+
+    // Once the vault is post-quantum, the older fnox can neither read nor
+    // write nor sync it.
+    a.ok(&["vault", "rekey", "--age-key-file", text(&a_pq), "--yes"]);
+    let rekeyed = a.vault_bytes();
+    for args in [
+        &["host", "list"][..],
+        &["host", "add", "late", "--hostname", "late.example"],
+        &["vault", "push", "--yes"],
+    ] {
+        refused(&with_old(&a, args));
+    }
+    assert_eq!(a.vault_bytes(), rekeyed);
+    a.ok(&["vault", "push", "--yes"]);
+    let b_pq = b.home.join("pq.txt");
+    fs::copy(&a_pq, &b_pq).unwrap();
+    let before = (b.vault_bytes(), fs::read(b.state()).unwrap());
+    refused(&with_old(
+        &b,
+        &["vault", "pull", "--age-key-file", text(&b_pq)],
+    ));
+    refused(&with_old(&b, &["vault", "pull"]));
+    assert_eq!((b.vault_bytes(), fs::read(b.state()).unwrap()), before);
+    let d = world.machine("d");
+    let d_pq = d.home.join("pq.txt");
+    fs::copy(&a_pq, &d_pq).unwrap();
+    refused(&with_old(
+        &d,
+        &["vault", "clone", URL, "--age-key-file", text(&d_pq)],
+    ));
+    assert!(!d.repo.exists());
+    // With fnox 1.52.0 they follow.
+    b.ok(&["vault", "pull", "--age-key-file", text(&b_pq)]);
+    d.ok(&["vault", "clone", URL, "--age-key-file", text(&d_pq)]);
+    assert_eq!(b.config(), d.config());
 }

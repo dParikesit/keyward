@@ -276,7 +276,7 @@ impl Machine<'_> {
     /// A vault with the test configuration, its keys (work for bastion,
     /// homelab for homelab only) and an OpenPGP key, pushed to the remote.
     fn seed(&self) {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let id = self.world.path("age.txt");
         if !id.exists() {
             fs::write(&id, identity.to_string().expose_secret()).unwrap();
@@ -1413,6 +1413,9 @@ fn a_linked_key_is_deleted_only_after_naming_its_hosts() {
 fn an_empty_local_vault_with_a_locked_agent() {
     let world = World::new();
     let a = world.machine("a");
+    // A classic key (age deprecates them for new keys): such vaults keep
+    // working.
+    #[allow(deprecated)]
     let identity = age::x25519::Identity::generate();
     let id = world.path("age.txt");
     fs::write(&id, identity.to_string().expose_secret()).unwrap();

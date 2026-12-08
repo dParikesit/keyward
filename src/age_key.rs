@@ -1,35 +1,127 @@
 //! This machine's age identity: a new one, passphrase-protected like
 //! `age -p`, or the public recipient of an existing key file.
+//!
+//! New keys are post-quantum (ML-KEM-768 + X25519, `age1pq1…`). Classic
+//! X25519 keys (`age1…`), which the age crate deprecates for new
+//! encryption, stay supported for the vaults that already use them: this
+//! module is the one place that names their types.
+#![allow(deprecated)]
+
 use crate::error::Exit;
 use age::{
+    pq,
     secrecy::{ExposeSecret, SecretString},
     x25519,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
+    fmt,
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 use zeroize::Zeroizing;
 
 const MAX_IDENTITY: u64 = 64 * 1024;
 
-/// A generated identity, not yet written anywhere.
+/// The age header stanza of a post-quantum recipient (C2SP age spec).
+pub const PQ_STANZA: &str = "mlkem768x25519";
+/// The age header stanza of a classic recipient.
+pub const CLASSIC_STANZA: &str = "X25519";
+
+/// A native age recipient: post-quantum, what new keys use, or classic
+/// X25519, which vaults made before keep until they are rekeyed.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Recipient {
+    PostQuantum(pq::Recipient),
+    Classic(x25519::Recipient),
+}
+
+impl Recipient {
+    /// Safe against a future quantum computer (age1pq1…).
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Self::PostQuantum(_))
+    }
+
+    /// The tag of the one stanza a file encrypted to it has in its header.
+    pub fn stanza(&self) -> &'static str {
+        match self {
+            Self::PostQuantum(_) => PQ_STANZA,
+            Self::Classic(_) => CLASSIC_STANZA,
+        }
+    }
+
+    /// `plaintext` encrypted to this recipient (binary age format).
+    pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        Ok(match self {
+            Self::PostQuantum(recipient) => age::encrypt(recipient, plaintext)?,
+            Self::Classic(recipient) => age::encrypt(recipient, plaintext)?,
+        })
+    }
+}
+
+impl FromStr for Recipient {
+    type Err = anyhow::Error;
+
+    /// Parses a native recipient. The HRPs differ (age1pq vs age), so a
+    /// string is at most one of the two.
+    fn from_str(text: &str) -> Result<Self> {
+        if let Ok(recipient) = text.parse::<pq::Recipient>() {
+            return Ok(Self::PostQuantum(recipient));
+        }
+        text.parse::<x25519::Recipient>()
+            .map(Self::Classic)
+            .map_err(|_| anyhow!("not a native age recipient"))
+    }
+}
+
+impl fmt::Display for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PostQuantum(recipient) => fmt::Display::fmt(recipient, f),
+            Self::Classic(recipient) => fmt::Display::fmt(recipient, f),
+        }
+    }
+}
+
+impl fmt::Debug for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&short(&self.to_string()))
+    }
+}
+
+/// A recipient to show in a message: a post-quantum one is about 2000
+/// characters, so it keeps the start and the end (as age does). A classic
+/// one stays whole.
+pub fn short(recipient: &str) -> String {
+    const HEAD: usize = 16;
+    const TAIL: usize = 8;
+    if recipient.len() <= 80 || !recipient.is_ascii() {
+        return recipient.to_owned();
+    }
+    format!(
+        "{}…{}",
+        &recipient[..HEAD],
+        &recipient[recipient.len() - TAIL..]
+    )
+}
+
+/// A generated (post-quantum) identity, not yet written anywhere.
 pub struct NewKey {
-    identity: x25519::Identity,
+    identity: pq::Identity,
 }
 
 impl NewKey {
     pub fn generate() -> Self {
         Self {
-            identity: x25519::Identity::generate(),
+            identity: pq::Identity::generate(),
         }
     }
 
-    pub fn recipient(&self) -> x25519::Recipient {
-        self.identity.to_public()
+    pub fn recipient(&self) -> Recipient {
+        Recipient::PostQuantum(self.identity.to_public())
     }
 
     /// Writes the identity to the new file `path` (never replacing one),
@@ -169,10 +261,24 @@ fn plaintext(
     Ok(text)
 }
 
-/// The native identities (`AGE-SECRET-KEY-…` lines) of the key file `path`,
-/// decrypted with `passphrase` if it is protected: what fnox takes as
-/// FNOX_AGE_KEY when the editor asked for the passphrase itself. Nothing is
-/// written anywhere.
+/// The recipient of a native identity line: post-quantum
+/// (`AGE-SECRET-KEY-PQ-1…`) or classic (`AGE-SECRET-KEY-1…`).
+fn native(line: &str) -> Option<Recipient> {
+    if !line.starts_with("AGE-SECRET-KEY-") {
+        return None;
+    }
+    if let Ok(identity) = line.parse::<pq::Identity>() {
+        return Some(Recipient::PostQuantum(identity.to_public()));
+    }
+    line.parse::<x25519::Identity>()
+        .ok()
+        .map(|identity| Recipient::Classic(identity.to_public()))
+}
+
+/// The native identities (`AGE-SECRET-KEY-…` lines, post-quantum or
+/// classic) of the key file `path`, decrypted with `passphrase` if it is
+/// protected: what fnox takes as FNOX_AGE_KEY when the editor asked for the
+/// passphrase itself. Nothing is written anywhere.
 pub fn unlock(
     path: &Path,
     passphrase: impl FnOnce() -> Result<Zeroizing<String>>,
@@ -182,7 +288,7 @@ pub fn unlock(
         .map_err(|_| Exit::input(format!("{} is not an age key file", path.display())))?;
     let mut identities = Zeroizing::new(String::new());
     for line in text.lines().map(str::trim) {
-        if line.starts_with("AGE-SECRET-KEY-") && line.parse::<x25519::Identity>().is_ok() {
+        if native(line).is_some() {
             identities.push_str(line);
             identities.push('\n');
         }
@@ -197,17 +303,17 @@ pub fn unlock(
     Ok(identities)
 }
 
-/// The public recipient of the identity in `path`: a plaintext identity
-/// file, or one encrypted with a passphrase (asked for with `passphrase`).
+/// The public recipient of the (first) identity in `path`: a plaintext
+/// identity file, or one encrypted with a passphrase (asked for with
+/// `passphrase`).
 pub fn recipient(
     path: &Path,
     passphrase: impl FnOnce() -> Result<Zeroizing<String>>,
-) -> Result<x25519::Recipient> {
+) -> Result<Recipient> {
     let identities = unlock(path, passphrase)?;
     identities
         .lines()
-        .find_map(|line| line.parse::<x25519::Identity>().ok())
-        .map(|identity| identity.to_public())
+        .find_map(native)
         .context("no native age identity")
 }
 
@@ -229,7 +335,27 @@ mod tests {
         assert!(is_protected(&path).unwrap());
         let read = recipient(&path, || Ok(Zeroizing::new("fixture phrase".into()))).unwrap();
         assert_eq!(read.to_string(), key.recipient().to_string());
+        // New keys are post-quantum.
+        assert!(read.is_post_quantum() && read.to_string().starts_with("age1pq1"));
         assert!(recipient(&path, || Ok(Zeroizing::new("wrong".into()))).is_err());
+        // The file is a standard passphrase-encrypted age file (scrypt), as
+        // `age -p` writes: one scrypt stanza, no other recipient.
+        let bytes = fs::read(&path).unwrap();
+        let header = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).into_owned();
+        assert!(
+            header.starts_with("age-encryption.org/v1\n-> scrypt "),
+            "{header}"
+        );
+        let scrypt = age::scrypt::Identity::new(SecretString::from("fixture phrase".to_owned()));
+        let inner = String::from_utf8(age::decrypt(&scrypt, &bytes).unwrap()).unwrap();
+        let mut lines = inner.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("# public key: {}", key.recipient())
+        );
+        let secret = lines.next().unwrap();
+        assert!(secret.starts_with("AGE-SECRET-KEY-PQ-1"), "{secret}");
+        assert_eq!(lines.next(), None);
         let before = fs::read(&path).unwrap();
         assert!(NewKey::generate().write(&path, "other").is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -243,9 +369,12 @@ mod tests {
 
         // The identity itself, for fnox: only its AGE-SECRET-KEY lines.
         let unlocked = unlock(&path, || Ok(Zeroizing::new("fixture phrase".into()))).unwrap();
-        assert!(unlocked.starts_with("AGE-SECRET-KEY-") && unlocked.lines().count() == 1);
-        let parsed: x25519::Identity = unlocked.trim().parse().unwrap();
+        assert!(unlocked.starts_with("AGE-SECRET-KEY-PQ-1") && unlocked.lines().count() == 1);
+        let parsed: pq::Identity = unlocked.trim().parse().unwrap();
         assert_eq!(parsed.to_public().to_string(), key.recipient().to_string());
+        // It opens what is encrypted to the recipient.
+        let sealed = key.recipient().encrypt(b"vault").unwrap();
+        assert_eq!(age::decrypt(&parsed, &sealed).unwrap(), b"vault");
         let err = unlock(&path, || Ok(Zeroizing::new("wrong".into()))).unwrap_err();
         assert!(format!("{err:#}").contains(WRONG_PASSPHRASE));
         let text = format!("# comment\n{}\n", identity.to_string().expose_secret());
@@ -255,5 +384,67 @@ mod tests {
             unlocked.as_str(),
             format!("{}\n", identity.to_string().expose_secret())
         );
+    }
+
+    #[test]
+    fn recipients_are_post_quantum_or_classic_and_canonical() {
+        let pq_identity = pq::Identity::generate();
+        let classic_identity = x25519::Identity::generate();
+        let pq_text = pq_identity.to_public().to_string();
+        let classic_text = classic_identity.to_public().to_string();
+        let pq: Recipient = pq_text.parse().unwrap();
+        let classic: Recipient = classic_text.parse().unwrap();
+        assert!(pq.is_post_quantum() && !classic.is_post_quantum());
+        assert_eq!((pq.stanza(), classic.stanza()), (PQ_STANZA, CLASSIC_STANZA));
+        assert_eq!(
+            (pq.to_string(), classic.to_string()),
+            (pq_text.clone(), classic_text.clone())
+        );
+        // Around 2 KB against 62 characters.
+        assert!(
+            pq_text.len() > 1900 && classic_text.len() == 62,
+            "{}",
+            pq_text.len()
+        );
+        // Recipients are lowercase; anything else is not a native recipient.
+        for bad in [
+            pq_text.to_uppercase(),
+            classic_text.to_uppercase(),
+            "age1pq1".into(),
+            "age1".into(),
+            pq_identity.to_string().expose_secret().to_owned(),
+            "ssh-ed25519 AAAA".into(),
+        ] {
+            assert!(bad.parse::<Recipient>().is_err(), "{bad}");
+        }
+        // Messages abbreviate a post-quantum recipient, never a classic one.
+        assert_eq!(short(&classic_text), classic_text);
+        let shown = short(&pq_text);
+        assert!(
+            shown.starts_with(&pq_text[..16]) && shown.ends_with(&pq_text[pq_text.len() - 8..])
+        );
+        assert_eq!(shown.chars().count(), 25);
+        assert_eq!(format!("{pq:?}"), shown);
+        // Both kinds of identity line, in one file, unlock; the first names
+        // the recipient.
+        let dir = tempfile::tempdir().unwrap();
+        let both = dir.path().join("both.txt");
+        fs::write(
+            &both,
+            format!(
+                "# two keys\n{}\n{}\n",
+                classic_identity.to_string().expose_secret(),
+                pq_identity.to_string().expose_secret()
+            ),
+        )
+        .unwrap();
+        let unlocked = unlock(&both, || panic!("plaintext")).unwrap();
+        assert_eq!(unlocked.lines().count(), 2);
+        assert_eq!(recipient(&both, || panic!("plaintext")).unwrap(), classic);
+        // Encrypting works for both kinds.
+        let sealed = classic.encrypt(b"x").unwrap();
+        assert_eq!(age::decrypt(&classic_identity, &sealed).unwrap(), b"x");
+        let sealed = pq.encrypt(b"y").unwrap();
+        assert_eq!(age::decrypt(&pq_identity, &sealed).unwrap(), b"y");
     }
 }

@@ -44,7 +44,7 @@ fn entry_name(kind: &str, name: &str) -> String {
     match kind {
         "global" => "global settings".into(),
         "order" => "order of the SSH config entries".into(),
-        "recipient" => format!("age key: encrypted to {name}"),
+        "recipient" => format!("age key: encrypted to {}", crate::age_key::short(name)),
         _ => format!("{kind} {name}"),
     }
 }

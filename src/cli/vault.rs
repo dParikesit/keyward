@@ -2,7 +2,7 @@
 use super::{Yes, visible};
 use crate::{
     Paths,
-    age_key::{self, NewKey},
+    age_key::{self, NewKey, Recipient, short},
     agent,
     error::Exit,
     export, integration,
@@ -29,6 +29,10 @@ Create an encrypted vault, the age key that opens it, and its Git repository.
 In a terminal it asks for the age key (create a new one, protected with a passphrase, or use an \
 existing key file), offers to create a public GitHub repository with gh, and then offers to \
 import ~/.ssh/config and to add the Include for the agent's runtime config.
+
+A new age key is post-quantum (ML-KEM-768 + X25519, age1pq1…), so a vault on a public \
+repository resists \"harvest now, decrypt later\". It needs fnox 1.52.0 or newer on every \
+machine. An existing classic key (age1…) still works.
 
 Without a terminal, choose the key with --new-age-key (its passphrase comes from \
 --passphrase-stdin or --passphrase-fd), --age-key-file PATH or --recipient, and the remote with \
@@ -99,11 +103,14 @@ const REKEY_ABOUT: &str = "\
 Re-encrypt the vault to another age key, as a new revision.
 
 Create a new key with --new-age-key (its passphrase comes from a terminal prompt, \
---passphrase-stdin or --passphrase-fd), or use an existing key file with --age-key-file. The \
-current key must still open the vault. The new key's path is saved in settings, and the vault \
-gets a new sync key (machines that knew the old one follow). After `kw vault push`, every \
-machine needs the new key file: `kw vault pull --age-key-file PATH`. The old key still opens \
-older copies, including old versions GitHub may keep reachable by commit hash.";
+--passphrase-stdin or --passphrase-fd), or use an existing key file with --age-key-file. A new \
+key is post-quantum (age1pq1…): this is how a vault moves from a classic key (age1…) to one, \
+and it needs fnox 1.52.0 or newer. The current key must still open the vault. The new key's \
+path is saved in settings, and the vault gets a new sync key (machines that knew the old one \
+follow). An unlocked agent takes the re-encrypted vault and stays unlocked. After `kw vault \
+push`, every machine needs the new key file (and, for a post-quantum key, fnox 1.52.0): `kw \
+vault pull --age-key-file PATH`. The old key still opens older copies, including old versions \
+GitHub may keep reachable by commit hash: those stay encrypted to it.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Prefer {
@@ -365,11 +372,11 @@ fn key_passphrase(
 enum KeyChoice {
     /// Created at the path once the command commits to it.
     New(NewKey, PathBuf, Zeroizing<String>),
-    Existing(PathBuf, age::x25519::Recipient),
+    Existing(PathBuf, Recipient),
 }
 
 impl KeyChoice {
-    fn recipient(&self) -> age::x25519::Recipient {
+    fn recipient(&self) -> Recipient {
         match self {
             Self::New(key, _, _) => key.recipient(),
             Self::Existing(_, recipient) => recipient.clone(),
@@ -428,8 +435,12 @@ fn choose_key(
                 path.display()
             ))
         );
+        // A new key is post-quantum: before asking for its passphrase, the
+        // fnox here must be able to use it.
+        let key = NewKey::generate();
+        vault::require_fnox(&key.recipient())?;
         let passphrase = new_passphrase(ui, passphrase)?;
-        return Ok(Some(KeyChoice::New(NewKey::generate(), path, passphrase)));
+        return Ok(Some(KeyChoice::New(key, path, passphrase)));
     }
     let path = match age_key_file {
         Some(path) => path,
@@ -452,6 +463,7 @@ fn choose_key(
         )));
     }
     let recipient = age_key::recipient(&path, key_passphrase(ui, passphrase, &path))?;
+    vault::require_fnox(&recipient)?;
     Ok(Some(KeyChoice::Existing(path, recipient)))
 }
 
@@ -465,8 +477,9 @@ fn key_matches(ui: &Ui, given: &PassphraseArgs, path: &Path, recipient: &str) ->
     ensure!(
         actual.to_string() == recipient,
         Exit::input(format!(
-            "{} is the age key of {actual}, not of {recipient}",
-            path.display()
+            "{} is the age key of {actual:?}, not of {}",
+            path.display(),
+            short(recipient)
         ))
     );
     Ok(())
@@ -599,7 +612,7 @@ fn create_github(name: &str) -> Result<String> {
 fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
     let exists = vault::exists(p);
     if let Some(recipient) = &args.recipient {
-        vault::parse_recipient(recipient)?;
+        vault::require_fnox(&vault::parse_recipient(recipient)?)?;
     }
     if let Some(url) = &args.remote {
         sync::check_url(url)?;
@@ -625,8 +638,10 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
             ensure!(
                 recipient == current,
                 Exit::input(format!(
-                    "the vault at {} is encrypted to {current}, not {recipient}",
-                    p.repo.display()
+                    "the vault at {} is encrypted to {}, not {}",
+                    p.repo.display(),
+                    short(current),
+                    short(recipient)
                 ))
             );
         }
@@ -663,10 +678,11 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
         ensure!(
             key.recipient().to_string() == *current,
             Exit::input(format!(
-                "{} is not the age key of the vault at {} (encrypted to {current}); to move \
-                 the vault to it, run `kw vault rekey --age-key-file {}`",
+                "{} is not the age key of the vault at {} (encrypted to {}); to move the vault \
+                 to it, run `kw vault rekey --age-key-file {}`",
                 key.path().display(),
                 p.repo.display(),
+                short(current),
                 key.path().display()
             ))
         );
@@ -686,7 +702,11 @@ fn init(p: &Paths, ui: &Ui, args: Init) -> Result<()> {
     if let Some(key) = &key {
         key.create()?;
         if matches!(key, KeyChoice::New(..)) {
-            eprintln!("Created the age key {} ({recipient})", key.path().display());
+            eprintln!(
+                "Created the post-quantum age key {} ({})",
+                key.path().display(),
+                short(&recipient)
+            );
         }
     }
     // A new key file that no vault or setting uses yet, if this fails.
@@ -1376,9 +1396,16 @@ fn rekey(
             "refusing to re-encrypt the vault without confirmation; pass --yes"
         ));
     }
+    // The key file that opens the vault now, to name once it is replaced.
+    let previous_key = settings::identity_path()?;
     let key = choose_key(ui, new_age_key, age_key_file, passphrase, "New age key")?
         .context("no age key chosen")?;
     let recipient = key.recipient();
+    let kind = if recipient.is_post_quantum() {
+        "post-quantum age key"
+    } else {
+        "classic age key"
+    };
     let rekeyed = sync::rekey(p, &recipient, |vault| {
         if !yes && ui.interactive() {
             eprintln!("After you push, every machine needs the new key file to open the vault.");
@@ -1386,7 +1413,7 @@ fn rekey(
         ui.confirm(
             yes,
             &format!(
-                "re-encrypt the vault (v{}) for {recipient}",
+                "re-encrypt the vault (v{}) for the {kind} {recipient:?}",
                 vault.revision()
             ),
         )?;
@@ -1395,18 +1422,22 @@ fn rekey(
     vault::forget();
     settings::set_identity(p, key.path()).with_context(|| {
         format!(
-            "the vault is now encrypted to {recipient}; save its key with `kw settings set \
+            "the vault is now encrypted to {recipient:?}; save its key with `kw settings set \
              age-key-file {}`",
             key.path().display()
         )
     })?;
     keep_a_copy(Some(key.path()));
+    let previous_key = (previous_key != key.path()).then_some(previous_key);
     #[derive(Serialize)]
     struct Report<'a> {
         recipient: &'a str,
         previous: &'a str,
+        post_quantum: bool,
         revision: u64,
         age_key_file: &'a Path,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        previous_age_key_file: Option<&'a Path>,
         created_age_key: bool,
         agent: &'a agent::Refreshed,
     }
@@ -1415,19 +1446,73 @@ fn rekey(
     let report = Report {
         recipient: &rekeyed.recipient,
         previous: &rekeyed.previous,
+        post_quantum: recipient.is_post_quantum(),
         revision: rekeyed.revision,
         age_key_file: key.path(),
+        previous_age_key_file: previous_key.as_deref(),
         created_age_key: matches!(key, KeyChoice::New(..)),
         agent: &rekeyed.agent,
     };
     ui.emit(&report, |out| {
-        writeln!(
+        write!(
             out,
-            "✓ Re-encrypted the vault as v{} for {} (key file {}). Run `kw vault push` to \
-             publish it; the old key still opens older copies.",
-            rekeyed.revision,
-            rekeyed.recipient,
-            key.path().display()
+            "{}",
+            rekeyed_lines(&rekeyed, kind, key.path(), previous_key.as_deref())
         )
     })
+}
+
+/// What `vault rekey` tells people once the vault is re-encrypted: what
+/// the agent did, and what every other machine and the old key file need.
+fn rekeyed_lines(
+    rekeyed: &sync::Rekeyed,
+    kind: &str,
+    key: &Path,
+    previous: Option<&Path>,
+) -> String {
+    let mut text = format!(
+        "✓ Re-encrypted the vault as v{} for the {kind} {} (key file {}). Run `kw vault push` \
+         to publish it.\n",
+        rekeyed.revision,
+        short(&rekeyed.recipient),
+        key.display()
+    );
+    // The agent never reads the key file: an unlocked one got the
+    // re-encrypted vault from this command and stays unlocked.
+    match &rekeyed.agent {
+        agent::Refreshed::Updated(_) => text.push_str(
+            "✓ The agent stays unlocked: it holds the re-encrypted vault. The next `kw agent \
+             unlock` asks for the new key's passphrase.\n",
+        ),
+        agent::Refreshed::Locked => text.push_str(
+            "The agent is locked: `kw agent unlock` now asks for the new key's passphrase.\n",
+        ),
+        // Not running: `kw agent unlock` uses the new key like any command;
+        // failed: agent_warning said what to do.
+        _ => {}
+    }
+    let fnox = if kind.starts_with("post-quantum") {
+        let [major, minor, patch] = vault::PQ_FNOX;
+        format!("fnox {major}.{minor}.{patch} or newer and ")
+    } else {
+        String::new()
+    };
+    text.push_str(&format!(
+        "Every other machine needs {fnox}a copy of {}: there, run `kw vault pull --age-key-file \
+         PATH` after this push.\n",
+        key.display()
+    ));
+    match previous {
+        Some(previous) => text.push_str(&format!(
+            "Once every machine has pulled it, delete the old key file {}: it opens only older \
+             copies, which stay encrypted to it (including old versions GitHub may keep \
+             reachable by commit hash).\n",
+            previous.display()
+        )),
+        None => text.push_str(
+            "The old key opens only older copies, which stay encrypted to it (including old \
+             versions GitHub may keep reachable by commit hash).\n",
+        ),
+    }
+    text
 }

@@ -654,8 +654,9 @@ fn unverified(p: &Paths) -> Exit {
 
 fn rekeyed(recipient: &str) -> String {
     format!(
-        "the remote's vault is encrypted to another age key ({recipient}): it was rekeyed. Get \
-         that key file, then run `kw vault pull --age-key-file PATH`"
+        "the remote's vault is encrypted to another age key ({}): it was rekeyed. Get that key \
+         file, then run `kw vault pull --age-key-file PATH`",
+        crate::age_key::short(recipient)
     )
 }
 
@@ -664,8 +665,9 @@ fn rekeyed(recipient: &str) -> String {
 fn rekeyed_here(recipient: &str) -> String {
     format!(
         "this machine re-encrypted the vault to a new age key since its last sync, but the \
-         remote changed since under the old one ({recipient}). Rekey back with `kw vault rekey \
-         --age-key-file OLD-KEY`, pull, then rekey again (rekey on one machine at a time)"
+         remote changed since under the old one ({}). Rekey back with `kw vault rekey \
+         --age-key-file OLD-KEY`, pull, then rekey again (rekey on one machine at a time)",
+        crate::age_key::short(recipient)
     )
 }
 
@@ -1005,6 +1007,7 @@ pub fn clone_repo(p: &Paths, url: &str) -> Result<Cloned> {
         .context("remote has no checked-out vault branch")?;
     let tip = repo.tip(commit)?;
     let bytes = repo.blob(&tip.blob)?;
+    vault::require_fnox_for(&bytes)?;
     let opened = vault::open_all(&[&bytes])
         .context("invalid vault snapshot in the remote's latest version")?
         .remove(0);
@@ -1108,6 +1111,7 @@ pub fn push(p: &Paths, confirm: impl FnOnce(&PushPlan) -> Result<()>) -> Result<
     let mut index = IndexLock::acquire(&repo)?;
     repo.check_index(local.as_ref().map(|tip| tip.blob.as_str()))?;
     let working = read_vault(&repo.dir)?.context("missing working vault")?;
+    vault::require_fnox_for(&working)?;
     let state = load_state(p)?;
     let synced = state.as_ref().and_then(|s| s.synced.as_ref());
     let remote = if repo.remote_has_branch(&head.branch)? {
@@ -1399,6 +1403,7 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
         && let Some(local) = &head.commit
         && repo.is_ancestor(&remote.commit, local)?
     {
+        vault::require_fnox_for(&theirs_bytes)?;
         let theirs = vault::open_all(&[&theirs_bytes])
             .context("invalid vault snapshot in the remote's latest version")?
             .remove(0);
@@ -1432,6 +1437,8 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
     // state existed: this branch's tip, the last version it pushed or pulled).
     let theirs_recipient = vault::declared_recipient(&theirs_bytes)
         .context("invalid vault snapshot in the remote's latest version")?;
+    // A post-quantum remote needs a fnox that reads it, whichever key opens it.
+    vault::require_fnox_for(&theirs_bytes)?;
     let base_bytes = match synced {
         Some(s) => Some(s.vault.as_bytes().to_vec()),
         None => local.as_ref().map(|tip| repo.blob(&tip.blob)).transpose()?,
@@ -1455,10 +1462,11 @@ pub fn pull(p: &Paths, resolve: Resolver) -> Result<Pulled> {
             rekeyed_here(&theirs_recipient)
         } else {
             format!(
-                "the remote's vault is encrypted to another age key ({theirs_recipient}): it was \
-                 rekeyed, while this machine has unpushed changes under the current key. Get \
-                 the new key file, run `kw vault rekey --age-key-file PATH` (the current key \
-                 still opens your changes), then pull again"
+                "the remote's vault is encrypted to another age key ({}): it was rekeyed, while \
+                 this machine has unpushed changes under the current key. Get the new key file, \
+                 run `kw vault rekey --age-key-file PATH` (the current key still opens your \
+                 changes), then pull again",
+                crate::age_key::short(&theirs_recipient)
             )
         }));
     }
@@ -1870,13 +1878,16 @@ pub struct Rekeyed {
 /// the vault. Uses the current identity to decrypt both.
 pub fn rekey(
     p: &Paths,
-    recipient: &age::x25519::Recipient,
+    recipient: &crate::age_key::Recipient,
     confirm: impl FnOnce(&Vault) -> Result<()>,
 ) -> Result<Rekeyed> {
     let _lock = p.lock_repo()?;
     vault::require(p)?;
     let working = read_vault(&p.repo)?.context("missing working vault")?;
     let current = vault::declared_recipient(&working)?;
+    // Both the vault it opens and the one it writes need this fnox.
+    vault::require_fnox_for(&working)?;
+    vault::require_fnox(recipient)?;
     let mut state = load_state(p)?;
     // This machine's copy of the last synced version, if the current key
     // opens it (it then moves to the new key with the working vault).

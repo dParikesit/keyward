@@ -168,7 +168,7 @@ impl Env {
     /// A vault with an SSH config, an SSH key linked to `work`, and an
     /// OpenPGP signing key. Returns the key and the certificate.
     fn vault(&self) -> (PrivateKey, pgp::Cert) {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let id = self.path("age.txt");
         fs::write(&id, identity.to_string().expose_secret()).unwrap();
         self.ok(&["settings", "set", "age-key-file", text(&id)]);

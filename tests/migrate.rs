@@ -156,6 +156,8 @@ impl Old {
         // The age identity where sshp's README suggested it: it must stay.
         let config = old.home.join(".config/sshp");
         mkdir(&config);
+        // sshp's keys were classic X25519 ones, which age deprecates.
+        #[allow(deprecated)]
         let identity = age::x25519::Identity::generate();
         write(
             &config.join("age.txt"),

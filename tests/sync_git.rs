@@ -50,7 +50,7 @@ impl Fixture {
         let home = tmp.path().join("home");
         fs::create_dir(&home).unwrap();
         fs::write(home.join("gitconfig"), "[init]\n\tdefaultBranch = main\n").unwrap();
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let recipient = identity.to_public().to_string();
         fs::write(
             home.join("identity"),

@@ -12,7 +12,6 @@ use std::{
     sync::Mutex,
 };
 
-use age::x25519;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{
@@ -23,7 +22,13 @@ use ssh_key::{Algorithm, HashAlg, Kdf, LineEnding, PrivateKey, PublicKey};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use crate::{Identity, Paths, agent::Refreshed, error::Exit, ui::Waiting};
+use crate::{
+    Identity, Paths,
+    age_key::{self, Recipient},
+    agent::Refreshed,
+    error::Exit,
+    ui::Waiting,
+};
 
 const FILE: &str = "vault.toml";
 // The schema version of the encrypted record:
@@ -241,7 +246,7 @@ enum Source {
 }
 
 struct Snapshot {
-    recipient: x25519::Recipient,
+    recipient: Recipient,
     vault: Vault,
 }
 
@@ -277,7 +282,7 @@ fn read_regular(
     bounded_read(file, max, label)
 }
 
-fn parse_envelope(bytes: &[u8], from_fnox_set: bool) -> Result<(Envelope, x25519::Recipient)> {
+fn parse_envelope(bytes: &[u8], from_fnox_set: bool) -> Result<(Envelope, Recipient)> {
     let text = std::str::from_utf8(bytes).map_err(|_| anyhow!("invalid vault TOML encoding"))?;
     // None of the allowlisted values need '#'. Reject comments rather than
     // preserving arbitrary plaintext in an imported or Git-synced vault.
@@ -295,7 +300,7 @@ fn parse_envelope(bytes: &[u8], from_fnox_set: bool) -> Result<(Envelope, x25519
             && (record.env == Some(false) || (from_fnox_set && record.env.is_none())),
         "vault is not a supported fnox age config"
     );
-    let recipient: x25519::Recipient = envelope.providers.age.recipients[0]
+    let recipient: Recipient = envelope.providers.age.recipients[0]
         .parse()
         .map_err(|_| anyhow!("vault must use one native age recipient"))?;
     ensure!(
@@ -305,34 +310,49 @@ fn parse_envelope(bytes: &[u8], from_fnox_set: bool) -> Result<(Envelope, x25519
     let ciphertext = STANDARD
         .decode(&record.value)
         .map_err(|_| anyhow!("vault record is not valid base64"))?;
-    validate_age_header(&ciphertext)?;
+    ensure!(
+        header_stanza(&ciphertext)? == recipient.stanza(),
+        "the vault's age header does not match its declared recipient"
+    );
     Ok((envelope, recipient))
 }
 
-fn validate_age_header(ciphertext: &[u8]) -> Result<()> {
-    // Only inspect stanza tags. fnox authenticates the complete age header and
-    // payload. A second native recipient or a different backend is forbidden.
+/// The tag of the one recipient stanza in a vault's age header: X25519
+/// (classic) or mlkem768x25519 (post-quantum). Besides the grease stanzas
+/// age adds, nothing else is allowed: no second recipient, no mix of the
+/// two, no other backend (scrypt, SSH, plugins).
+fn header_stanza(ciphertext: &[u8]) -> Result<&'static str> {
+    // Only inspect stanza tags. fnox authenticates the complete age header
+    // and payload. A post-quantum header (its stanza carries a 1120-byte
+    // ML-KEM ciphertext) is under 2 KB, well inside the window.
     let mut lines = ciphertext[..ciphertext.len().min(4096)].split(|byte| *byte == b'\n');
     ensure!(
         lines.next() == Some(b"age-encryption.org/v1"),
         "invalid vault age header"
     );
-    let mut native = false;
+    let mut native = None;
     for line in lines {
         if line.starts_with(b"--- ") {
-            ensure!(native, "vault must use one native age recipient");
-            return Ok(());
+            return native.context("vault must use one native age recipient");
         }
         if let Some(stanza) = line.strip_prefix(b"-> ") {
             let tag = stanza
                 .split(|byte| *byte == b' ')
                 .next()
                 .unwrap_or_default();
-            if tag == b"X25519" && !native {
-                native = true;
-            } else if !tag.ends_with(b"-grease") {
+            let kind = if tag == age_key::CLASSIC_STANZA.as_bytes() {
+                age_key::CLASSIC_STANZA
+            } else if tag == age_key::PQ_STANZA.as_bytes() {
+                age_key::PQ_STANZA
+            } else if tag.ends_with(b"-grease") {
+                continue;
+            } else {
                 bail!("vault must use one native age recipient");
-            }
+            };
+            ensure!(
+                native.replace(kind).is_none(),
+                "vault must use one native age recipient"
+            );
         }
     }
     bail!("invalid vault age header")
@@ -390,6 +410,10 @@ fn open_with_identity(
         .iter()
         .map(|bytes| parse_envelope(bytes, false))
         .collect::<Result<Vec<_>>>()?;
+    // Before asking for a passphrase: this fnox must read every one.
+    for (_, recipient) in &envelopes {
+        require_fnox(recipient)?;
+    }
     let identity = identity_path()?;
     let meta = fs::metadata(&identity).map_err(|_| {
         Exit::input(format!(
@@ -479,6 +503,7 @@ fn seal(snapshot: &Snapshot) -> Result<String> {
         snapshot.vault.recipient == snapshot.recipient.to_string(),
         "invalid vault recipient"
     );
+    require_fnox(&snapshot.recipient)?;
     let record = padded_record(&snapshot.vault)?;
     ensure!(record.len() <= MAX_RECORD, "vault record is too large");
     let isolated = Fnox::new()?;
@@ -525,12 +550,15 @@ impl Fnox {
         Ok(Self { directory })
     }
 
-    /// fnox on `config`, decrypting with the key file `identity`, or with
-    /// `unlocked` (the identity itself, which the editor decrypted after
-    /// asking for its passphrase).
-    fn command(&self, config: &Path, identity: Option<&Path>, unlocked: Option<&str>) -> Command {
-        let mut command =
-            Command::new(env::var_os("KEYWARD_FNOX_BIN").unwrap_or_else(|| "fnox".into()));
+    /// The fnox program kw runs: KEYWARD_FNOX_BIN, else fnox on PATH.
+    fn program() -> std::ffi::OsString {
+        env::var_os("KEYWARD_FNOX_BIN").unwrap_or_else(|| "fnox".into())
+    }
+
+    /// fnox in the isolated directory, with nothing of this environment but
+    /// what shims need.
+    fn base(&self) -> Command {
+        let mut command = Command::new(Self::program());
         command
             .env_clear()
             .current_dir(self.directory.path())
@@ -540,10 +568,7 @@ impl Fnox {
             .env("FNOX_PLUGINS_DIR", self.directory.path())
             .env("FNOX_AUDIT", "off")
             .env("FNOX_PROMPT_AUTH", "false")
-            .env("RUST_LOG", "off")
-            .args(["--no-daemon", "--no-color", "--config"])
-            .arg(config)
-            .stderr(Stdio::null());
+            .env("RUST_LOG", "off");
         // PATH and HOME support shims such as mise. No fnox configuration,
         // identity contents, vault references or Debug settings are inherited.
         for name in ["PATH", "HOME", "USER", "XDG_DATA_HOME"] {
@@ -551,6 +576,18 @@ impl Fnox {
                 command.env(name, value);
             }
         }
+        command
+    }
+
+    /// fnox on `config`, decrypting with the key file `identity`, or with
+    /// `unlocked` (the identity itself, which the editor decrypted after
+    /// asking for its passphrase).
+    fn command(&self, config: &Path, identity: Option<&Path>, unlocked: Option<&str>) -> Command {
+        let mut command = self.base();
+        command
+            .args(["--no-daemon", "--no-color", "--config"])
+            .arg(config)
+            .stderr(Stdio::null());
         if let Some(unlocked) = unlocked {
             // Only for this run; fnox needs no prompt.
             command.env("FNOX_AGE_KEY", unlocked);
@@ -578,7 +615,7 @@ impl Fnox {
     /// Decrypts the records of `envelopes`, in order, in one fnox run.
     fn open_vaults(
         &self,
-        envelopes: &[(Envelope, x25519::Recipient)],
+        envelopes: &[(Envelope, Recipient)],
         identity: &Path,
         unlocked: Option<&str>,
     ) -> Result<Vec<Vault>> {
@@ -614,10 +651,10 @@ impl Fnox {
             }
         }
         for (recipient, name) in &checks {
-            let recipient: x25519::Recipient = recipient
+            let recipient: Recipient = recipient
                 .parse()
                 .map_err(|_| anyhow!("vault must use one native age recipient"))?;
-            let probe = age::encrypt(&recipient, CHECK.as_bytes())?;
+            let probe = recipient.encrypt(CHECK.as_bytes())?;
             secrets.insert(
                 name.clone(),
                 AgeSecret {
@@ -815,11 +852,90 @@ pub fn working_recipient(p: &Paths) -> Result<String> {
     )?)
 }
 
-/// Parses a native age recipient (age1…).
-pub fn parse_recipient(recipient: &str) -> Result<x25519::Recipient> {
+/// Parses a native age recipient: post-quantum (age1pq1…) or classic
+/// (age1…).
+pub fn parse_recipient(recipient: &str) -> Result<Recipient> {
     Ok(recipient.parse().map_err(|_| {
-        Exit::input("the vault needs a native public age recipient (age1…) for --recipient")
+        Exit::input(
+            "the vault needs a native public age recipient (age1pq1… or age1…) for --recipient",
+        )
     })?)
+}
+
+/// The first fnox release that reads and writes post-quantum (age1pq1…)
+/// vaults natively; older ones take such a recipient for an age plugin's.
+pub(crate) const PQ_FNOX: [u64; 3] = [1, 52, 0];
+
+/// Fails, naming the fix, unless the fnox kw runs handles vaults encrypted
+/// to `recipient`: a post-quantum one needs fnox 1.52.0 or newer. A classic
+/// one needs nothing more.
+pub(crate) fn require_fnox(recipient: &Recipient) -> Result<()> {
+    if !recipient.is_post_quantum() {
+        return Ok(());
+    }
+    match fnox_version()? {
+        Some(found) if found < PQ_FNOX => {
+            let [major, minor, patch] = PQ_FNOX;
+            let [a, b, c] = found;
+            bail!(Exit::failed(format!(
+                "fnox {major}.{minor}.{patch} or newer is required for post-quantum vaults \
+                 (age1pq1… keys); found fnox {a}.{b}.{c}. Upgrade fnox on this machine, then \
+                 try again"
+            )))
+        }
+        // Newer, or a version this kw cannot read: fnox itself decides.
+        _ => Ok(()),
+    }
+}
+
+/// `require_fnox` for the recipient an encrypted vault declares; nothing
+/// when it declares none (opening it reports that).
+pub(crate) fn require_fnox_for(bytes: &[u8]) -> Result<()> {
+    match parse_envelope(bytes, false) {
+        Ok((_, recipient)) => require_fnox(&recipient),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The version of the fnox kw runs, asked once per process (and program).
+fn fnox_version() -> Result<Option<[u64; 3]>> {
+    static SEEN: Mutex<Option<(std::ffi::OsString, Option<[u64; 3]>)>> = Mutex::new(None);
+    let program = Fnox::program();
+    if let Some((seen, version)) = &*SEEN.lock().unwrap()
+        && *seen == program
+    {
+        return Ok(*version);
+    }
+    let isolated = Fnox::new()?;
+    let output = isolated
+        .base()
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("could not start fnox (check PATH or KEYWARD_FNOX_BIN)")?;
+    let version = output
+        .status
+        .success()
+        .then(|| parse_fnox_version(&String::from_utf8_lossy(&output.stdout)))
+        .flatten();
+    *SEEN.lock().unwrap() = Some((program, version));
+    Ok(version)
+}
+
+/// "fnox 1.52.0" (or "fnox v1.52.0-rc.1 …") as [1, 52, 0].
+fn parse_fnox_version(text: &str) -> Option<[u64; 3]> {
+    let word = text
+        .split_whitespace()
+        .map(|word| word.strip_prefix('v').unwrap_or(word))
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()))?;
+    let core = word.split(['-', '+']).next()?;
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    Some([
+        parts.next()??,
+        parts.next()??,
+        parts.next().unwrap_or(Some(0))?,
+    ])
 }
 
 /// Creates an empty vault (v1) for `recipient`; true if it did. An existing
@@ -1352,7 +1468,7 @@ impl Vault {
     }
 
     /// Re-targets the vault to another age recipient (for rekey).
-    pub(crate) fn set_recipient(&mut self, recipient: &x25519::Recipient) {
+    pub(crate) fn set_recipient(&mut self, recipient: &Recipient) {
         self.recipient = recipient.to_string();
     }
 
@@ -2622,11 +2738,26 @@ pub fn link_hosts(
 }
 
 #[cfg(test)]
+// Classic X25519 keys, which age deprecates for new encryption, are what
+// existing vaults use: they stay covered.
+#[allow(deprecated)]
 mod tests {
     use super::*;
-    use age::secrecy::ExposeSecret;
+    use age::{pq, secrecy::ExposeSecret, x25519};
 
-    fn example(recipient: x25519::Recipient) -> Snapshot {
+    fn classic() -> (x25519::Identity, Recipient) {
+        let identity = x25519::Identity::generate();
+        let recipient = Recipient::Classic(identity.to_public());
+        (identity, recipient)
+    }
+
+    fn post_quantum() -> (pq::Identity, Recipient) {
+        let identity = pq::Identity::generate();
+        let recipient = Recipient::PostQuantum(identity.to_public());
+        (identity, recipient)
+    }
+
+    fn example(recipient: Recipient) -> Snapshot {
         Snapshot {
             vault: Vault {
                 version: VERSION,
@@ -2643,13 +2774,16 @@ mod tests {
         }
     }
 
-    fn fake_envelope(payload: &[u8], recipients: &[x25519::Recipient]) -> Envelope {
-        let enc = age::Encryptor::with_recipients(
-            recipients
-                .iter()
-                .map(|recipient| recipient as &dyn age::Recipient),
-        )
-        .unwrap();
+    fn fake_envelope(payload: &[u8], recipients: &[Recipient]) -> Envelope {
+        let declared = recipients[0].to_string();
+        let recipients: Vec<Box<dyn age::Recipient>> = recipients
+            .iter()
+            .map(|recipient| match recipient {
+                Recipient::PostQuantum(r) => Box::new(r.clone()) as Box<dyn age::Recipient>,
+                Recipient::Classic(r) => Box::new(r.clone()),
+            })
+            .collect();
+        let enc = age::Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref())).unwrap();
         let mut bytes = Vec::new();
         let mut writer = enc.wrap_output(&mut bytes).unwrap();
         writer.write_all(payload).unwrap();
@@ -2659,7 +2793,7 @@ mod tests {
             providers: AgeProviders {
                 age: AgeProvider {
                     kind: "age".into(),
-                    recipients: [recipients[0].to_string()],
+                    recipients: [declared],
                 },
             },
             secrets: AgeSecrets {
@@ -2674,8 +2808,8 @@ mod tests {
 
     #[test]
     fn strict_outer_allowlist_and_single_recipient() {
-        let first = x25519::Identity::generate().to_public();
-        let second = x25519::Identity::generate().to_public();
+        let (_, first) = classic();
+        let (_, second) = classic();
         let envelope = fake_envelope(b"test", std::slice::from_ref(&first));
         let text = toml::to_string(&envelope).unwrap();
         assert!(parse_envelope(text.as_bytes(), false).is_ok());
@@ -2699,11 +2833,121 @@ mod tests {
         );
         let text = toml::to_string(&fake_envelope(b"test", &[first, second])).unwrap();
         assert!(parse_envelope(text.as_bytes(), false).is_err());
+        // Two post-quantum recipients: refused alike.
+        let (_, first) = post_quantum();
+        let (_, second) = post_quantum();
+        let text = toml::to_string(&fake_envelope(b"test", std::slice::from_ref(&first))).unwrap();
+        assert!(parse_envelope(text.as_bytes(), false).is_ok());
+        let text = toml::to_string(&fake_envelope(b"test", &[first, second])).unwrap();
+        let err = parse_envelope(text.as_bytes(), false).err().unwrap();
+        assert_eq!(err.to_string(), "vault must use one native age recipient");
+    }
+
+    /// A header with these stanza lines (each with a short body line).
+    fn header(tags: &[&str]) -> Vec<u8> {
+        let mut text = String::from("age-encryption.org/v1\n");
+        for tag in tags {
+            text.push_str(&format!("-> {tag} YXJn\nYm9keQ\n"));
+        }
+        text.push_str("--- bWFj\npayload");
+        text.into_bytes()
+    }
+
+    #[test]
+    fn the_age_header_holds_one_x25519_or_one_mlkem768x25519_stanza() {
+        use age_key::{CLASSIC_STANZA, PQ_STANZA};
+        assert_eq!(header_stanza(&header(&["X25519"])).unwrap(), CLASSIC_STANZA);
+        assert_eq!(
+            header_stanza(&header(&["mlkem768x25519"])).unwrap(),
+            PQ_STANZA
+        );
+        // Grease stanzas, which age adds to every header, are ignored.
+        assert_eq!(
+            header_stanza(&header(&["}*-grease", "mlkem768x25519", "x-grease"])).unwrap(),
+            PQ_STANZA
+        );
+        for tags in [
+            &["X25519", "mlkem768x25519"][..],
+            &["mlkem768x25519", "X25519"],
+            &["X25519", "X25519"],
+            &["mlkem768x25519", "mlkem768x25519"],
+            &["scrypt"],
+            &["ssh-ed25519"],
+            &["piv-p256"],
+            &["mlkem768p256tag"],
+            &["p256tag"],
+            &["x25519"],
+            &["MLKEM768X25519"],
+            &["X25519", "scrypt"],
+            &["x-grease"],
+            &[],
+        ] {
+            let err = header_stanza(&header(tags)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "vault must use one native age recipient",
+                "{tags:?}"
+            );
+        }
+        assert!(header_stanza(b"age-encryption.org/v2\n-> X25519 a\n--- m\n").is_err());
+        // No end of the header within the window: refused.
+        let mut long = header(&["X25519"]);
+        long.truncate(30);
+        assert!(header_stanza(&long).is_err());
+
+        // Real headers, as age writes them: the post-quantum one (about 1.6
+        // KB) and the classic one, each with its grease stanza.
+        let (_, pq) = post_quantum();
+        let (_, x25519) = classic();
+        for recipient in [&pq, &x25519] {
+            let ciphertext = recipient.encrypt(b"record").unwrap();
+            let end = ciphertext.windows(4).position(|w| w == b"--- ").unwrap();
+            assert!(end < 2048, "header of {} bytes", end);
+            assert_eq!(header_stanza(&ciphertext).unwrap(), recipient.stanza());
+        }
+        // A vault must be encrypted to the recipient it declares: a record
+        // encrypted to a classic key under a post-quantum recipient (or the
+        // other way) is refused before fnox runs.
+        for (declared, actual) in [(&pq, &x25519), (&x25519, &pq)] {
+            let mut envelope = fake_envelope(b"test", std::slice::from_ref(actual));
+            envelope.providers.age.recipients = [declared.to_string()];
+            let text = toml::to_string(&envelope).unwrap();
+            let err = parse_envelope(text.as_bytes(), false).err().unwrap();
+            assert_eq!(
+                err.to_string(),
+                "the vault's age header does not match its declared recipient"
+            );
+        }
+    }
+
+    #[test]
+    fn fnox_versions_parse() {
+        assert_eq!(parse_fnox_version("fnox 1.52.0\n"), Some([1, 52, 0]));
+        assert_eq!(parse_fnox_version("fnox 1.50.0"), Some([1, 50, 0]));
+        assert_eq!(
+            parse_fnox_version("fnox v1.53.0-rc.1 (abc)"),
+            Some([1, 53, 0])
+        );
+        assert_eq!(parse_fnox_version("fnox 2.0"), Some([2, 0, 0]));
+        assert_eq!(parse_fnox_version("fnox"), None);
+        assert_eq!(parse_fnox_version("fnox 1.x.0"), None);
+        for (version, new_enough) in [
+            ([1, 50, 0], false),
+            ([1, 51, 9], false),
+            ([1, 52, 0], true),
+            ([1, 100, 0], true),
+            ([2, 0, 0], true),
+        ] {
+            assert_eq!(version >= PQ_FNOX, new_enough, "{version:?}");
+        }
+        // A classic vault never asks for fnox's version.
+        let (_, x25519) = classic();
+        assert!(require_fnox(&x25519).is_ok());
     }
 
     #[test]
     fn reads_exactly_one_record_under_the_current_or_former_name() {
-        let recipient = x25519::Identity::generate().to_public();
+        let (_, recipient) = classic();
         let current = toml::to_string(&fake_envelope(b"test", &[recipient])).unwrap();
         let header = "[secrets.KEYWARD_VAULT]";
         assert_eq!(current.matches(header).count(), 1, "{current}");
@@ -2733,7 +2977,7 @@ mod tests {
 
     #[test]
     fn strict_encrypted_schema_and_literal_host_associations() {
-        let snap = example(x25519::Identity::generate().to_public());
+        let snap = example(classic().1);
         let text = serde_json::to_string(&snap.vault).unwrap();
         assert!(
             serde_json::from_str::<Vault>(
@@ -2770,42 +3014,65 @@ mod tests {
             eprintln!("skipping roundtrip: fnox is not installed");
             return;
         }
-        let identity = x25519::Identity::generate();
-        let path = NamedTempFile::new().unwrap();
-        fs::write(path.path(), identity.to_string().expose_secret()).unwrap();
-        let snapshot = example(identity.to_public());
-        let text = seal(&snapshot).unwrap();
-        assert!(!text.contains(&snapshot.vault.config));
-        let restored =
-            open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into())).unwrap();
-        assert_eq!(restored.vault.config, snapshot.vault.config);
-        // A vault sealed by sshp opens as it is, without re-encryption.
-        assert!(text.contains("[secrets.KEYWARD_VAULT]") && !text.contains("SSHP_VAULT"));
-        let former = text.replace("[secrets.KEYWARD_VAULT]", "[secrets.SSHP_VAULT]");
-        let restored =
-            open_snapshot_with_identity(former.as_bytes(), || Ok(path.path().into())).unwrap();
-        assert_eq!(restored.vault.config, snapshot.vault.config);
+        let (classic_identity, classic_recipient) = classic();
+        let (pq_identity, pq_recipient) = post_quantum();
+        let mut pairs = vec![(classic_identity.to_string(), classic_recipient, classic().1)];
+        // Post-quantum vaults need fnox 1.52.0; an older one is refused with
+        // the fix, before fnox runs.
+        match fnox_version().unwrap() {
+            Some(version) if version < PQ_FNOX => {
+                let err = seal(&example(pq_recipient)).unwrap_err();
+                assert!(
+                    err.to_string().contains("fnox 1.52.0 or newer is required"),
+                    "{err}"
+                );
+            }
+            _ => pairs.push((pq_identity.to_string(), pq_recipient, post_quantum().1)),
+        }
+        for (secret, recipient, stranger) in pairs {
+            let path = NamedTempFile::new().unwrap();
+            fs::write(path.path(), secret.expose_secret()).unwrap();
+            let snapshot = example(recipient.clone());
+            let text = seal(&snapshot).unwrap();
+            assert!(!text.contains(&snapshot.vault.config));
+            let (_, declared) = parse_envelope(text.as_bytes(), false).unwrap();
+            assert_eq!(declared, recipient);
+            let restored =
+                open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into())).unwrap();
+            assert_eq!(restored.vault.config, snapshot.vault.config);
+            assert_eq!(restored.recipient, recipient);
+            // A vault sealed by sshp opens as it is, without re-encryption.
+            assert!(text.contains("[secrets.KEYWARD_VAULT]") && !text.contains("SSHP_VAULT"));
+            let former = text.replace("[secrets.KEYWARD_VAULT]", "[secrets.SSHP_VAULT]");
+            let restored =
+                open_snapshot_with_identity(former.as_bytes(), || Ok(path.path().into())).unwrap();
+            assert_eq!(restored.vault.config, snapshot.vault.config);
 
-        let false_claim = example(x25519::Identity::generate().to_public());
-        let data = serde_json::to_vec(&false_claim.vault).unwrap();
-        let text = toml::to_string(&fake_envelope(&data, &[identity.to_public()])).unwrap();
-        let result = open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into()));
-        assert_eq!(
-            result.err().unwrap().to_string(),
-            "declared age recipient does not match the encrypted vault record"
-        );
+            let false_claim = example(stranger);
+            let data = serde_json::to_vec(&false_claim.vault).unwrap();
+            let text =
+                toml::to_string(&fake_envelope(&data, std::slice::from_ref(&recipient))).unwrap();
+            let result = open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into()));
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "declared age recipient does not match the encrypted vault record"
+            );
 
-        // Both claims agree, but neither is the local recipient. Simply
-        // decrypting the record successfully must not authorize future writes.
-        let mut envelope = fake_envelope(&data, &[identity.to_public()]);
-        envelope.providers.age.recipients = [false_claim.recipient.to_string()];
-        let forged = toml::to_string(&envelope).unwrap();
-        assert!(open_snapshot_with_identity(forged.as_bytes(), || Ok(path.path().into())).is_err());
+            // Both claims agree, but neither is the local recipient. Simply
+            // decrypting the record successfully must not authorize future
+            // writes.
+            let mut envelope = fake_envelope(&data, std::slice::from_ref(&recipient));
+            envelope.providers.age.recipients = [false_claim.recipient.to_string()];
+            let forged = toml::to_string(&envelope).unwrap();
+            assert!(
+                open_snapshot_with_identity(forged.as_bytes(), || Ok(path.path().into())).is_err()
+            );
+        }
     }
 
     /// A record as keyward 0.2.0 (or sshp) wrote it, at `version`: no
     /// field from a later schema.
-    fn old_record(version: u32, recipient: &x25519::Recipient) -> serde_json::Value {
+    fn old_record(version: u32, recipient: &Recipient) -> serde_json::Value {
         use sequoia_openpgp::serialize::Serialize as _;
         use ssh_key::rand_core::OsRng;
         let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
@@ -2846,7 +3113,7 @@ mod tests {
 
     #[test]
     fn released_schemas_open_as_they_are_a_save_writes_v4_and_newer_ones_ask_to_upgrade() {
-        let recipient = x25519::Identity::generate().to_public();
+        let (_, recipient) = classic();
         for version in 1..=3 {
             let text = old_record(version, &recipient).to_string();
             let mut vault: Vault = serde_json::from_str(&text).unwrap();
@@ -2898,13 +3165,16 @@ mod tests {
             eprintln!("skipping: fnox is not installed");
             return;
         }
-        let identity = x25519::Identity::generate();
+        let (identity, recipient) = classic();
         let path = NamedTempFile::new().unwrap();
         fs::write(path.path(), identity.to_string().expose_secret()).unwrap();
         for version in 1..=3 {
-            let record = old_record(version, &identity.to_public()).to_string();
-            let text = toml::to_string(&fake_envelope(record.as_bytes(), &[identity.to_public()]))
-                .unwrap();
+            let record = old_record(version, &recipient).to_string();
+            let text = toml::to_string(&fake_envelope(
+                record.as_bytes(),
+                std::slice::from_ref(&recipient),
+            ))
+            .unwrap();
             // Under keyward's record name, and under sshp's.
             for text in [
                 text.clone(),
@@ -2917,12 +3187,12 @@ mod tests {
                 assert_eq!(opened.vault.keys["box"].hosts, ["box"]);
             }
         }
-        let mut newer = old_record(3, &identity.to_public());
+        let mut newer = old_record(3, &recipient);
         newer["version"] = 5.into();
         newer["future_field"] = true.into();
         let text = toml::to_string(&fake_envelope(
             newer.to_string().as_bytes(),
-            &[identity.to_public()],
+            std::slice::from_ref(&recipient),
         ))
         .unwrap();
         let err = open_snapshot_with_identity(text.as_bytes(), || Ok(path.path().into()))
@@ -2935,7 +3205,7 @@ mod tests {
     fn renames_and_removals_keep_links_valid() {
         use ssh_key::rand_core::OsRng;
         let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let mut snapshot = example(x25519::Identity::generate().to_public());
+        let mut snapshot = example(classic().1);
         let v = &mut snapshot.vault;
         v.config = "Host web\nHost db\nHost gone\n".into();
         let before = v.config.clone();
@@ -2961,7 +3231,7 @@ mod tests {
     fn merges_that_would_be_invalid_name_the_labels() {
         use ssh_key::rand_core::OsRng;
         let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let base = example(x25519::Identity::generate().to_public()).vault;
+        let base = example(classic().1).vault;
         let mut leave = |_: &crate::merge::Conflict| Ok(None);
         // The same key imported under two labels, one on each machine.
         let key = random();
@@ -3012,7 +3282,7 @@ mod tests {
     fn a_rotation_retires_only_the_key_it_replaces() {
         use ssh_key::rand_core::OsRng;
         let random = || PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let mut snapshot = example(x25519::Identity::generate().to_public());
+        let mut snapshot = example(classic().1);
         let v = &mut snapshot.vault;
         v.config.push_str("Host other\n");
         let (old, new, unrelated) = (random(), random(), random());

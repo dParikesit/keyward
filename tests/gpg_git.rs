@@ -223,7 +223,7 @@ impl Env {
 
     /// A vault with an age identity, and a git identity.
     fn vault(&self) {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let file = self.path("age.txt");
         fs::write(&file, identity.to_string().expose_secret()).unwrap();
         self.ok(&["settings", "set", "age-key-file", text(&file)]);

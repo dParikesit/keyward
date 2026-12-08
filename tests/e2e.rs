@@ -805,7 +805,7 @@ fn an_unlock_never_leaves_the_agent_older_than_a_change_saved_meanwhile() {
     let a = world.machine("a");
     // A plaintext age key (nothing asks for it) and an OpenPGP key with a
     // passphrase: kw agent unlock stops at its prompt.
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let key = a.home.join("age.txt");
     {
         use age::secrecy::ExposeSecret;
@@ -894,6 +894,9 @@ fn an_unlock_that_raced_a_save_locks_the_agent_and_reads_the_vault_again() {
     };
     let world = World::new();
     let a = world.machine("a");
+    // A classic key (age deprecates them for new keys): such vaults keep
+    // working.
+    #[allow(deprecated)]
     let identity = age::x25519::Identity::generate();
     let key = a.home.join("age.txt");
     {
